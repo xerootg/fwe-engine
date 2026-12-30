@@ -24,6 +24,7 @@ use crate::cache::{
 use crate::runner::{DraftHead, ModelRunner};
 use crate::seq_state::{SeqFamily, SeqState};
 use crate::stage_digest::{StageDigest, StageId, fork_fnv1a64_f32};
+use crate::state_io::{self, HashingReader, HashingWriter, StateIoError};
 
 /// Exhaustive linear projection operation identifier for Qwen3.8 trunk and MTP layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1703,13 +1704,22 @@ impl Qwen35Runner {
 /// rewound to the checkpoint's positions on restore; only the linear-attention layers'
 /// non-rewindable `(conv_window, recurrent_state)` pairs are copied, together with the cache
 /// identity, write-epoch stamps, and the optional trunk hidden column of position `N - 1`.
-#[derive(Debug)]
+///
+/// The copied arrays live behind an [`Arc`](std::sync::Arc) so rebinding a checkpoint onto a
+/// fresh cache clones the `Arc` rather than copying the arrays; the cache identity and
+/// write-epoch stamps stay outside the `Arc` because every rebinding gives them fresh values.
+#[derive(Clone, Debug)]
 pub struct Qwen35Checkpoint {
+    data: std::sync::Arc<Qwen35CheckpointData>,
     cache_id: u64,
-    trunk_position: usize,
     trunk_stamp: (u64, u64),
-    mtp_seq_len: Option<usize>,
     mtp_stamp: Option<(u64, u64)>,
+}
+
+#[derive(Debug)]
+struct Qwen35CheckpointData {
+    trunk_position: usize,
+    mtp_seq_len: Option<usize>,
     gdn_layers: Vec<SavedGdnLayer>,
     last_trunk_hidden: Option<Box<[f32]>>,
 }
@@ -1975,13 +1985,15 @@ impl ModelRunner for Qwen35Runner {
             last_trunk_hidden = Some(hidden.to_vec().into_boxed_slice());
         }
         Ok(Qwen35Checkpoint {
+            data: std::sync::Arc::new(Qwen35CheckpointData {
+                trunk_position: n,
+                mtp_seq_len,
+                gdn_layers,
+                last_trunk_hidden,
+            }),
             cache_id: cache.cache_id(),
-            trunk_position: n,
             trunk_stamp,
-            mtp_seq_len,
             mtp_stamp,
-            gdn_layers,
-            last_trunk_hidden,
         })
     }
 
@@ -1998,7 +2010,7 @@ impl ModelRunner for Qwen35Runner {
             return Err(ModelError::Cache(CacheError::InvalidSnapshot));
         }
         let hidden = self.scratch.dims.hidden;
-        if let Some(saved) = &checkpoint.last_trunk_hidden
+        if let Some(saved) = &checkpoint.data.last_trunk_hidden
             && saved.len() != hidden
         {
             return Err(ModelError::DimensionMismatch {
@@ -2007,20 +2019,20 @@ impl ModelRunner for Qwen35Runner {
             });
         }
         self.seq.cache_mut().restore_checkpoint_state(
-            checkpoint.trunk_position,
-            &checkpoint.gdn_layers,
-            checkpoint.mtp_seq_len,
+            checkpoint.data.trunk_position,
+            &checkpoint.data.gdn_layers,
+            checkpoint.data.mtp_seq_len,
             checkpoint.trunk_stamp,
             checkpoint.mtp_stamp,
         )?;
         self.projected_logit_cols = 0;
         self.accel_gdn_snap_pass_seq = None;
         self.seq.draft_mut().clear();
-        if let Some(saved) = &checkpoint.last_trunk_hidden {
+        if let Some(saved) = &checkpoint.data.last_trunk_hidden {
             self.seq.trunk_mut().buffer_mut()[..hidden].copy_from_slice(saved);
             self.seq
                 .trunk_mut()
-                .set_valid(checkpoint.trunk_position - 1, 1);
+                .set_valid(checkpoint.data.trunk_position - 1, 1);
         } else {
             self.seq.trunk_mut().clear();
         }
@@ -2028,20 +2040,657 @@ impl ModelRunner for Qwen35Runner {
     }
 
     fn checkpoint_position(checkpoint: &Self::Checkpoint) -> usize {
-        checkpoint.trunk_position
+        checkpoint.data.trunk_position
     }
 
     fn checkpoint_allocated_bytes(checkpoint: &Self::Checkpoint) -> usize {
         let mut bytes = checkpoint
+            .data
             .last_trunk_hidden
             .as_ref()
             .map_or(0, |h| core::mem::size_of_val(&**h));
-        for saved in &checkpoint.gdn_layers {
+        for saved in &checkpoint.data.gdn_layers {
             bytes = bytes
                 .saturating_add(core::mem::size_of_val(&*saved.conv_window))
                 .saturating_add(core::mem::size_of_val(&*saved.recurrent_state));
         }
         bytes
+    }
+
+    fn state_serialized_bytes(
+        &self,
+        weights: &Self::Weights,
+        last_trunk_col: Option<usize>,
+    ) -> Result<usize, Self::Error> {
+        let mut sink = state_io::CountingSink::new();
+        self.write_state(weights, last_trunk_col, &mut sink)?;
+        Ok(sink.count())
+    }
+
+    fn write_state(
+        &self,
+        weights: &Self::Weights,
+        last_trunk_col: Option<usize>,
+        dst: &mut dyn std::io::Write,
+    ) -> Result<usize, Self::Error> {
+        if !self.supports_checkpoints(weights) {
+            return Err(ModelError::CheckpointUnsupported);
+        }
+        let cache = self.seq.cache();
+        cache.check_healthy()?;
+        if cache.trunk_position() == 0 {
+            return Err(ModelError::CheckpointEmpty);
+        }
+        let mut w = HashingWriter::new(dst);
+        self.write_config_stream(&mut w, state_io::STATE_MAGIC)?;
+        self.write_state_body(&mut w, last_trunk_col)?;
+        w.finish_trailer()?;
+        Ok(w.total_bytes())
+    }
+
+    fn read_state(
+        &mut self,
+        weights: &mut Self::Weights,
+        src: &mut dyn std::io::Read,
+    ) -> Result<usize, Self::Error> {
+        if !self.supports_checkpoints(weights) {
+            return Err(ModelError::CheckpointUnsupported);
+        }
+        let mut r = HashingReader::new(src);
+        let mut mutated = false;
+        if let Err(err) = self.read_state_body(&mut r, &mut mutated) {
+            if mutated {
+                // No half-written state may survive: reset the bound conversation clean.
+                let _ = self.reset(weights);
+            }
+            return Err(err);
+        }
+        let n = self.seq.cache().trunk_position();
+        Ok(n)
+    }
+
+    fn rebind_checkpoint(
+        &self,
+        weights: &Self::Weights,
+        checkpoint: &Self::Checkpoint,
+    ) -> Result<Self::Checkpoint, Self::Error> {
+        if !self.supports_checkpoints(weights) {
+            return Err(ModelError::CheckpointUnsupported);
+        }
+        let cache = self.seq.cache();
+        cache.check_healthy()?;
+        let n = checkpoint.data.trunk_position;
+        if n == 0 || n > cache.trunk_position() {
+            return Err(ModelError::StateFormat(
+                "checkpoint position is outside the bound conversation",
+            ));
+        }
+        if checkpoint.data.mtp_seq_len.is_some() != cache.mtp_seq_len().is_some() {
+            return Err(ModelError::StateFormat(
+                "checkpoint MTP presence does not match the bound conversation",
+            ));
+        }
+        if let Some(m) = checkpoint.data.mtp_seq_len
+            && m > cache.mtp_seq_len().unwrap_or_default()
+        {
+            return Err(ModelError::StateFormat(
+                "checkpoint MTP position is outside the bound conversation",
+            ));
+        }
+        let mut gdn_idx = 0usize;
+        for i in 0..cache.num_layers() {
+            let idx = self
+                .config
+                .layer_index(i)
+                .map_err(|_| ModelError::InternalInvariant)?;
+            match cache.layer(idx) {
+                Some(LayerStateSlot::LinearAttention(gdn)) => {
+                    let saved =
+                        checkpoint
+                            .data
+                            .gdn_layers
+                            .get(gdn_idx)
+                            .ok_or(ModelError::StateFormat(
+                                "checkpoint layer list does not match the bound conversation",
+                            ))?;
+                    if saved.conv_window.len() != gdn.conv_window().len()
+                        || saved.recurrent_state.len() != gdn.recurrent_state().len()
+                    {
+                        return Err(ModelError::StateFormat(
+                            "checkpoint linear-attention geometry does not match the bound conversation",
+                        ));
+                    }
+                    gdn_idx += 1;
+                }
+                Some(LayerStateSlot::FullAttention(_)) => {}
+                None => {
+                    return Err(ModelError::StateFormat(
+                        "checkpoint layer list does not match the bound conversation",
+                    ));
+                }
+            }
+        }
+        if gdn_idx != checkpoint.data.gdn_layers.len() {
+            return Err(ModelError::StateFormat(
+                "checkpoint layer list does not match the bound conversation",
+            ));
+        }
+        if let Some(saved) = &checkpoint.data.last_trunk_hidden
+            && saved.len() != self.scratch.dims.hidden
+        {
+            return Err(ModelError::StateFormat(
+                "checkpoint hidden width does not match the bound conversation",
+            ));
+        }
+        let trunk_stamp = cache.trunk_stamp_at(n).ok_or(ModelError::StateFormat(
+            "the bound conversation has no write epoch at the checkpoint position",
+        ))?;
+        let mtp_stamp = match checkpoint.data.mtp_seq_len {
+            Some(m) => Some(cache.mtp_stamp_at(m).ok_or(ModelError::StateFormat(
+                "the bound conversation has no MTP write epoch at the checkpoint position",
+            ))?),
+            None => None,
+        };
+        Ok(Qwen35Checkpoint {
+            data: std::sync::Arc::clone(&checkpoint.data),
+            cache_id: cache.cache_id(),
+            trunk_stamp,
+            mtp_stamp,
+        })
+    }
+
+    fn checkpoint_serialized_bytes(
+        &self,
+        weights: &Self::Weights,
+        checkpoint: &Self::Checkpoint,
+    ) -> Result<usize, Self::Error> {
+        let mut sink = state_io::CountingSink::new();
+        self.write_checkpoint(weights, checkpoint, &mut sink)?;
+        Ok(sink.count())
+    }
+
+    fn write_checkpoint(
+        &self,
+        weights: &Self::Weights,
+        checkpoint: &Self::Checkpoint,
+        dst: &mut dyn std::io::Write,
+    ) -> Result<usize, Self::Error> {
+        if !self.supports_checkpoints(weights) {
+            return Err(ModelError::CheckpointUnsupported);
+        }
+        let mut w = HashingWriter::new(dst);
+        self.write_config_stream(&mut w, state_io::CHECKPOINT_MAGIC)?;
+        let data = &checkpoint.data;
+        state_io::write_len_u64(&mut w, data.trunk_position)?;
+        match data.mtp_seq_len {
+            Some(m) => {
+                w.byte(1)?;
+                state_io::write_len_u64(&mut w, m)?;
+            }
+            None => w.byte(0)?,
+        }
+        match &data.last_trunk_hidden {
+            Some(hidden) => {
+                w.byte(1)?;
+                state_io::write_len_u32(&mut w, hidden.len())?;
+                w.f32_slice(hidden)?;
+            }
+            None => w.byte(0)?,
+        }
+        for saved in &data.gdn_layers {
+            state_io::write_len_u32(&mut w, saved.conv_window.len())?;
+            w.f32_slice(&saved.conv_window)?;
+            state_io::write_len_u32(&mut w, saved.recurrent_state.len())?;
+            w.f32_slice(&saved.recurrent_state)?;
+        }
+        w.finish_trailer()?;
+        Ok(w.total_bytes())
+    }
+
+    fn read_checkpoint(
+        &self,
+        weights: &Self::Weights,
+        src: &mut dyn std::io::Read,
+    ) -> Result<Self::Checkpoint, Self::Error> {
+        if !self.supports_checkpoints(weights) {
+            return Err(ModelError::CheckpointUnsupported);
+        }
+        let mut r = HashingReader::new(src);
+        self.validate_config_stream(&mut r, state_io::CHECKPOINT_MAGIC)?;
+        let n = state_io::read_len_u64(&mut r)?;
+        let mtp_seq_len = match r.byte()? {
+            0 => None,
+            1 => Some(state_io::read_len_u64(&mut r)?),
+            _ => {
+                return Err(ModelError::StateFormat(
+                    "checkpoint MTP flag must be 0 or 1",
+                ));
+            }
+        };
+        let last_trunk_hidden = match r.byte()? {
+            0 => None,
+            1 => {
+                let len = state_io::read_len_u32(&mut r)?;
+                if len != self.scratch.dims.hidden {
+                    return Err(ModelError::StateFormat(
+                        "checkpoint hidden width does not match this runner",
+                    ));
+                }
+                let mut hidden = vec![0.0_f32; len].into_boxed_slice();
+                r.f32_slice_finite(&mut hidden)?;
+                Some(hidden)
+            }
+            _ => {
+                return Err(ModelError::StateFormat(
+                    "checkpoint hidden flag must be 0 or 1",
+                ));
+            }
+        };
+        let mut gdn_layers = Vec::new();
+        for &kind in self.config.layer_kinds() {
+            let LayerKind::LinearAttention = kind else {
+                continue;
+            };
+            let conv_len = state_io::read_len_u32(&mut r)?;
+            if conv_len != self.gdn_conv_window_len() {
+                return Err(ModelError::StateFormat(
+                    "checkpoint conv-window length does not match this runner",
+                ));
+            }
+            let mut conv_window = vec![0.0_f32; conv_len].into_boxed_slice();
+            r.f32_slice_finite(&mut conv_window)?;
+            let rec_len = state_io::read_len_u32(&mut r)?;
+            if rec_len != self.gdn_recurrent_state_len() {
+                return Err(ModelError::StateFormat(
+                    "checkpoint recurrent-state length does not match this runner",
+                ));
+            }
+            let mut recurrent_state = vec![0.0_f32; rec_len].into_boxed_slice();
+            r.f32_slice_finite(&mut recurrent_state)?;
+            gdn_layers.push(SavedGdnLayer {
+                conv_window,
+                recurrent_state,
+            });
+        }
+        let expected_gdn = self.config.linear_attention_layer_count();
+        if gdn_layers.len() != expected_gdn {
+            return Err(ModelError::StateFormat(
+                "checkpoint linear-attention layer count does not match this runner",
+            ));
+        }
+        r.finish_trailer()?;
+        // Bind to the currently bound cache: identity and write-epoch stamps come from it.
+        let cache = self.seq.cache();
+        cache.check_healthy()?;
+        if n == 0 || n > cache.trunk_position() {
+            return Err(ModelError::StateFormat(
+                "checkpoint position is outside the bound conversation",
+            ));
+        }
+        if mtp_seq_len.is_some() != cache.mtp_seq_len().is_some() {
+            return Err(ModelError::StateFormat(
+                "checkpoint MTP presence does not match the bound conversation",
+            ));
+        }
+        if let Some(m) = mtp_seq_len
+            && m > cache.mtp_seq_len().unwrap_or_default()
+        {
+            return Err(ModelError::StateFormat(
+                "checkpoint MTP position is outside the bound conversation",
+            ));
+        }
+        let trunk_stamp = cache.trunk_stamp_at(n).ok_or(ModelError::StateFormat(
+            "the bound conversation has no write epoch at the checkpoint position",
+        ))?;
+        let mtp_stamp = match mtp_seq_len {
+            Some(m) => Some(cache.mtp_stamp_at(m).ok_or(ModelError::StateFormat(
+                "the bound conversation has no MTP write epoch at the checkpoint position",
+            ))?),
+            None => None,
+        };
+        Ok(Qwen35Checkpoint {
+            data: std::sync::Arc::new(Qwen35CheckpointData {
+                trunk_position: n,
+                mtp_seq_len,
+                gdn_layers,
+                last_trunk_hidden,
+            }),
+            cache_id: cache.cache_id(),
+            trunk_stamp,
+            mtp_stamp,
+        })
+    }
+}
+
+impl Qwen35Runner {
+    /// Writes the stream's opening magic, version, architecture tag, and this runner's
+    /// configuration geometry (a reader validates every field against its own config).
+    fn write_config_stream(
+        &self,
+        w: &mut HashingWriter<'_>,
+        magic: [u8; 4],
+    ) -> std::io::Result<()> {
+        w.bytes(&magic[..])?;
+        w.u32(state_io::FORMAT_VERSION)?;
+        w.u32(state_io::ARCH_QWEN35)?;
+        let config = &self.config;
+        state_io::write_len_u32(w, config.num_layers())?;
+        for &kind in config.layer_kinds() {
+            w.byte(state_io::layer_kind_tag(kind))?;
+        }
+        let attn = config.attention();
+        state_io::write_len_u32(w, attn.num_key_value_heads())?;
+        state_io::write_len_u32(w, attn.head_dim())?;
+        let lin = config.linear_attention();
+        state_io::write_len_u32(w, lin.conv_kernel_dim())?;
+        state_io::write_len_u32(w, lin.num_key_heads())?;
+        state_io::write_len_u32(w, lin.key_head_dim())?;
+        state_io::write_len_u32(w, lin.num_value_heads())?;
+        state_io::write_len_u32(w, lin.value_head_dim())?;
+        state_io::write_len_u32(w, config.hidden_size())?;
+        state_io::write_len_u32(w, config.vocab_size())?;
+        w.byte(state_io::precision_tag(self.kv_precision))?;
+        w.byte(u8::from(config.mtp().num_hidden_layers() == 1))?;
+        Ok(())
+    }
+
+    /// Validates the stream header (magic, version, architecture, and every configuration
+    /// field) against this runner's own configuration before any payload byte is read.
+    fn validate_config_stream(
+        &self,
+        r: &mut HashingReader<'_>,
+        expected_magic: [u8; 4],
+    ) -> Result<(), ModelError> {
+        let mut magic = [0_u8; 4];
+        r.read_into(&mut magic)?;
+        if magic != expected_magic {
+            return Err(ModelError::StateFormat(
+                "stream magic does not match the expected stream kind",
+            ));
+        }
+        let version = r.u32()?;
+        if version != state_io::FORMAT_VERSION {
+            return Err(ModelError::StateFormat(
+                "stream format version does not match this build",
+            ));
+        }
+        let arch = r.u32()?;
+        if arch != state_io::ARCH_QWEN35 {
+            return Err(ModelError::StateFormat(
+                "stream architecture does not match this runner",
+            ));
+        }
+        let config = &self.config;
+        let expect_len = |r: &mut HashingReader<'_>,
+                          expected: usize,
+                          what: &'static str|
+         -> Result<(), ModelError> {
+            let got = state_io::read_len_u32(r)?;
+            if got != expected {
+                return Err(ModelError::StateFormat(what));
+            }
+            Ok(())
+        };
+        expect_len(
+            r,
+            config.num_layers(),
+            "stream layer count does not match this runner",
+        )?;
+        for &kind in config.layer_kinds() {
+            let tag = r.byte()?;
+            if state_io::layer_kind_from_tag(tag) != Some(kind) {
+                return Err(ModelError::StateFormat(
+                    "stream layer schedule does not match this runner",
+                ));
+            }
+        }
+        let attn = config.attention();
+        expect_len(
+            r,
+            attn.num_key_value_heads(),
+            "stream KV-head count does not match this runner",
+        )?;
+        expect_len(
+            r,
+            attn.head_dim(),
+            "stream head dimension does not match this runner",
+        )?;
+        let lin = config.linear_attention();
+        expect_len(
+            r,
+            lin.conv_kernel_dim(),
+            "stream conv kernel does not match this runner",
+        )?;
+        expect_len(
+            r,
+            lin.num_key_heads(),
+            "stream linear key-head count does not match this runner",
+        )?;
+        expect_len(
+            r,
+            lin.key_head_dim(),
+            "stream linear key-head dimension does not match this runner",
+        )?;
+        expect_len(
+            r,
+            lin.num_value_heads(),
+            "stream linear value-head count does not match this runner",
+        )?;
+        expect_len(
+            r,
+            lin.value_head_dim(),
+            "stream linear value-head dimension does not match this runner",
+        )?;
+        expect_len(
+            r,
+            config.hidden_size(),
+            "stream hidden size does not match this runner",
+        )?;
+        expect_len(
+            r,
+            config.vocab_size(),
+            "stream vocabulary size does not match this runner",
+        )?;
+        let precision = r.byte()?;
+        if state_io::precision_from_tag(precision) != Some(self.kv_precision) {
+            return Err(ModelError::StateFormat(
+                "stream KV precision does not match this runner",
+            ));
+        }
+        let mtp = r.byte()?;
+        let mtp_expected = u8::from(config.mtp().num_hidden_layers() == 1);
+        if mtp != mtp_expected {
+            return Err(ModelError::StateFormat(
+                "stream MTP presence does not match this runner",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Writes the bound conversation's full state payload after the header.
+    fn write_state_body(
+        &self,
+        w: &mut HashingWriter<'_>,
+        last_trunk_col: Option<usize>,
+    ) -> Result<(), ModelError> {
+        let cache = self.seq.cache();
+        let n = cache.trunk_position();
+        state_io::write_len_u64(w, n)?;
+        let mtp_seq_len = cache.mtp_seq_len();
+        match mtp_seq_len {
+            Some(m) => {
+                w.byte(1)?;
+                state_io::write_len_u64(w, m)?;
+            }
+            None => w.byte(0)?,
+        }
+        let last_trunk_hidden = last_trunk_col
+            .and_then(|col| {
+                if self.seq.trunk().start_pos().checked_add(col) == Some(n - 1) {
+                    self.seq.trunk().col(col)
+                } else {
+                    None
+                }
+            })
+            .map(<[f32]>::to_vec);
+        match &last_trunk_hidden {
+            Some(hidden) => {
+                w.byte(1)?;
+                state_io::write_len_u32(w, hidden.len())?;
+                w.f32_slice(hidden)?;
+            }
+            None => w.byte(0)?,
+        }
+        for i in 0..cache.num_layers() {
+            let idx = self
+                .config
+                .layer_index(i)
+                .map_err(|_| ModelError::InternalInvariant)?;
+            match cache.layer(idx) {
+                Some(LayerStateSlot::FullAttention(kv)) => {
+                    kv.write_active(w)?;
+                }
+                Some(LayerStateSlot::LinearAttention(gdn)) => {
+                    state_io::write_len_u32(w, gdn.conv_window().len())?;
+                    w.f32_slice(gdn.conv_window())?;
+                    state_io::write_len_u32(w, gdn.recurrent_state().len())?;
+                    w.f32_slice(gdn.recurrent_state())?;
+                }
+                None => return Err(ModelError::InternalInvariant),
+            }
+        }
+        if let Some(mtp) = cache.mtp_kv_buffer() {
+            mtp.write_active(w)?;
+        }
+        Ok(())
+    }
+
+    /// Reads and commits a full state payload into the bound conversation. Header and bounds
+    /// checks run before `*mutated` flips true, leaving the bound conversation untouched on
+    /// rejection; once payload writes start (`*mutated = true`), the trailer is verified
+    /// before committing and any failure resets the bound conversation cleanly.
+    fn read_state_body(
+        &mut self,
+        r: &mut HashingReader<'_>,
+        mutated: &mut bool,
+    ) -> Result<(), ModelError> {
+        self.validate_config_stream(r, state_io::STATE_MAGIC)?;
+        let n = state_io::read_len_u64(r)?;
+        if n == 0 || n > self.seq.cache().max_seq_len() {
+            return Err(ModelError::StateFormat(
+                "stream sequence length is outside this runner's context window",
+            ));
+        }
+        let mtp_seq_len = match r.byte()? {
+            0 => None,
+            1 => {
+                let m = state_io::read_len_u64(r)?;
+                if m > n {
+                    return Err(ModelError::StateFormat(
+                        "stream MTP position exceeds the sequence length",
+                    ));
+                }
+                Some(m)
+            }
+            _ => return Err(ModelError::StateFormat("stream MTP flag must be 0 or 1")),
+        };
+        if mtp_seq_len.is_some() != self.seq.cache().mtp_seq_len().is_some() {
+            return Err(ModelError::StateFormat(
+                "stream MTP presence does not match this runner",
+            ));
+        }
+        let hidden = self.scratch.dims.hidden;
+        let last_trunk_hidden = match r.byte()? {
+            0 => None,
+            1 => {
+                let len = state_io::read_len_u32(r)?;
+                if len != hidden {
+                    return Err(ModelError::StateFormat(
+                        "stream hidden width does not match this runner",
+                    ));
+                }
+                let mut values = vec![0.0_f32; len].into_boxed_slice();
+                r.f32_slice_finite(&mut values)?;
+                Some(values)
+            }
+            _ => return Err(ModelError::StateFormat("stream hidden flag must be 0 or 1")),
+        };
+        // Payload begins: every following failure resets the bound conversation.
+        *mutated = true;
+        self.seq.cache_mut().mark_poisoned();
+        for i in 0..self.config.num_layers() {
+            let idx = self
+                .config
+                .layer_index(i)
+                .map_err(|_| ModelError::InternalInvariant)?;
+            let slot = self
+                .seq
+                .cache_mut()
+                .layer_mut(idx)
+                .ok_or(ModelError::InternalInvariant)?;
+            match slot {
+                LayerStateSlot::FullAttention(kv) => {
+                    kv.read_active(r, n)?;
+                }
+                LayerStateSlot::LinearAttention(gdn) => {
+                    let conv_len = state_io::read_len_u32(r)?;
+                    if conv_len != gdn.conv_window().len() {
+                        return Err(ModelError::StateFormat(
+                            "stream conv-window length does not match this runner",
+                        ));
+                    }
+                    let mut conv_window = vec![0.0_f32; conv_len].into_boxed_slice();
+                    r.f32_slice_finite(&mut conv_window)?;
+                    let rec_len = state_io::read_len_u32(r)?;
+                    if rec_len != gdn.recurrent_state().len() {
+                        return Err(ModelError::StateFormat(
+                            "stream recurrent-state length does not match this runner",
+                        ));
+                    }
+                    let mut recurrent_state = vec![0.0_f32; rec_len].into_boxed_slice();
+                    r.f32_slice_finite(&mut recurrent_state)?;
+                    gdn.restore_state(&conv_window, &recurrent_state)
+                        .map_err(ModelError::Gdn)?;
+                }
+            }
+        }
+        if self.seq.cache().mtp_seq_len().is_some() {
+            let mtp = self
+                .seq
+                .cache_mut()
+                .mtp_kv_buffer_mut()
+                .ok_or(ModelError::MtpNotConfigured)?;
+            mtp.read_active(r, mtp_seq_len.unwrap_or_default())?;
+        }
+        r.finish_trailer().map_err(std::io::Error::from)?;
+        // Commit: fresh write epochs, restored hidden column, healthy cache.
+        self.seq.cache_mut().commit_restored_state(n, mtp_seq_len);
+        self.stage_digests.clear();
+        self.projected_logit_cols = 0;
+        self.accel_gdn_snap_pass_seq = None;
+        self.seq.draft_mut().clear();
+        if let Some(saved) = last_trunk_hidden {
+            self.seq.trunk_mut().buffer_mut()[..hidden].copy_from_slice(&saved);
+            self.seq.trunk_mut().set_valid(n - 1, 1);
+        } else {
+            self.seq.trunk_mut().clear();
+        }
+        Ok(())
+    }
+
+    /// The conv-window length of one linear-attention layer (a checkpoint reader's geometry
+    /// cross-check before its buffers are allocated).
+    fn gdn_conv_window_len(&self) -> usize {
+        let lin = self.config.linear_attention();
+        let conv_dim = lin.num_key_heads() * lin.key_head_dim() * 2
+            + lin.num_value_heads() * lin.value_head_dim();
+        conv_dim * lin.conv_kernel_dim()
+    }
+
+    /// The recurrent-state length of one linear-attention layer.
+    fn gdn_recurrent_state_len(&self) -> usize {
+        let lin = self.config.linear_attention();
+        lin.num_value_heads() * lin.key_head_dim() * lin.value_head_dim()
     }
 }
 
@@ -2282,6 +2931,9 @@ pub enum ModelError {
     CheckpointUnsupported,
     /// A sequence checkpoint needs a captured trunk position of at least one token.
     CheckpointEmpty,
+    /// A streamed sequence state or checkpoint failed a header, framing, or geometry check
+    /// against this runner's configuration.
+    StateFormat(&'static str),
     CapacityOverflow,
     InternalInvariant,
     WeightProvider(&'static str),
@@ -2294,6 +2946,18 @@ pub enum ModelError {
     /// Grammar-constrained sampling failed: masking found no viable token, or the chosen
     /// token left no live parse.
     Grammar(crate::grammar::GrammarError),
+}
+
+impl From<StateIoError> for ModelError {
+    fn from(err: StateIoError) -> Self {
+        Self::Cache(CacheError::Stream(err.to_string()))
+    }
+}
+
+impl From<std::io::Error> for ModelError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Cache(CacheError::Stream(err.to_string()))
+    }
 }
 
 impl From<CacheError> for ModelError {
@@ -2371,6 +3035,9 @@ impl fmt::Display for ModelError {
                     f,
                     "a sequence checkpoint needs a trunk position of at least 1"
                 )
+            }
+            Self::StateFormat(what) => {
+                write!(f, "streamed sequence state rejected: {what}")
             }
             Self::CapacityOverflow => write!(f, "model buffer capacity overflow"),
             Self::InternalInvariant => write!(f, "internal runner state invariant violated"),
@@ -2567,7 +3234,7 @@ mod tests {
         }
     }
 
-    fn tiny_hybrid_config() -> Result<ModelConfig, Box<dyn std::error::Error>> {
+    pub(super) fn tiny_hybrid_config() -> Result<ModelConfig, Box<dyn std::error::Error>> {
         let attention = AttentionSpec::new(4, 2, 16, true)?;
         let linear = LinearAttentionSpec::new(4, 2, 8, 4, 8)?;
         let rope = RopeSpec::new(10_000.0, 8, 16, true, [2, 1, 1])?;
@@ -4210,12 +4877,15 @@ mod checkpoint_tests {
         assert!(!runner.supports_checkpoints(&weights));
         weights.has_accel = false;
         let checkpoint = runner.capture_checkpoint(&weights, None)?;
-        assert!(checkpoint.last_trunk_hidden.is_none(), "no column named");
+        assert!(
+            checkpoint.data.last_trunk_hidden.is_none(),
+            "no column named"
+        );
         let named = runner.capture_checkpoint(&weights, Some(0))?;
-        assert!(named.last_trunk_hidden.is_some());
+        assert!(named.data.last_trunk_hidden.is_some());
         let ignored = runner.capture_checkpoint(&weights, Some(5))?;
         assert!(
-            ignored.last_trunk_hidden.is_none(),
+            ignored.data.last_trunk_hidden.is_none(),
             "a column not naming position N - 1 is ignored"
         );
         let other = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
@@ -4275,6 +4945,519 @@ mod checkpoint_tests {
             runner.restore_checkpoint(&mut weights, &ckpt_mtp4),
             Err(ModelError::Cache(CacheError::CheckpointStale))
         ));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod state_stream_tests {
+    //! Streamed sequence-state and checkpoint serialization for the Qwen3.8 runner.
+
+    use std::io::Cursor;
+
+    use fwe_core::attention::KvPrecision;
+    use fwe_core::config::{AttentionSpec, LinearAttentionSpec, ModelConfig, MtpSpec, RopeSpec};
+
+    use super::tests::SyntheticWeights;
+    use super::*;
+    use crate::runner::ModelRunner;
+    use crate::stage_digest::StageDigest;
+    use crate::state_io::test_support::{find_u64, fnv1a64};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type GreedyRun = Result<(Vec<u32>, Vec<(StageId, u64)>), Box<dyn std::error::Error>>;
+
+    fn hybrid_config(mtp: usize) -> Result<ModelConfig, Box<dyn std::error::Error>> {
+        hybrid_config_head(32, mtp)
+    }
+
+    fn hybrid_config_head(
+        head_dim: usize,
+        mtp: usize,
+    ) -> Result<ModelConfig, Box<dyn std::error::Error>> {
+        let attention = AttentionSpec::new(4, 2, head_dim, true)?;
+        let linear = LinearAttentionSpec::new(4, 2, 8, 4, 8)?;
+        let rope = RopeSpec::new(10_000.0, 8, head_dim, true, [2, 1, 1])?;
+        Ok(ModelConfig::new(
+            32,
+            64,
+            24,
+            128,
+            1e-6,
+            false,
+            0,
+            vec![
+                LayerKind::LinearAttention,
+                LayerKind::LinearAttention,
+                LayerKind::LinearAttention,
+                LayerKind::FullAttention,
+            ],
+            attention,
+            linear,
+            rope,
+            MtpSpec::new(mtp, false),
+        )?)
+    }
+
+    fn greedy_run(
+        runner: &mut Qwen35Runner,
+        weights: &mut SyntheticWeights,
+        first_logits: &[f32],
+        count: usize,
+        vocab: usize,
+    ) -> GreedyRun {
+        runner.set_stage_digests_enabled(true);
+        let mut tokens = Vec::with_capacity(count);
+        let mut next = argmax_token(first_logits)?.min((vocab - 1) as u32);
+        for _ in 0..count {
+            let logits = runner.forward_columns(weights, &[next])?.to_vec();
+            tokens.push(next);
+            next = argmax_token(&logits)?.min((vocab - 1) as u32);
+        }
+        let digests = runner.stage_digests().to_vec();
+        runner.set_stage_digests_enabled(false);
+        Ok((tokens, digests))
+    }
+
+    fn round_trip(mtp: usize, precision: KvPrecision) -> TestResult {
+        let cfg = hybrid_config(mtp)?;
+        let vocab = cfg.vocab_size();
+        let mut writer = Qwen35Runner::new_boxed(cfg.clone(), 64, precision)?;
+        let mut w = SyntheticWeights::new(&cfg);
+        let prompt = [3_u32, 7, 19, 5, 11];
+        let first_logits = writer.forward_columns(&mut w, &prompt)?.to_vec();
+        let last_col = Some(prompt.len() - 1);
+        let size = writer.state_serialized_bytes(&w, last_col)?;
+        let mut stream = Vec::with_capacity(size);
+        let written = writer.write_state(&w, last_col, &mut stream)?;
+        assert_eq!(&stream[..4], &state_io::STATE_MAGIC);
+        assert_eq!(size, written, "state_serialized_bytes matches write_state");
+
+        let mut reader = Qwen35Runner::new_boxed(cfg.clone(), 64, precision)?;
+        let mut r = SyntheticWeights::new(&cfg);
+        let restored = reader.read_state(&mut r, &mut Cursor::new(&stream))?;
+        assert_eq!(restored, prompt.len(), "every token restores");
+        assert!(
+            reader.trunk_hidden_col(0).is_some(),
+            "last trunk hidden column restores at col 0"
+        );
+
+        let mut rewritten = Vec::new();
+        reader.write_state(&r, Some(0), &mut rewritten)?;
+        assert_eq!(
+            stream, rewritten,
+            "the restored state re-serializes identically"
+        );
+
+        let mut cold = Qwen35Runner::new_boxed(cfg.clone(), 64, precision)?;
+        let mut wc = SyntheticWeights::new(&cfg);
+        let cold_logits = cold.forward_columns(&mut wc, &prompt)?.to_vec();
+        if mtp == 1 {
+            // One MTP draft step directly from the restored trunk column matches the cold run's
+            // last column (`prompt.len() - 1`) before any new trunk decode overwrites `trunk`.
+            let pos = u32::try_from(prompt.len() - 1)?;
+            let cold_draft = cold.forward_mtp_draft_from_trunk_col(
+                &mut wc,
+                prompt[prompt.len() - 1],
+                prompt.len() - 1,
+                pos,
+            )?;
+            let hot_draft = reader.forward_mtp_draft_from_trunk_col(
+                &mut r,
+                prompt[prompt.len() - 1],
+                0,
+                pos,
+            )?;
+            assert_eq!(
+                cold_draft, hot_draft,
+                "the MTP draft head matches immediately from the restored hidden column"
+            );
+        }
+        let (cold_tokens, cold_digests) = greedy_run(&mut cold, &mut wc, &cold_logits, 16, vocab)?;
+        let (hot_tokens, hot_digests) = greedy_run(&mut reader, &mut r, &first_logits, 16, vocab)?;
+        assert_eq!(hot_tokens, cold_tokens, "restored greedy decode matches");
+        assert_eq!(hot_digests, cold_digests, "restored stage digests match");
+        Ok(())
+    }
+
+    #[test]
+    fn qwen35_state_round_trip_is_bit_exact_at_every_precision() -> TestResult {
+        for precision in [KvPrecision::F32, KvPrecision::F16] {
+            round_trip(1, precision)?;
+            round_trip(0, precision)?;
+        }
+        round_trip_q8_0(1)?;
+        round_trip_q8_0(0)?;
+        Ok(())
+    }
+
+    fn round_trip_q8_0(mtp: usize) -> TestResult {
+        // `Q8_0` quantizes per 32-element block, so the head dimension must align.
+        let cfg = hybrid_config_head(32, mtp)?;
+        let vocab = cfg.vocab_size();
+        let mut writer = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::Q8_0)?;
+        let mut w = SyntheticWeights::new(&cfg);
+        let prompt = [3_u32, 7, 19, 5, 11];
+        let first_logits = writer.forward_columns(&mut w, &prompt)?.to_vec();
+        let mut stream = Vec::new();
+        writer.write_state(&w, Some(prompt.len() - 1), &mut stream)?;
+        let mut reader = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::Q8_0)?;
+        let mut r = SyntheticWeights::new(&cfg);
+        assert_eq!(
+            reader.read_state(&mut r, &mut Cursor::new(&stream))?,
+            prompt.len()
+        );
+        let mut rewritten = Vec::new();
+        reader.write_state(&r, Some(0), &mut rewritten)?;
+        assert_eq!(
+            stream, rewritten,
+            "the Q8_0 state re-serializes identically"
+        );
+        let mut cold = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::Q8_0)?;
+        let mut wc = SyntheticWeights::new(&cfg);
+        let cold_logits = cold.forward_columns(&mut wc, &prompt)?.to_vec();
+        let (cold_tokens, _) = greedy_run(&mut cold, &mut wc, &cold_logits, 16, vocab)?;
+        let (hot_tokens, _) = greedy_run(&mut reader, &mut r, &first_logits, 16, vocab)?;
+        assert_eq!(
+            hot_tokens, cold_tokens,
+            "the Q8_0 restore decodes identically"
+        );
+        Ok(())
+    }
+
+    fn sealed_stream(mut stream: Vec<u8>) -> Vec<u8> {
+        // Reseal a patched stream: recompute the checksum over the payload and rewrite the
+        // trailer so only the targeted field differs.
+        let payload_end = stream.len() - 20;
+        let checksum = fnv1a64(&stream[..payload_end]);
+        stream[payload_end + 12..payload_end + 20].copy_from_slice(&checksum.to_le_bytes());
+        stream
+    }
+
+    #[test]
+    fn qwen35_state_guards_reject_corruption_before_or_cleanly_after_mutation() -> TestResult {
+        let cfg = hybrid_config(0)?;
+        let mut writer = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
+        let mut w = SyntheticWeights::new(&cfg);
+        let prompt = [3_u32, 7, 19, 5, 11];
+        let _ = writer.forward_columns(&mut w, &prompt)?;
+        let mut stream = Vec::new();
+        writer.write_state(&w, None, &mut stream)?;
+
+        // Header truncation leaves pre-existing conversation untouched; mid-payload and
+        // trailer cuts reset the half-written conversation clean.
+        for (cut, expect_pos) in [
+            (8usize, 1usize),
+            (stream.len() / 2, 0),
+            (stream.len() - 10, 0),
+        ] {
+            let mut reader = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
+            let mut r = SyntheticWeights::new(&cfg);
+            let _ = reader.forward_columns(&mut r, &[9])?;
+            assert!(
+                reader
+                    .read_state(&mut r, &mut Cursor::new(&stream[..cut]))
+                    .is_err(),
+                "a stream cut at {cut} is rejected"
+            );
+            assert_eq!(
+                reader.trunk_position(),
+                expect_pos,
+                "cut at {cut} leaves expected position {expect_pos}"
+            );
+            assert!(!reader.seq.cache().is_poisoned());
+        }
+
+        // Wrong magic, version, and architecture tag fail before mutating the bound state.
+        for (offset, what) in [(0usize, "magic"), (4, "version"), (8, "arch")] {
+            let mut patched = stream.clone();
+            patched[offset] ^= 0xff;
+            let mut reader = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
+            let mut r = SyntheticWeights::new(&cfg);
+            let _ = reader.forward_columns(&mut r, &[9])?;
+            assert!(
+                reader
+                    .read_state(&mut r, &mut Cursor::new(&patched))
+                    .is_err(),
+                "a wrong {what} is rejected"
+            );
+            assert_eq!(
+                reader.trunk_position(),
+                1,
+                "a bad {what} leaves the bound conversation untouched"
+            );
+        }
+
+        // A checkpoint stream (`FWEC`) fed to `read_state`, and a state stream (`FWES`) fed
+        // to `read_checkpoint`, are both rejected on their opening magics.
+        let ckpt = writer.capture_checkpoint(&w, Some(prompt.len() - 1))?;
+        let mut ckpt_stream = Vec::new();
+        writer.write_checkpoint(&w, &ckpt, &mut ckpt_stream)?;
+        assert_eq!(&ckpt_stream[..4], &state_io::CHECKPOINT_MAGIC);
+        {
+            let mut reader = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
+            let mut r = SyntheticWeights::new(&cfg);
+            let _ = reader.forward_columns(&mut r, &[9])?;
+            assert!(
+                reader
+                    .read_state(&mut r, &mut Cursor::new(&ckpt_stream))
+                    .is_err(),
+                "checkpoint stream rejected by read_state"
+            );
+            assert_eq!(reader.trunk_position(), 1);
+            assert!(
+                reader
+                    .read_checkpoint(&r, &mut Cursor::new(&stream))
+                    .is_err(),
+                "state stream rejected by read_checkpoint"
+            );
+            // Even when ONLY the 4-byte opening magic is swapped and the trailer is resealed,
+            // `validate_config_stream` rejects both cross-kind streams before payload reads.
+            let mut state_as_ckpt = stream.clone();
+            state_as_ckpt[..4].copy_from_slice(&state_io::CHECKPOINT_MAGIC);
+            let state_as_ckpt = sealed_stream(state_as_ckpt);
+            assert!(
+                reader
+                    .read_state(&mut r, &mut Cursor::new(&state_as_ckpt))
+                    .is_err()
+            );
+            assert_eq!(reader.trunk_position(), 1);
+            let mut ckpt_as_state = ckpt_stream.clone();
+            ckpt_as_state[..4].copy_from_slice(&state_io::STATE_MAGIC);
+            let ckpt_as_state = sealed_stream(ckpt_as_state);
+            assert!(
+                reader
+                    .read_checkpoint(&r, &mut Cursor::new(&ckpt_as_state))
+                    .is_err()
+            );
+        }
+
+        // A single flipped payload byte fails the trailer checksum.
+        let mut flipped = stream.clone();
+        let mid = flipped.len() / 2;
+        flipped[mid] ^= 0x01;
+        let mut reader = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
+        let mut r = SyntheticWeights::new(&cfg);
+        let _ = reader.forward_columns(&mut r, &[9])?;
+        assert!(
+            reader
+                .read_state(&mut r, &mut Cursor::new(&flipped))
+                .is_err()
+        );
+        assert_eq!(
+            reader.trunk_position(),
+            0,
+            "a checksum failure leaves the conversation reset"
+        );
+
+        // A NaN f32 with a valid recomputed checksum is rejected by the finiteness gates.
+        let mut nan_stream = stream.clone();
+        let nan_offset = nan_stream.len() - 28 - 40;
+        nan_stream[nan_offset..nan_offset + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+        let nan_stream = sealed_stream(nan_stream);
+        let mut reader = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
+        let mut r = SyntheticWeights::new(&cfg);
+        let _ = reader.forward_columns(&mut r, &[9])?;
+        assert!(
+            reader
+                .read_state(&mut r, &mut Cursor::new(&nan_stream))
+                .is_err(),
+            "a NaN payload value is rejected even with a valid checksum"
+        );
+        assert_eq!(reader.trunk_position(), 0);
+
+        // Zero or oversized sequence lengths, MTP-presence mismatches, and `m > n` are
+        // rejected before any mutation.
+        let seq_len_offset = find_u64(&stream, prompt.len() as u64).ok_or("seq_len offset")?;
+        for bad_len in [0_u64, 65_u64] {
+            let mut bad = stream.clone();
+            bad[seq_len_offset..seq_len_offset + 8].copy_from_slice(&bad_len.to_le_bytes());
+            let bad = sealed_stream(bad);
+            let mut reader = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
+            let mut r = SyntheticWeights::new(&cfg);
+            let _ = reader.forward_columns(&mut r, &[9, 10])?;
+            assert!(reader.read_state(&mut r, &mut Cursor::new(&bad)).is_err());
+            assert_eq!(
+                reader.trunk_position(),
+                2,
+                "bad seq_len {bad_len} leaves the bound conversation untouched"
+            );
+        }
+        // Splicing `mtp_flag = 1, m = 1` into a non-MTP stream (keeping the header's `mtp = 0`)
+        // must be rejected by the pre-mutation MTP-presence check without resetting state.
+        {
+            let mtp_flag_off = seq_len_offset + 8;
+            let mut bad_mtp_presence = Vec::with_capacity(stream.len() + 8);
+            bad_mtp_presence.extend_from_slice(&stream[..mtp_flag_off]);
+            bad_mtp_presence.push(1);
+            bad_mtp_presence.extend_from_slice(&1_u64.to_le_bytes());
+            bad_mtp_presence.extend_from_slice(&stream[mtp_flag_off + 1..]);
+            let bad_mtp_presence = sealed_stream(bad_mtp_presence);
+            let mut reader = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
+            let mut r = SyntheticWeights::new(&cfg);
+            let _ = reader.forward_columns(&mut r, &[9, 10])?;
+            assert!(
+                reader
+                    .read_state(&mut r, &mut Cursor::new(&bad_mtp_presence))
+                    .is_err()
+            );
+            assert_eq!(
+                reader.trunk_position(),
+                2,
+                "MTP-presence mismatch must fail before mutating the bound conversation"
+            );
+        }
+        // On an MTP-configured runner, `m > n` in the state header fails before mutation.
+        {
+            let cfg_mtp = hybrid_config(1)?;
+            let mut w_mtp = Qwen35Runner::new_boxed(cfg_mtp.clone(), 64, KvPrecision::F32)?;
+            let mut wm = SyntheticWeights::new(&cfg_mtp);
+            let _ = w_mtp.forward_columns(&mut wm, &prompt)?;
+            w_mtp.sync_mtp_kv_from_trunk_col(&mut wm, prompt[1], 0, 0)?;
+            let mut mtp_stream = Vec::new();
+            w_mtp.write_state(&wm, None, &mut mtp_stream)?;
+            let mtp_n_off = find_u64(&mtp_stream, prompt.len() as u64).ok_or("mtp n offset")?;
+            assert_eq!(mtp_stream[mtp_n_off + 8], 1);
+            let over_m = (prompt.len() as u64) + 1;
+            mtp_stream[mtp_n_off + 9..mtp_n_off + 17].copy_from_slice(&over_m.to_le_bytes());
+            let mtp_stream = sealed_stream(mtp_stream);
+            let mut reader_mtp = Qwen35Runner::new_boxed(cfg_mtp.clone(), 64, KvPrecision::F32)?;
+            let mut rm = SyntheticWeights::new(&cfg_mtp);
+            let _ = reader_mtp.forward_columns(&mut rm, &[9, 10])?;
+            assert!(
+                reader_mtp
+                    .read_state(&mut rm, &mut Cursor::new(&mtp_stream))
+                    .is_err()
+            );
+            assert_eq!(
+                reader_mtp.trunk_position(),
+                2,
+                "m > n must fail before mutating the bound conversation"
+            );
+        }
+
+        // Trailing garbage after the trailer is rejected.
+        let mut trailing = stream.clone();
+        trailing.push(0);
+        let mut reader = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
+        let mut r = SyntheticWeights::new(&cfg);
+        assert!(
+            reader
+                .read_state(&mut r, &mut Cursor::new(&trailing))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn qwen35_accel_state_refuses_stream_io_and_rebind() -> TestResult {
+        let cfg = hybrid_config(0)?;
+        let mut runner = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
+        let mut weights = SyntheticWeights::new(&cfg);
+        weights.has_accel = true;
+        assert!(runner.state_serialized_bytes(&weights, None).is_err());
+        let mut sink = Vec::new();
+        assert!(runner.write_state(&weights, None, &mut sink).is_err());
+        assert!(
+            runner
+                .read_state(&mut weights, &mut Cursor::new(vec![]))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn qwen35_checkpoints_stream_rebind_across_runners_and_reject_bad_positions() -> TestResult {
+        let cfg = hybrid_config(0)?;
+        let mut writer = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
+        let mut w = SyntheticWeights::new(&cfg);
+        let prompt = [3_u32, 7, 19, 5, 11];
+        let _ = writer.forward_columns(&mut w, &prompt)?;
+        let checkpoint: Qwen35Checkpoint = writer.capture_checkpoint(&w, Some(prompt.len() - 1))?;
+        let size = writer.checkpoint_serialized_bytes(&w, &checkpoint)?;
+        let mut stream = Vec::with_capacity(size);
+        let written = writer.write_checkpoint(&w, &checkpoint, &mut stream)?;
+        assert_eq!(size, written);
+
+        // A fresh runner (a different cache identity) reads and restores the checkpoint.
+        // The checkpoint binds to the reader's own write epochs, so the reader first runs
+        // to at least the checkpointed position.
+        let mut reader = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
+        let mut r = SyntheticWeights::new(&cfg);
+        // Advance and reset `reader` first so its write-epoch counter differs from `writer`'s.
+        let _ = reader.forward_columns(&mut r, &[1, 2])?;
+        reader.reset(&mut r)?;
+        let _ = reader.forward_columns(&mut r, &prompt)?;
+
+        // Trailer checksum corruption and trailing bytes on `FWEC` checkpoint streams fail.
+        let mut bad_ckpt_crc = stream.clone();
+        if let Some(last) = bad_ckpt_crc.last_mut() {
+            *last ^= 0x01;
+        }
+        assert!(
+            reader
+                .read_checkpoint(&r, &mut Cursor::new(&bad_ckpt_crc))
+                .is_err()
+        );
+        let mut trailing_ckpt = stream.clone();
+        trailing_ckpt.push(0);
+        assert!(
+            reader
+                .read_checkpoint(&r, &mut Cursor::new(&trailing_ckpt))
+                .is_err()
+        );
+
+        let restored = reader.read_checkpoint(&r, &mut Cursor::new(&stream))?;
+        assert_eq!(
+            Qwen35Runner::checkpoint_position(&restored),
+            prompt.len(),
+            "the checkpoint rebinds onto the fresh cache"
+        );
+        let _ = reader.forward_columns(&mut r, &[13, 17])?;
+        reader.restore_checkpoint(&mut r, &restored)?;
+        assert_eq!(reader.trunk_position(), prompt.len());
+
+        // An un-rebound checkpoint from `writer` is rejected (foreign `cache_id`); rebinding
+        // in memory stamps `reader`'s `cache_id` and write epochs so `restore_checkpoint`
+        // succeeds, while rejecting a position the target has not reached.
+        assert!(reader.restore_checkpoint(&mut r, &checkpoint).is_err());
+        let rebound = reader.rebind_checkpoint(&r, &checkpoint)?;
+        assert_eq!(Qwen35Runner::checkpoint_position(&rebound), prompt.len());
+        let _ = reader.forward_columns(&mut r, &[19, 23])?;
+        reader.restore_checkpoint(&mut r, &rebound)?;
+        assert_eq!(reader.trunk_position(), prompt.len());
+
+        let mut short = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
+        let mut ws = SyntheticWeights::new(&cfg);
+        let _ = short.forward_columns(&mut ws, &[3])?;
+        assert!(short.rebind_checkpoint(&ws, &checkpoint).is_err());
+
+        // After `read_state` on an MTP-configured runner (`m > 0`), `commit_restored_state`
+        // records both trunk and MTP write epochs so `rebind_checkpoint` and
+        // `restore_checkpoint` succeed on the restored runner.
+        let cfg_mtp = hybrid_config(1)?;
+        let mut w_mtp = Qwen35Runner::new_boxed(cfg_mtp.clone(), 64, KvPrecision::F32)?;
+        let mut wm = SyntheticWeights::new(&cfg_mtp);
+        let _ = w_mtp.forward_columns(&mut wm, &prompt)?;
+        for j in 0..prompt.len() - 1 {
+            w_mtp.sync_mtp_kv_from_trunk_col(&mut wm, prompt[j + 1], j, j as u32)?;
+        }
+        let ckpt_mtp = w_mtp.capture_checkpoint(&wm, Some(prompt.len() - 1))?;
+        let _ = w_mtp.forward_columns(&mut wm, &[21])?;
+        w_mtp.sync_mtp_kv_from_trunk_col(&mut wm, 21, 0, (prompt.len() - 1) as u32)?;
+        let mut full_mtp_stream = Vec::new();
+        w_mtp.write_state(&wm, Some(0), &mut full_mtp_stream)?;
+
+        let mut r_mtp = Qwen35Runner::new_boxed(cfg_mtp.clone(), 64, KvPrecision::F32)?;
+        let mut rm = SyntheticWeights::new(&cfg_mtp);
+        assert_eq!(
+            r_mtp.read_state(&mut rm, &mut Cursor::new(&full_mtp_stream))?,
+            prompt.len() + 1
+        );
+        let rebound_mtp = r_mtp.rebind_checkpoint(&rm, &ckpt_mtp)?;
+        r_mtp.restore_checkpoint(&mut rm, &rebound_mtp)?;
+        assert_eq!(r_mtp.trunk_position(), prompt.len());
+        assert_eq!(r_mtp.seq.cache().mtp_seq_len(), Some(prompt.len() - 1));
         Ok(())
     }
 }

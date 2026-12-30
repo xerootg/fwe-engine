@@ -301,6 +301,72 @@ pub trait ModelRunner {
 
     /// Heap bytes the checkpoint's copied state occupies.
     fn checkpoint_allocated_bytes(checkpoint: &Self::Checkpoint) -> usize;
+
+    /// Exact byte count [`Self::write_state`] emits for the bound conversation's full
+    /// sequence state, refusing an empty conversation (`trunk_position() == 0`).
+    fn state_serialized_bytes(
+        &self,
+        weights: &Self::Weights,
+        last_trunk_col: Option<usize>,
+    ) -> Result<usize, Self::Error>;
+
+    /// Streams the bound conversation's full sequence state (every layer cache, hidden
+    /// column, MTP draft state, and architecture-specific counters) to `dst` in the
+    /// architecture's self-describing little-endian format, refusing an empty conversation
+    /// and returning the total byte count.
+    fn write_state(
+        &self,
+        weights: &Self::Weights,
+        last_trunk_col: Option<usize>,
+        dst: &mut dyn std::io::Write,
+    ) -> Result<usize, Self::Error>;
+
+    /// Restores a full sequence state from `src` into the bound conversation, validating the
+    /// header and sequence bounds against this runner's own configuration before allocating
+    /// payload buffers or mutating the bound conversation, and returning the restored token
+    /// count. A header or bounds failure leaves the bound conversation untouched; a payload
+    /// or trailer failure after mutation started resets the bound conversation clean.
+    fn read_state(
+        &mut self,
+        weights: &mut Self::Weights,
+        src: &mut dyn std::io::Read,
+    ) -> Result<usize, Self::Error>;
+
+    /// Rebinds `checkpoint` (captured by this runner shape, possibly on a different cache)
+    /// onto the currently bound cache: validates its geometry and positions against this
+    /// runner and returns a checkpoint carrying this cache's identity and current write-epoch
+    /// stamps. Essential when a parked conversation and its checkpoints return into a
+    /// different slot before a divergent turn restores one of them.
+    fn rebind_checkpoint(
+        &self,
+        weights: &Self::Weights,
+        checkpoint: &Self::Checkpoint,
+    ) -> Result<Self::Checkpoint, Self::Error>;
+
+    /// Exact byte count [`Self::write_checkpoint`] emits for `checkpoint`.
+    fn checkpoint_serialized_bytes(
+        &self,
+        weights: &Self::Weights,
+        checkpoint: &Self::Checkpoint,
+    ) -> Result<usize, Self::Error>;
+
+    /// Streams `checkpoint`'s copied state to `dst` in the architecture's self-describing
+    /// little-endian format and returns the total byte count.
+    fn write_checkpoint(
+        &self,
+        weights: &Self::Weights,
+        checkpoint: &Self::Checkpoint,
+        dst: &mut dyn std::io::Write,
+    ) -> Result<usize, Self::Error>;
+
+    /// Reads a checkpoint from `src`, validating the header against this runner's own
+    /// configuration and binding it to the currently bound cache's identity and write-epoch
+    /// stamps (the checkpoint's position must not exceed the bound position).
+    fn read_checkpoint(
+        &self,
+        weights: &Self::Weights,
+        src: &mut dyn std::io::Read,
+    ) -> Result<Self::Checkpoint, Self::Error>;
 }
 
 /// Optional Multi-Token Prediction (MTP) draft-head contract for a [`ModelRunner`].

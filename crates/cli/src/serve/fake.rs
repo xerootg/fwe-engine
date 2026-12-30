@@ -24,6 +24,7 @@ use fwe_runtime::sampling::SamplingParams;
 
 use super::checkpoint::SeqCheckpointRing;
 use super::metrics::MetricsState;
+use super::prompt_cache::{PromptCache, PromptCacheEntry, PromptCacheLimit};
 use super::sched::{ClassPriority, PromptChunk, SlotInfo, SlotRun};
 use super::slot::{
     Admission, AdmitError, DecodeTask, GenerationOutcome, GenerationRequest, RequestPhase, SeqId,
@@ -269,6 +270,8 @@ pub(super) struct FakeEngine {
     take_metrics_delay: Duration,
     /// Minimum token spacing between a conversation's sequence checkpoints.
     checkpoint_min_step: usize,
+    /// RAM prompt cache parking conversations displaced from slots.
+    prompt_cache: PromptCache<usize>,
     /// Metrics accumulated since the worker last drained, prompt window included.
     pending: MetricsState,
 }
@@ -277,7 +280,7 @@ pub(super) struct FakeEngine {
 struct FakeConversation {
     n_ctx: usize,
     committed: Vec<u32>,
-    checkpoints: SeqCheckpointRing<()>,
+    checkpoints: SeqCheckpointRing<usize>,
     last_admitted: u64,
     task_priority: ClassPriority,
     last_priority: ClassPriority,
@@ -404,6 +407,7 @@ impl FakeEngine {
                 prefill_delay: Duration::ZERO,
                 take_metrics_delay: Duration::ZERO,
                 checkpoint_min_step: 0,
+                prompt_cache: PromptCache::new(PromptCacheLimit::Disabled),
                 pending: MetricsState::default(),
             },
             log,
@@ -438,6 +442,81 @@ impl FakeEngine {
         for conv in &mut self.conversations {
             conv.checkpoints = SeqCheckpointRing::new(max_checkpoints);
         }
+    }
+
+    /// Sets the RAM prompt cache budget, mirroring `--cache-ram` on the model-backed slot
+    /// (`PromptCacheLimit::Disabled` keeps the cache off, the default).
+    pub(super) fn set_prompt_cache(&mut self, limit: PromptCacheLimit) {
+        self.prompt_cache = PromptCache::new(limit);
+    }
+}
+
+/// Encodes a fake conversation's resident tokens as little-endian `u32`s — the byte stream
+/// the real engine's `write_state` stands in for.
+fn encode_fake_state(tokens: &[u32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(tokens.len() * 4);
+    for token in tokens {
+        bytes.extend_from_slice(&token.to_le_bytes());
+    }
+    bytes
+}
+
+/// Decodes what [`encode_fake_state`] wrote; a malformed stream restores cold.
+fn decode_fake_state(bytes: &[u8]) -> Option<Vec<u32>> {
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|quartet| Some(u32::from_le_bytes(*quartet)))
+        .collect()
+}
+
+/// Restores a parked fake conversation, reusing the whole entry when the prompt continues it
+/// and the entry's best checkpoint otherwise; a malformed stream restores cold.
+fn restore_parked_fake(
+    conv: &mut FakeConversation,
+    entry: PromptCacheEntry<usize>,
+    prompt: &[u32],
+    min_step: usize,
+) -> usize {
+    let (entry_tokens, state_bytes, ring) = entry.into_parts();
+    let Some(decoded) = decode_fake_state(&state_bytes) else {
+        conv.committed.clear();
+        conv.checkpoints.clear();
+        return 0;
+    };
+    if decoded.len() != entry_tokens.len() {
+        conv.committed.clear();
+        conv.checkpoints.clear();
+        return 0;
+    }
+    conv.committed.clear();
+    conv.committed.extend_from_slice(&decoded);
+    conv.checkpoints = ring;
+    let n = conv.committed.len();
+    if n < prompt.len() && prompt.starts_with(&conv.committed) {
+        if conv.checkpoints.max_checkpoints() > 0 && conv.checkpoints.last_token_count() != Some(n)
+        {
+            let committed = conv.committed.clone();
+            conv.checkpoints
+                .insert(n, &committed, conv.last_admitted, min_step, 0);
+        }
+        return n;
+    }
+    if let Some(ckpt) = conv.checkpoints.best_for_prompt(prompt) {
+        let cache_n = ckpt.token_count();
+        let restored = ckpt.tokens().to_vec();
+        conv.committed.clear();
+        conv.committed.extend_from_slice(&restored);
+        conv.checkpoints.truncate_to(cache_n);
+        cache_n
+    } else {
+        conv.committed.clear();
+        conv.checkpoints.clear();
+        0
     }
 }
 
@@ -523,13 +602,60 @@ impl SlotEngine for FakeEngine {
                 slot_n_ctx: conv.n_ctx,
             });
         }
-        // The reuse decision runs on the conversation itself (matching `ModelSlot::reuse_prefix`
-        // in both modes: whole-resident reuse always leaves at least one prompt token to evaluate,
-        // otherwise restores the newest checkpointed prefix, otherwise resets).
+        // The reuse decision runs on the conversation itself, matching `ModelSlot::reuse_prefix`
+        // end to end: the resident state parks when a different prompt displaces it or a parked
+        // entry replaces it, a better parked entry upgrades the slot (taken before parking, so a
+        // one-entry cache can swap two conversations), and whole-resident reuse always leaves at
+        // least one prompt token to evaluate.
         let reuse = {
+            let prompt = request.prompt_tokens.clone();
+            let prompt = &prompt;
+            let min_step = self.checkpoint_min_step;
+            let prompt_cache = &mut self.prompt_cache;
             let conv = &mut self.conversations[seq];
-            let prompt = &request.prompt_tokens;
-            if !conv.committed.is_empty()
+            let reusable = !conv.committed.is_empty();
+            let (slot_reusable, slot_f_keep) = if !reusable {
+                (0, -1.0_f32)
+            } else if conv.committed.len() < prompt.len() && prompt.starts_with(&conv.committed) {
+                (conv.committed.len(), 1.0_f32)
+            } else if let Some(ckpt) = conv.checkpoints.best_for_prompt(prompt) {
+                let reusable_ckpt = ckpt.token_count();
+                (
+                    reusable_ckpt,
+                    reusable_ckpt as f32 / conv.committed.len() as f32,
+                )
+            } else {
+                (0, 0.0_f32)
+            };
+            let taken = prompt_cache
+                .find_better(prompt, conv.n_ctx, slot_reusable, slot_f_keep)
+                .and_then(|idx| prompt_cache.take(idx));
+            if prompt_cache.is_enabled()
+                && reusable
+                && (slot_f_keep < 0.5 || taken.is_some())
+                && !taken
+                    .as_ref()
+                    .is_some_and(|entry| entry.tokens().starts_with(&conv.committed))
+            {
+                let n = conv.committed.len();
+                if conv.checkpoints.max_checkpoints() > 0
+                    && conv.checkpoints.last_token_count() != Some(n)
+                {
+                    let committed = conv.committed.clone();
+                    conv.checkpoints
+                        .insert(n, &committed, conv.last_admitted, min_step, 0);
+                }
+                let state = encode_fake_state(&conv.committed);
+                let entry = PromptCacheEntry::new(
+                    &conv.committed,
+                    state.into_boxed_slice(),
+                    conv.checkpoints.clone(),
+                );
+                prompt_cache.save(entry);
+            }
+            if let Some(entry) = taken {
+                restore_parked_fake(conv, entry, prompt, min_step)
+            } else if reusable
                 && conv.committed.len() < prompt.len()
                 && prompt.starts_with(&conv.committed)
             {
@@ -538,13 +664,9 @@ impl SlotEngine for FakeEngine {
                 if conv.checkpoints.max_checkpoints() > 0
                     && conv.checkpoints.last_token_count() != Some(n)
                 {
-                    conv.checkpoints.insert(
-                        n,
-                        &conv.committed,
-                        conv.last_admitted,
-                        self.checkpoint_min_step,
-                        (),
-                    );
+                    let committed = conv.committed.clone();
+                    conv.checkpoints
+                        .insert(n, &committed, conv.last_admitted, min_step, 0);
                 }
                 n
             } else if let Some(entry) = conv.checkpoints.best_for_prompt(prompt) {
@@ -657,7 +779,7 @@ impl SlotEngine for FakeEngine {
                     &request.prompt_tokens,
                     conv.last_admitted,
                     self.checkpoint_min_step,
-                    (),
+                    0,
                 );
             }
         }
@@ -696,6 +818,31 @@ impl SlotEngine for FakeEngine {
                 "destination conversation {dst} ({}) is not larger than {src} ({})",
                 self.conversations[dst].n_ctx, self.conversations[src].n_ctx
             ));
+        }
+        if self.prompt_cache.is_enabled() {
+            let dst_conv = &mut self.conversations[dst];
+            if !dst_conv.committed.is_empty() {
+                let n = dst_conv.committed.len();
+                if dst_conv.checkpoints.max_checkpoints() > 0
+                    && dst_conv.checkpoints.last_token_count() != Some(n)
+                {
+                    let committed = dst_conv.committed.clone();
+                    dst_conv.checkpoints.insert(
+                        n,
+                        &committed,
+                        dst_conv.last_admitted,
+                        self.checkpoint_min_step,
+                        0,
+                    );
+                }
+                let state = encode_fake_state(&dst_conv.committed);
+                let entry = PromptCacheEntry::new(
+                    &dst_conv.committed,
+                    state.into_boxed_slice(),
+                    dst_conv.checkpoints.clone(),
+                );
+                self.prompt_cache.save(entry);
+            }
         }
         let src_n_ctx = self.conversations[src].n_ctx;
         let dst_n_ctx = self.conversations[dst].n_ctx;
@@ -796,7 +943,7 @@ impl SlotEngine for FakeEngine {
                     &committed,
                     conv.last_admitted,
                     min_step,
-                    (),
+                    0,
                 );
             }
             req.prefill_steps_left -= 1;
@@ -806,7 +953,7 @@ impl SlotEngine for FakeEngine {
                     &req.request.prompt_tokens,
                     conv.last_admitted,
                     min_step,
-                    (),
+                    0,
                 );
             }
         } else {

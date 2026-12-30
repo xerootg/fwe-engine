@@ -974,6 +974,35 @@ impl PleState {
             self.prev_tokens[0] = token_id;
         }
     }
+
+    /// Restores the n-gram predecessor window and dilated convolution history from streamed
+    /// state, validating exact slice lengths and finiteness before mutating any field.
+    pub fn restore_raw(
+        &mut self,
+        prev_tokens: &[u32],
+        conv_history: &[f32],
+    ) -> Result<(), Qwen4Error> {
+        if prev_tokens.len() != self.prev_tokens.len() {
+            return Err(Qwen4Error::SliceLengthMismatch {
+                name: "ple prev_tokens",
+                expected: self.prev_tokens.len(),
+                actual: prev_tokens.len(),
+            });
+        }
+        if conv_history.len() != self.conv_history.len() {
+            return Err(Qwen4Error::SliceLengthMismatch {
+                name: "ple conv_history",
+                expected: self.conv_history.len(),
+                actual: conv_history.len(),
+            });
+        }
+        if !conv_history.iter().all(|v| v.is_finite()) {
+            return Err(Qwen4Error::Math(MathError::NonFiniteValue));
+        }
+        self.prev_tokens.copy_from_slice(prev_tokens);
+        self.conv_history.copy_from_slice(conv_history);
+        Ok(())
+    }
 }
 
 /// Builds the EOS-cut N-gram window `[c_0, c_1, ..., c_{N-1}]` for `token_id` given
@@ -1227,9 +1256,9 @@ pub struct QsaIndexerCache {
     pooled_blocks: usize,
     /// Raw un-normed, un-rotated keys `[max_seq_len * head_dim]`.
     raw_k: Box<[f32]>,
-    /// Compressed, RMSNorm'd, IMRoPE'd block keys `[max_blocks * head_dim]`.
+    /// Compressed, RMSNorm'd, IMRoPE'd block keys `[max_seq_len / compress_ratio * head_dim]`.
     pooled_k: Box<[f32]>,
-    /// M-RoPE position of the first token (`4*g`) in each compressed block `[max_blocks]`.
+    /// M-RoPE position of the first token (`r*g`) in each started block `[max_seq_len.div_ceil(compress_ratio)]`.
     block_first_pos: Box<[MropePosition]>,
     /// Reusable head scratch for block mean + norm + RoPE (zero hot-path allocs).
     mean_scratch: Box<[f32]>,
@@ -1244,6 +1273,7 @@ impl QsaIndexerCache {
         }
         let head_dim = spec.head_dim();
         let max_blocks = max_seq_len / spec.compress_ratio();
+        let max_started_blocks = max_seq_len.div_ceil(spec.compress_ratio());
         let raw_elems = max_seq_len
             .checked_mul(head_dim)
             .ok_or(Qwen4Error::CapacityOverflow)?;
@@ -1257,7 +1287,7 @@ impl QsaIndexerCache {
             pooled_blocks: 0,
             raw_k: vec![0.0_f32; raw_elems].into_boxed_slice(),
             pooled_k: vec![0.0_f32; pooled_elems].into_boxed_slice(),
-            block_first_pos: vec![MropePosition::text(0); max_blocks].into_boxed_slice(),
+            block_first_pos: vec![MropePosition::text(0); max_started_blocks].into_boxed_slice(),
             mean_scratch: vec![0.0_f32; head_dim].into_boxed_slice(),
             pooled_scratch: vec![0.0_f32; head_dim].into_boxed_slice(),
         }))
@@ -1297,6 +1327,83 @@ impl QsaIndexerCache {
     #[must_use]
     pub fn pooled_k_slice(&self) -> &[f32] {
         &self.pooled_k[..self.pooled_blocks * self.spec.head_dim()]
+    }
+
+    /// The `[seq_len * head_dim]` slice of raw per-token indexer keys written so far.
+    #[must_use]
+    pub fn raw_k_active(&self) -> &[f32] {
+        &self.raw_k[..self.seq_len * self.spec.head_dim()]
+    }
+
+    /// The first-token M-RoPE position of every block started so far: the `seq_len /
+    /// compress_ratio` completed blocks plus, when `seq_len % compress_ratio != 0`, the one
+    /// open block whose position `append_raw_k_and_pool` recorded at its first token.
+    ///
+    /// Closing that open block later reads `block_first_pos[open_block]`, so a state
+    /// snapshot must carry all `seq_len.div_ceil(compress_ratio)` positions, not just the
+    /// completed ones.
+    #[must_use]
+    pub fn block_first_pos_active(&self) -> &[MropePosition] {
+        &self.block_first_pos[..self.seq_len.div_ceil(self.spec.compress_ratio())]
+    }
+
+    /// Restores raw keys, pooled block keys, and block first-positions from streamed state,
+    /// validating `seq_len` and every slice length and float before mutating any field.
+    ///
+    /// `block_first_pos` must carry exactly `seq_len.div_ceil(compress_ratio)` positions: the
+    /// completed blocks plus the open block when `seq_len` is not a multiple of
+    /// `compress_ratio`, so the next completed block pools with the correct first position.
+    pub fn restore_raw(
+        &mut self,
+        seq_len: usize,
+        raw_k: &[f32],
+        pooled_k: &[f32],
+        block_first_pos: &[MropePosition],
+    ) -> Result<(), Qwen4Error> {
+        let head_dim = self.spec.head_dim();
+        let r = self.spec.compress_ratio();
+        if seq_len > self.max_seq_len {
+            return Err(Qwen4Error::IndexerCacheFull {
+                max_seq_len: self.max_seq_len,
+            });
+        }
+        let expected_raw = seq_len
+            .checked_mul(head_dim)
+            .ok_or(Qwen4Error::CapacityOverflow)?;
+        let expected_pooled = (seq_len / r)
+            .checked_mul(head_dim)
+            .ok_or(Qwen4Error::CapacityOverflow)?;
+        let expected_pos = seq_len.div_ceil(r);
+        if raw_k.len() != expected_raw {
+            return Err(Qwen4Error::SliceLengthMismatch {
+                name: "indexer raw_k",
+                expected: expected_raw,
+                actual: raw_k.len(),
+            });
+        }
+        if pooled_k.len() != expected_pooled {
+            return Err(Qwen4Error::SliceLengthMismatch {
+                name: "indexer pooled_k",
+                expected: expected_pooled,
+                actual: pooled_k.len(),
+            });
+        }
+        if block_first_pos.len() != expected_pos {
+            return Err(Qwen4Error::SliceLengthMismatch {
+                name: "indexer block_first_pos",
+                expected: expected_pos,
+                actual: block_first_pos.len(),
+            });
+        }
+        if !raw_k.iter().all(|v| v.is_finite()) || !pooled_k.iter().all(|v| v.is_finite()) {
+            return Err(Qwen4Error::Math(MathError::NonFiniteValue));
+        }
+        self.raw_k[..expected_raw].copy_from_slice(raw_k);
+        self.pooled_k[..expected_pooled].copy_from_slice(pooled_k);
+        self.block_first_pos[..expected_pos].copy_from_slice(block_first_pos);
+        self.seq_len = seq_len;
+        self.pooled_blocks = seq_len / r;
+        Ok(())
     }
 
     /// Resets sequence length and pooled block count to 0.
@@ -1389,7 +1496,7 @@ impl QsaIndexerCache {
             self.pooled_k[block_idx * head_dim..(block_idx + 1) * head_dim]
                 .copy_from_slice(&self.pooled_scratch);
             self.pooled_blocks = block_idx + 1;
-        } else if offset_in_block == 0 && block_idx < self.block_first_pos.len() {
+        } else if offset_in_block == 0 {
             self.block_first_pos[block_idx] = position;
         }
 
@@ -2429,6 +2536,91 @@ mod tests {
             MtpSpec::new(0, false),
         );
         assert!(matches!(bad_cfg, Err(Qwen4Error::InvalidPleMetadata(_))));
+
+        // Uneven `max_seq_len % compress_ratio != 0` preserves the trailing partial block's
+        // `block_first_pos` across `block_first_pos_active()` and `restore_raw()`, including
+        // when restored into a larger-capacity cache that subsequently completes that block.
+        let idx_spec = QsaIndexerSpec::new(4, 1, 8, 4, 4)?;
+        let rope_spec = RopeSpec::new(10_000.0, 8, 8, true, [2, 1, 1])?;
+        let rope = RopeTable::from_spec(rope_spec);
+        let norm_w = [1.0_f32; 8];
+        let mut small = QsaIndexerCache::new_boxed(idx_spec, 6)?;
+        let mut direct_large = QsaIndexerCache::new_boxed(idx_spec, 12)?;
+        for t in 0..6usize {
+            let mut k = [0.0_f32; 8];
+            for (d, slot) in k.iter_mut().enumerate() {
+                *slot = ((t * 7 + d + 1) as f32) * 0.125;
+            }
+            let pos = MropePosition::text((t as u32) * 3 + 5);
+            small.append_raw_k_and_pool(
+                &k,
+                &norm_w,
+                RmsNormConvention::Effective,
+                1e-6,
+                &rope,
+                pos,
+            )?;
+            direct_large.append_raw_k_and_pool(
+                &k,
+                &norm_w,
+                RmsNormConvention::Effective,
+                1e-6,
+                &rope,
+                pos,
+            )?;
+            if t >= 4 {
+                assert_eq!(small.block_first_pos_active().len(), 2);
+                assert_eq!(small.block_first_pos_active()[1], MropePosition::text(17));
+            }
+        }
+        let mut restored_same = QsaIndexerCache::new_boxed(idx_spec, 6)?;
+        restored_same.restore_raw(
+            small.seq_len(),
+            small.raw_k_active(),
+            small.pooled_k_slice(),
+            small.block_first_pos_active(),
+        )?;
+        assert_eq!(
+            restored_same.block_first_pos_active(),
+            small.block_first_pos_active()
+        );
+
+        let mut restored_large = QsaIndexerCache::new_boxed(idx_spec, 12)?;
+        restored_large.restore_raw(
+            small.seq_len(),
+            small.raw_k_active(),
+            small.pooled_k_slice(),
+            small.block_first_pos_active(),
+        )?;
+        for t in 6..8usize {
+            let mut k = [0.0_f32; 8];
+            for (d, slot) in k.iter_mut().enumerate() {
+                *slot = ((t * 7 + d + 1) as f32) * 0.125;
+            }
+            let pos = MropePosition::text((t as u32) * 3 + 5);
+            direct_large.append_raw_k_and_pool(
+                &k,
+                &norm_w,
+                RmsNormConvention::Effective,
+                1e-6,
+                &rope,
+                pos,
+            )?;
+            restored_large.append_raw_k_and_pool(
+                &k,
+                &norm_w,
+                RmsNormConvention::Effective,
+                1e-6,
+                &rope,
+                pos,
+            )?;
+        }
+        assert_eq!(restored_large.pooled_blocks(), 2);
+        assert_eq!(
+            restored_large.pooled_k_slice(),
+            direct_large.pooled_k_slice(),
+            "block 1 completed after cross-capacity restore must pool with token 4's position"
+        );
         Ok(())
     }
 }

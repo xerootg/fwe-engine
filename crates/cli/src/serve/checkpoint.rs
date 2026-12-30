@@ -10,8 +10,11 @@
 
 /// One captured checkpoint: the exact prompt/committed tokens at capture, the conversation's
 /// admission id, and the architecture's opaque engine checkpoint.
-#[derive(Debug)]
-pub(super) struct SeqCheckpointEntry<T> {
+#[derive(Debug, Clone)]
+pub(super) struct SeqCheckpointEntry<T>
+where
+    T: Clone,
+{
     /// Exact token count `N >= 1` the checkpoint captured.
     token_count: usize,
     /// The `N` prompt/committed tokens at capture.
@@ -21,7 +24,7 @@ pub(super) struct SeqCheckpointEntry<T> {
     payload: T,
 }
 
-impl<T> SeqCheckpointEntry<T> {
+impl<T: Clone> SeqCheckpointEntry<T> {
     pub(super) fn token_count(&self) -> usize {
         self.token_count
     }
@@ -35,17 +38,38 @@ impl<T> SeqCheckpointEntry<T> {
     }
 }
 
+/// Heap accounting for a checkpoint payload: the model-backed engine reports its copied
+/// buffers, the fake engine's marker payload reports none.
+pub(super) trait CheckpointPayload {
+    fn checkpoint_bytes(&self) -> usize;
+}
+
+impl CheckpointPayload for crate::engine::EngineCheckpoint {
+    fn checkpoint_bytes(&self) -> usize {
+        self.allocated_bytes()
+    }
+}
+
+impl CheckpointPayload for usize {
+    fn checkpoint_bytes(&self) -> usize {
+        0
+    }
+}
+
 /// Bounded, strictly ascending ring of checkpoints for one conversation, generic over the
 /// engine's checkpoint payload so the model-backed slot and the fake engine share it.
-#[derive(Debug)]
-pub(super) struct SeqCheckpointRing<T> {
+#[derive(Debug, Clone)]
+pub(super) struct SeqCheckpointRing<T>
+where
+    T: Clone,
+{
     max_checkpoints: usize,
     entries: Vec<SeqCheckpointEntry<T>>,
     /// Strictly ascending `token_count` of the entries, kept in step with `entries`.
     lengths: Vec<usize>,
 }
 
-impl<T> SeqCheckpointRing<T> {
+impl<T: Clone> SeqCheckpointRing<T> {
     /// A ring holding at most `max_checkpoints` entries (`0` disables checkpoints).
     pub(super) fn new(max_checkpoints: usize) -> Self {
         Self {
@@ -171,6 +195,36 @@ impl<T> SeqCheckpointRing<T> {
     pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.lengths.clear();
+    }
+
+    /// Rebinds every entry's payload through `rebind` (in ring order), keeping the captured
+    /// tokens and counts; any failure aborts before any entry is replaced.
+    pub(super) fn try_map_payloads<E>(
+        &mut self,
+        mut rebind: impl FnMut(&T) -> Result<T, E>,
+    ) -> Result<(), E> {
+        let mut rebound = Vec::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            rebound.push(rebind(&entry.payload)?);
+        }
+        for (entry, payload) in self.entries.iter_mut().zip(rebound) {
+            entry.payload = payload;
+        }
+        Ok(())
+    }
+
+    /// Heap bytes the ring's copies occupy: every entry's token array plus its payload.
+    pub(super) fn allocated_bytes(&self) -> usize
+    where
+        T: CheckpointPayload,
+    {
+        self.entries
+            .iter()
+            .map(|entry| {
+                core::mem::size_of_val(&*entry.tokens)
+                    .saturating_add(entry.payload.checkpoint_bytes())
+            })
+            .sum()
     }
 
     fn refresh_lengths(&mut self) {

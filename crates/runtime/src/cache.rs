@@ -14,6 +14,8 @@ use fwe_core::config::{AttentionSpec, LayerIndex, LayerKind, ModelConfig};
 use fwe_core::gdn::{GdnError, GdnLayerState};
 use fwe_core::quant::{Q8_0_BLOCK_BYTES, QK8_0, f32_to_f16, quantize_q8_0_block};
 
+use crate::state_io::{HashingReader, HashingWriter};
+
 /// Maximum finite magnitude representable in IEEE-754 binary16.
 const F16_MAX_FINITE: f32 = 65_504.0;
 /// Maximum finite magnitude representable in a `Q8_0` block without f16 scale overflow.
@@ -203,6 +205,102 @@ impl LayerKvBuffer {
         }
         self.seq_len += 1;
         Ok(self.seq_len)
+    }
+
+    /// Exact byte count [`Self::write_active`] emits: the active `[0..seq_len]` window of both
+    /// the key and the value buffer at this buffer's precision.
+    #[must_use]
+    pub fn active_bytes(&self) -> usize {
+        let token_stride = self.spec.num_key_value_heads() * self.spec.head_dim();
+        let per_token = match self.precision {
+            KvPrecision::F32 => token_stride * 4,
+            KvPrecision::F16 => token_stride * 2,
+            KvPrecision::Q8_0 => (token_stride / QK8_0) * Q8_0_BLOCK_BYTES,
+        };
+        self.seq_len
+            .checked_mul(per_token)
+            .map_or(usize::MAX, |keys| keys.saturating_mul(2))
+    }
+
+    /// Streams the active `[0..seq_len]` key and value windows to `w` in little-endian
+    /// encoding (`f32` values, `u16` f16 halves, or raw quantized blocks, keys then values).
+    pub(crate) fn write_active(&self, w: &mut HashingWriter<'_>) -> std::io::Result<()> {
+        let token_stride = self.spec.num_key_value_heads() * self.spec.head_dim();
+        match &self.backing {
+            KvBacking::F32 { keys, values } => {
+                let used = self.seq_len * token_stride;
+                w.f32_slice(&keys[..used])?;
+                w.f32_slice(&values[..used])?;
+            }
+            KvBacking::F16 { keys, values } => {
+                let used = self.seq_len * token_stride;
+                w.u16_slice(&keys[..used])?;
+                w.u16_slice(&values[..used])?;
+            }
+            KvBacking::Q8_0 { keys, values } => {
+                let token_bytes = (token_stride / QK8_0) * Q8_0_BLOCK_BYTES;
+                let used = self.seq_len * token_bytes;
+                w.bytes(&keys[..used])?;
+                w.bytes(&values[..used])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores the active window to `seq_len` tokens from `r` (the encoding
+    /// [`Self::write_active`] emits), validating `seq_len` and every value before committing:
+    /// `f32` and f16 halves must be finite, and each 34-byte `Q8_0` block must carry a finite
+    /// f16 scale (`(scale_bits & 0x7c00) != 0x7c00`).
+    pub(crate) fn read_active(
+        &mut self,
+        r: &mut HashingReader<'_>,
+        seq_len: usize,
+    ) -> Result<(), CacheError> {
+        if seq_len > self.max_seq_len {
+            return Err(CacheError::SequenceFull {
+                max_seq_len: self.max_seq_len,
+            });
+        }
+        let token_stride = self.spec.num_key_value_heads() * self.spec.head_dim();
+        let f16_finite = |h: u16| (h & 0x7c00) != 0x7c00;
+        match &mut self.backing {
+            KvBacking::F32 { keys, values } => {
+                let used = seq_len * token_stride;
+                r.f32_slice_finite(&mut keys[..used])?;
+                r.f32_slice_finite(&mut values[..used])?;
+            }
+            KvBacking::F16 { keys, values } => {
+                let used = seq_len * token_stride;
+                r.u16_slice(&mut keys[..used])?;
+                if !keys[..used].iter().all(|&h| f16_finite(h)) {
+                    return Err(CacheError::NonFiniteValue);
+                }
+                r.u16_slice(&mut values[..used])?;
+                if !values[..used].iter().all(|&h| f16_finite(h)) {
+                    return Err(CacheError::NonFiniteValue);
+                }
+            }
+            KvBacking::Q8_0 { keys, values } => {
+                let token_bytes = (token_stride / QK8_0) * Q8_0_BLOCK_BYTES;
+                let used = seq_len * token_bytes;
+                r.read_into(&mut keys[..used])?;
+                r.read_into(&mut values[..used])?;
+                for start in (0..used).step_by(Q8_0_BLOCK_BYTES) {
+                    let scale_bits = u16::from_le_bytes([keys[start], keys[start + 1]]);
+                    if !f16_finite(scale_bits) {
+                        return Err(CacheError::NonFiniteValue);
+                    }
+                }
+                for start in (0..used).step_by(Q8_0_BLOCK_BYTES) {
+                    let scale_bits = u16::from_le_bytes([values[start], values[start + 1]]);
+                    if !f16_finite(scale_bits) {
+                        return Err(CacheError::NonFiniteValue);
+                    }
+                }
+            }
+        }
+        self.seq_len = seq_len;
+        Ok(())
     }
 
     /// Returns a validated `KvCacheView` covering all `seq_len` currently cached tokens.
@@ -835,6 +933,34 @@ impl HybridLayerCache {
     pub(crate) fn mtp_kv_mut(&mut self) -> Option<&mut LayerKvBuffer> {
         self.mtp_kv.as_mut()
     }
+
+    /// Read-only view of the optional MTP draft KV buffer.
+    pub(crate) fn mtp_kv_buffer(&self) -> Option<&LayerKvBuffer> {
+        self.mtp_kv.as_ref()
+    }
+
+    /// Mutable view of the optional MTP draft KV buffer.
+    pub(crate) fn mtp_kv_buffer_mut(&mut self) -> Option<&mut LayerKvBuffer> {
+        self.mtp_kv.as_mut()
+    }
+
+    /// Commits a fully streamed-in sequence state: adopts `n` as the trunk position with
+    /// fresh write epochs, resets and re-advances the MTP epochs, and clears the poison
+    /// flag so the restored state is healthy.
+    pub(crate) fn commit_restored_state(&mut self, n: usize, mtp_seq_len: Option<usize>) {
+        self.trunk_position = n;
+        self.trunk_epochs.reset();
+        self.trunk_epochs.record_advance(n);
+        self.mtp_epochs.reset();
+        if let Some(m) = mtp_seq_len
+            && m > 0
+        {
+            self.mtp_epochs.record_advance(m);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.pass_seq = self.pass_seq.wrapping_add(1);
+        self.poisoned = false;
+    }
 }
 
 impl LayerCache for HybridLayerCache {
@@ -978,6 +1104,8 @@ pub enum CacheError {
     },
     Attention(AttentionError),
     Gdn(GdnError),
+    /// A streamed state read or write failed on the underlying byte transport.
+    Stream(String),
 }
 
 impl fmt::Display for CacheError {
@@ -1029,11 +1157,18 @@ impl fmt::Display for CacheError {
             }
             Self::Attention(err) => write!(f, "attention cache view error: {err}"),
             Self::Gdn(err) => write!(f, "GDN state error: {err}"),
+            Self::Stream(err) => write!(f, "streamed state I/O error: {err}"),
         }
     }
 }
 
 impl std::error::Error for CacheError {}
+
+impl From<std::io::Error> for CacheError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Stream(err.to_string())
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1425,6 +1560,63 @@ mod tests {
         cache_f32.reset();
         assert_eq!(cache_f32.trunk_position(), 0);
         assert_eq!(cache_f32.mtp_seq_len(), Some(0));
+        Ok(())
+    }
+
+    #[test]
+    fn layer_kv_buffer_read_active_rejects_non_finite_f16_and_q8_0_scales()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let spec32 = AttentionSpec::new(2, 1, 32, false)?;
+        let k_tok = [0.25_f32; 32];
+        let v_tok = [-0.5_f32; 32];
+
+        // 1. F16 KV: non-finite half in keys OR in values must return `NonFiniteValue`.
+        let mut f16_buf = LayerKvBuffer::new(spec32, 4, KvPrecision::F16)?;
+        f16_buf.append_token(&k_tok, &v_tok)?;
+        let mut f16_stream = Vec::new();
+        {
+            let mut w = HashingWriter::new(&mut f16_stream);
+            f16_buf.write_active(&mut w)?;
+        }
+        assert_eq!(f16_stream.len(), f16_buf.active_bytes());
+        // Keys occupy bytes `0..64`, values occupy bytes `64..128`.
+        for (offset, bad_half) in [(6usize, 0x7c00_u16), (64 + 10, 0xfe00_u16)] {
+            let mut patched = f16_stream.clone();
+            patched[offset..offset + 2].copy_from_slice(&bad_half.to_le_bytes());
+            let mut cur = std::io::Cursor::new(&patched);
+            let mut r = HashingReader::new(&mut cur);
+            let mut dst = LayerKvBuffer::new(spec32, 4, KvPrecision::F16)?;
+            assert_eq!(
+                dst.read_active(&mut r, 1),
+                Err(CacheError::NonFiniteValue),
+                "F16 non-finite half at byte {offset} must fail"
+            );
+            assert_eq!(dst.seq_len(), 0);
+        }
+
+        // 2. Q8_0 KV: 34-byte block (`[scale_f16_le: 2, quants: 32]`), keys at `0..34`,
+        //    values at `34..68`. Non-finite f16 scale in EITHER keys OR values must fail.
+        let mut q8_buf = LayerKvBuffer::new(spec32, 4, KvPrecision::Q8_0)?;
+        q8_buf.append_token(&k_tok, &v_tok)?;
+        let mut q8_stream = Vec::new();
+        {
+            let mut w = HashingWriter::new(&mut q8_stream);
+            q8_buf.write_active(&mut w)?;
+        }
+        assert_eq!(q8_stream.len(), q8_buf.active_bytes());
+        for (scale_offset, bad_scale) in [(0usize, 0x7c00_u16), (Q8_0_BLOCK_BYTES, 0x7e00_u16)] {
+            let mut patched = q8_stream.clone();
+            patched[scale_offset..scale_offset + 2].copy_from_slice(&bad_scale.to_le_bytes());
+            let mut cur = std::io::Cursor::new(&patched);
+            let mut r = HashingReader::new(&mut cur);
+            let mut dst = LayerKvBuffer::new(spec32, 4, KvPrecision::Q8_0)?;
+            assert_eq!(
+                dst.read_active(&mut r, 1),
+                Err(CacheError::NonFiniteValue),
+                "Q8_0 non-finite block scale at byte {scale_offset} must fail"
+            );
+            assert_eq!(dst.seq_len(), 0);
+        }
         Ok(())
     }
 }
