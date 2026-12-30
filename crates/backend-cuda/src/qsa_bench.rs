@@ -128,18 +128,13 @@ pub const BENCH_COLUMNS: usize = 4;
 pub const MAX_SELECTED: usize =
     Q4_QSA_GROUP_BUDGET * Q4_QSA_COMPRESS_RATIO + (Q4_QSA_COMPRESS_RATIO - 1);
 
-fn xorshift(x: &mut u32) -> u32 {
-    *x ^= *x << 13;
-    *x ^= *x >> 17;
-    *x ^= *x << 5;
-    *x
-}
+use fwe_core::splitmix64::SplitMix64;
 
 /// The first `count` entries of `0..n` after a pseudo-random shuffle, sorted.
-fn random_subset(n: usize, count: usize, x: &mut u32) -> Vec<u32> {
+fn random_subset(n: usize, count: usize, rng: &mut SplitMix64) -> Vec<u32> {
     let mut items: Vec<u32> = (0..n as u32).collect();
     for i in 0..count {
-        let j = i + (xorshift(x) as usize) % (n - i);
+        let j = i + (rng.next_u64() >> 32) as usize % (n - i);
         items.swap(i, j);
     }
     items.truncate(count);
@@ -150,10 +145,10 @@ fn random_subset(n: usize, count: usize, x: &mut u32) -> Vec<u32> {
 /// A sorted random subset of `0..n_pos` with between one and `min(n_pos, MAX_SELECTED)` positions.
 #[must_use]
 pub fn random_selection(n_pos: usize, seed: u32) -> Vec<u32> {
-    let mut x = seed | 1;
+    let mut rng = SplitMix64::new(u64::from(seed));
     let bound = n_pos.min(MAX_SELECTED);
-    let count = 1 + (xorshift(&mut x) as usize) % bound;
-    random_subset(n_pos, count, &mut x)
+    let count = 1 + ((rng.next_u64() >> 32) as usize) % bound;
+    random_subset(n_pos, count, &mut rng)
 }
 
 /// The sparse selection the Indexer makes for a token at position `n_pos - 1`: the raw tail
@@ -167,8 +162,8 @@ pub fn sparse_selection(n_pos: usize, seed: u32) -> Option<Vec<u32>> {
     if g_vis <= Q4_QSA_GROUP_BUDGET {
         return None;
     }
-    let mut x = seed | 1;
-    let blocks = random_subset(g_vis, Q4_QSA_GROUP_BUDGET, &mut x);
+    let mut rng = SplitMix64::new(u64::from(seed));
+    let blocks = random_subset(g_vis, Q4_QSA_GROUP_BUDGET, &mut rng);
     let mut sel = Vec::with_capacity(MAX_SELECTED);
     for b in blocks {
         for k in 0..r as u32 {
@@ -189,6 +184,7 @@ mod live {
     use fwe_core::attention::{AttentionColumn, KvPrecision};
     use fwe_core::backend::BackendError;
     use fwe_core::config::AttentionSpec;
+    use fwe_core::splitmix64::SplitMix64;
 
     use super::{
         BENCH_COLUMNS, MAX_SELECTED, Q4_QSA_HEAD_DIM, Q4_QSA_KV_HEADS, Q4_QSA_Q_HEADS,
@@ -206,12 +202,9 @@ mod live {
 
     /// Deterministic pseudo-random floats in `[-amp, amp]`.
     fn fill_random(dst: &mut [f32], seed: u32, amp: f32) {
-        let mut x = seed | 1;
+        let mut rng = SplitMix64::new(u64::from(seed));
         for v in dst {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            *v = (((x >> 8) as f32) / 8_388_608.0 - 1.0) * amp;
+            *v = ((rng.next_u64() >> 40) as f32 / 8_388_608.0 - 1.0) * amp;
         }
     }
 

@@ -385,28 +385,14 @@ pub fn sparse_gqa_decode_step(
     scores_scratch: &mut [f32],
     output: &mut [f32],
 ) -> Result<(), AttentionError> {
-    let seq_len = kv_cache.seq_len;
-    if selected_positions.is_empty() {
-        return Err(AttentionError::EmptyKvCache);
-    }
-    let mut prev_pos: Option<usize> = None;
-    for &pos in selected_positions {
-        if pos >= seq_len {
-            return Err(AttentionError::InvalidSelectedPosition { pos, seq_len });
-        }
-        if let Some(prev) = prev_pos
-            && pos <= prev
-        {
-            return Err(AttentionError::UnsortedOrDuplicatePositions);
-        }
-        prev_pos = Some(pos);
-    }
+    let positions = KvPositionSet::Sparse(selected_positions);
+    positions.validate(kv_cache.seq_len)?;
     gqa_decode_positions(
         spec,
         query,
         gate,
         kv_cache,
-        KvPositionSet::Sparse(selected_positions),
+        positions,
         scores_scratch,
         output,
     )
@@ -440,28 +426,135 @@ impl AttentionColumn<'static> {
     };
 }
 
-#[derive(Clone, Copy)]
-enum KvPositionSet<'a> {
+/// Ordered set of visible KV positions attended by one query column against a `KvCacheView`.
+#[derive(Debug, Clone, Copy)]
+pub enum KvPositionSet<'a> {
+    /// Dense causal prefix `0..prefix_len`.
     Dense(usize),
+    /// Strictly increasing sparse positions in `0..kv_cache.seq_len()`.
     Sparse(&'a [usize]),
 }
 
 impl KvPositionSet<'_> {
+    /// Number of visible KV positions in this set.
     #[inline]
-    const fn len(self) -> usize {
+    #[must_use]
+    pub const fn len(self) -> usize {
         match self {
             Self::Dense(n) => n,
             Self::Sparse(slice) => slice.len(),
         }
     }
 
+    /// Returns `true` when zero KV positions are selected.
     #[inline]
-    const fn position_at(self, idx: usize) -> usize {
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// Resolves the KV cache token position for `idx in 0..self.len()`.
+    #[inline]
+    #[must_use]
+    pub const fn position_at(self, idx: usize) -> usize {
         match self {
             Self::Dense(_) => idx,
             Self::Sparse(slice) => slice[idx],
         }
     }
+
+    /// Validates non-emptiness, bounds against `seq_len`, and strict monotonicity.
+    pub fn validate(self, seq_len: usize) -> Result<(), AttentionError> {
+        match self {
+            Self::Dense(prefix_len) => {
+                if prefix_len == 0 {
+                    return Err(AttentionError::EmptyKvCache);
+                }
+                if prefix_len > seq_len {
+                    return Err(AttentionError::InvalidSelectedPosition {
+                        pos: prefix_len - 1,
+                        seq_len,
+                    });
+                }
+                Ok(())
+            }
+            Self::Sparse(selected_positions) => {
+                if selected_positions.is_empty() {
+                    return Err(AttentionError::EmptyKvCache);
+                }
+                let mut prev_pos: Option<usize> = None;
+                for &pos in selected_positions {
+                    if pos >= seq_len {
+                        return Err(AttentionError::InvalidSelectedPosition { pos, seq_len });
+                    }
+                    if let Some(prev) = prev_pos
+                        && pos <= prev
+                    {
+                        return Err(AttentionError::UnsortedOrDuplicatePositions);
+                    }
+                    prev_pos = Some(pos);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Immutable inputs for one query column of a host dense-or-sparse GQA batch against a shared
+/// `KvCacheView`.
+#[derive(Debug, Clone, Copy)]
+pub struct SparseGqaColumn<'a> {
+    pub query: &'a [f32],
+    pub gate: Option<&'a [f32]>,
+    pub positions: KvPositionSet<'a>,
+}
+
+impl SparseGqaColumn<'static> {
+    /// Empty placeholder column for initializing fixed-size stack arrays.
+    pub const EMPTY: Self = Self {
+        query: &[],
+        gate: None,
+        positions: KvPositionSet::Dense(0),
+    };
+}
+
+/// Executes the canonical sequential `fwe-core` GQA step across `columns`, writing column `c` into
+/// `output[c * q_dim..(c + 1) * q_dim]` using `scores_scratch`.
+pub fn execute_sparse_gqa_columns_reference(
+    spec: AttentionSpec,
+    kv_cache: KvCacheView<'_>,
+    columns: &[SparseGqaColumn<'_>],
+    scores_scratch: &mut [f32],
+    output: &mut [f32],
+) -> Result<(), AttentionError> {
+    let q_dim = spec
+        .num_attention_heads()
+        .checked_mul(spec.head_dim())
+        .ok_or(AttentionError::CapacityOverflow)?;
+    let expected_out = columns
+        .len()
+        .checked_mul(q_dim)
+        .ok_or(AttentionError::CapacityOverflow)?;
+    if output.len() != expected_out {
+        return Err(AttentionError::SliceLengthMismatch {
+            name: "output",
+            expected: expected_out,
+            actual: output.len(),
+        });
+    }
+    for (c, col) in columns.iter().enumerate() {
+        col.positions.validate(kv_cache.seq_len)?;
+        gqa_decode_positions(
+            spec,
+            col.query,
+            col.gate,
+            kv_cache,
+            col.positions,
+            scores_scratch,
+            &mut output[c * q_dim..(c + 1) * q_dim],
+        )?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

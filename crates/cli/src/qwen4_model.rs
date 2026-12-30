@@ -16,6 +16,7 @@
 
 use std::fmt;
 
+use crate::engine::ComputePlacement;
 use crate::gguf_model::{CudaStateConfig, FpgaSplitConfig};
 use crate::qwen4_fpga::{
     DEFAULT_MOE_FPGA_SHARE, ExpertRows, MoeFpgaError, MoeFpgaPlacement, MoeFpgaSplit, MoeFpgaStats,
@@ -27,17 +28,17 @@ use fwe_backend_cuda::{
     CudaGdnQkvHandles, CudaGeneralLinearMixerHandles, CudaHcDownInjectHandles, CudaKvLayerHandle,
     CudaMatrixHandle, CudaQsaIndexerHandle, CudaSharedExpertHandles,
 };
-use fwe_core::attention::AttentionColumn;
+use fwe_core::attention::{AttentionColumn, KvCacheView, SparseGqaColumn};
 use fwe_core::backend::BackendError;
-use fwe_core::config::LayerKind;
-use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
+use fwe_core::config::{AttentionSpec, LayerKind};
+use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping, GdnHostStep};
 use fwe_core::ggml_quant::{QuantType, dequantize_row};
 use fwe_core::ops::{GdnOutputGateAct, RmsNormConvention, sigmoid, silu};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
-use fwe_core::qwen4::Qwen4Config;
+use fwe_core::qwen4::{QsaIndexerColumn, QsaIndexerSpec, Qwen4Config};
 use fwe_core::tensor::{ColumnBatch, MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 use fwe_formats::gguf::{GgufError, ShardedGgufFile};
-use fwe_runtime::qwen4_model::{QsaColumnScratch, Qwen4RunnerError, Qwen4WeightProvider};
+use fwe_runtime::qwen4_model::{Qwen4RunnerError, Qwen4WeightProvider};
 
 /// Hard cap on a single 2D matrix or 3D expert tensor loaded into host RAM (8 GiB).
 const MAX_SINGLE_TENSOR_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -1327,6 +1328,20 @@ fn cpu_only_without_queue(
 }
 
 impl Qwen4GgufModel {
+    /// Where this model's matrix-vector compute lives after load (`docs/spec/
+    /// scheduler-signals.md`, arithmetic order). Every `qwen4exp` keeps its 3D routed
+    /// experts on the host CPU (`MoeLayerWeights::down_exps` is unconditional), so CUDA
+    /// VRAM offload for the non-expert projections always splits the compute, and so does
+    /// an FPGA share of the expert rows; with neither, the whole model computes on the host
+    /// CPU.
+    pub(crate) fn compute_placement(&self) -> ComputePlacement {
+        if self.cuda.is_some() || self.fpga.is_some() {
+            ComputePlacement::Split
+        } else {
+            ComputePlacement::SingleCpu
+        }
+    }
+
     /// Loads a `qwen4exp` single- or multi-shard GGUF checkpoint.
     ///
     /// Keeps `per_layer_token_embd.weight` lazy on disk (`pread`) and places non-expert
@@ -1413,16 +1428,13 @@ impl Qwen4GgufModel {
             .and_then(|v| v.checked_add(shexp_ff))
             .and_then(|v| v.checked_add(1))
             .ok_or(Qwen4GgufError::DimensionOverflow)?;
-        let hc_fused_out = h
-            .checked_add(hc)
-            .and_then(|v| v.checked_add(hc_dim))
-            .and_then(|v| v.checked_add(hc))
-            .and_then(|v| v.checked_add(hc_di_out))
-            .and_then(|v| v.checked_add(lr))
-            .ok_or(Qwen4GgufError::DimensionOverflow)?;
+        let (hc_fused_in, hc_fused_out) =
+            CudaBackend::hc_mix_staging_dims(hc_dim, hc, lr, MAX_BATCH_COLUMNS)
+                .ok_or(Qwen4GgufError::DimensionOverflow)?;
 
         let max_in_dim = h
             .max(hc_dim)
+            .max(hc_fused_in)
             .max(lr)
             .max(q_dim)
             .max(val_dim)
@@ -1832,6 +1844,11 @@ impl Qwen4GgufModel {
         if let Some(f) = self.fpga.as_mut() {
             f.reset_stats();
         }
+    }
+
+    #[must_use]
+    pub fn cuda_target(&self) -> Option<&fwe_backend_cuda::nvrtc::CudaTarget> {
+        self.cuda.as_ref().map(CudaBackend::target)
     }
 
     #[must_use]
@@ -3650,6 +3667,32 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         })
     }
 
+    fn try_host_gdn_columns(
+        &mut self,
+        layer: usize,
+        step: GdnHostStep<'_>,
+    ) -> Result<bool, Qwen4RunnerError> {
+        if self.cuda_gdn_layers.get(layer).copied().flatten().is_some() {
+            return Ok(false);
+        }
+        let Some(blk) = self.layers.get(layer) else {
+            return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+        };
+        let Qwen4MixerWeights::Linear {
+            conv1d,
+            a_param,
+            dt_bias,
+            norm,
+            ..
+        } = &blk.mixer
+        else {
+            return Err(Qwen4RunnerError::LayerKindMismatch { layer });
+        };
+        let mut job = step.into_job(conv1d, a_param, dt_bias, norm);
+        self.cpu.execute_gdn_columns(&mut job)?;
+        Ok(true)
+    }
+
     fn try_accel_gdn_step(
         &mut self,
         layer: usize,
@@ -3726,7 +3769,9 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         layer: usize,
         is_ffn: bool,
         k: usize,
-        normed_streams: &[f32],
+        streams: &[f32],
+        eps: f32,
+        convention: RmsNormConvention,
         mixed_out: &mut [f32],
         alpha_out: &mut [f32],
     ) -> Result<bool, Qwen4RunnerError> {
@@ -3773,24 +3818,30 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
                 *h_up,
                 hc,
                 cols,
-                normed_streams,
+                streams,
+                &hc_w.norm,
+                eps,
+                convention,
                 mixed_out,
                 alpha_out,
                 || cpu.prewake_all(),
             )
         } else {
             gpu.execute_qwen4_hc_mix_fused(
-                di_handles,
-                *h_up,
-                hc,
-                cols,
-                normed_streams,
-                mixed_out,
+                di_handles, *h_up, hc, cols, streams, &hc_w.norm, eps, convention, mixed_out,
                 alpha_out,
             )
         };
         res.map_err(|err| Qwen4RunnerError::Backend(format!("CUDA fused Qwen4 HC mix: {err}")))?;
         Ok(true)
+    }
+
+    fn has_accel_state(&self) -> bool {
+        self.cuda_gdn_count > 0
+            || self.cuda_qsa_kv_count > 0
+            || self.cuda_qsa_idx_count > 0
+            || self.cuda_mtp_kv.is_some()
+            || self.cuda_mtp_idx.is_some()
     }
 
     fn qsa_on_accel(&self, layer: usize, is_mtp: bool) -> bool {
@@ -3814,14 +3865,37 @@ impl Qwen4WeightProvider for Qwen4GgufModel {
         }
     }
 
-    fn for_each_qsa_column(
+    fn try_host_qsa_indexer_scores(
         &mut self,
-        columns: &mut [QsaColumnScratch],
-        f: &(dyn Fn(usize, &mut QsaColumnScratch) + Sync),
-    ) -> Result<(), Qwen4RunnerError> {
+        spec: QsaIndexerSpec,
+        pooled_k: &[f32],
+        columns: &[QsaIndexerColumn<'_>],
+        scores_stride: usize,
+        scores_out: &mut [f32],
+    ) -> Result<bool, Qwen4RunnerError> {
         self.cpu
-            .for_each_mut(columns, f)
-            .map_err(|err| Qwen4RunnerError::Backend(format!("CPU QSA columns: {err}")))
+            .execute_qsa_indexer_scores(spec, pooled_k, columns, scores_stride, scores_out)?;
+        Ok(true)
+    }
+
+    fn try_host_sparse_gqa_columns(
+        &mut self,
+        spec: AttentionSpec,
+        kv_cache: KvCacheView<'_>,
+        columns: &[SparseGqaColumn<'_>],
+        head_scores_stride: usize,
+        scores_scratch: &mut [f32],
+        output: &mut [f32],
+    ) -> Result<bool, Qwen4RunnerError> {
+        self.cpu.execute_sparse_gqa_columns(
+            spec,
+            kv_cache,
+            columns,
+            head_scores_stride,
+            scores_scratch,
+            output,
+        )?;
+        Ok(true)
     }
 
     fn try_accel_qsa_indexer_score(
@@ -3978,7 +4052,6 @@ pub(crate) mod tests {
     use crate::qwen4_fpga::InjectedFault;
 
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use fwe_core::attention::KvPrecision;
     use fwe_formats::tokenizer::BpeTokenizer;
@@ -3986,10 +4059,8 @@ pub(crate) mod tests {
     use fwe_runtime::qwen4_model::Qwen4Runner;
     use fwe_runtime::runner::{DraftHead, ModelRunner};
 
-    use crate::engine::load_engine;
+    use crate::engine::{EngineLoadOptions, load_engine};
     use crate::gguf_model::FpgaSplitConfig;
-
-    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     enum KvVal {
         U16(u16),
@@ -4143,21 +4214,15 @@ pub(crate) mod tests {
         Ok((vocab, types))
     }
 
-    /// Writes a tiny two-shard Qwen4 GGUF (byte-level vocabulary, MTP head) to a fresh temp
-    /// directory and returns the first shard's path.
+    /// Writes a tiny two-shard Qwen4 GGUF (byte-level vocabulary, MTP head) to a self-cleaning
+    /// temp directory and returns the directory guard alongside the first shard's path.
     pub(crate) fn make_synthetic_two_shard_qwen4(
         merged_layout: bool,
-    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "fwe_qwen4_gguf_test_{}_{}_{}",
-            std::process::id(),
-            id,
-            if merged_layout { "merged" } else { "sep" }
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
-        make_synthetic_two_shard_qwen4_with_geometry(&dir, merged_layout, 16, 8, 16, 64)
+    ) -> Result<(tempfile::TempDir, PathBuf), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let shard1 =
+            make_synthetic_two_shard_qwen4_with_geometry(dir.path(), merged_layout, 16, 8, 16, 64)?;
+        Ok((dir, shard1))
     }
 
     /// Writes a two-shard synthetic Qwen4 GGUF into `dir` with configurable projection widths
@@ -4633,7 +4698,7 @@ pub(crate) mod tests {
     fn two_shard_qwen4_gguf_loads_lazy_engram_and_runs_bit_exact_across_k_and_layouts()
     -> Result<(), Box<dyn std::error::Error>> {
         for merged in [true, false] {
-            let shard1 = make_synthetic_two_shard_qwen4(merged)?;
+            let (_dir, shard1) = make_synthetic_two_shard_qwen4(merged)?;
             let mut sharded = ShardedGgufFile::open(&shard1)?;
             let tok = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
             assert_eq!(tok.vocab_size(), 259);
@@ -4707,26 +4772,32 @@ pub(crate) mod tests {
             // Verify EngineHandle auto-detection and speculative verify/commit exactness vs K=1!
             let mut plain_eng = load_engine(
                 &shard1,
-                2,
-                48,
-                Some(KvPrecision::F32),
-                0,
-                None,
-                false,
-                true,
-                false,
+                EngineLoadOptions {
+                    threads: 2,
+                    max_seq_len: 48,
+                    kv_precision: Some(KvPrecision::F32),
+                    gpu_vram_bytes: 0,
+                    fpga_cfg: None,
+                    use_speculative: false,
+                    accel_qsa: true,
+                    mmap_release_after_use: false,
+                    expert_store: None,
+                },
             )?
             .engine;
             let mut spec_eng = load_engine(
                 &shard1,
-                2,
-                48,
-                Some(KvPrecision::F32),
-                0,
-                None,
-                true,
-                true,
-                false,
+                EngineLoadOptions {
+                    threads: 2,
+                    max_seq_len: 48,
+                    kv_precision: Some(KvPrecision::F32),
+                    gpu_vram_bytes: 0,
+                    fpga_cfg: None,
+                    use_speculative: true,
+                    accel_qsa: true,
+                    mmap_release_after_use: false,
+                    expert_store: None,
+                },
             )?
             .engine;
             assert_eq!(plain_eng.arch_label(), "qwen4exp");
@@ -4834,10 +4905,6 @@ pub(crate) mod tests {
             assert_eq!(col2, 2);
             assert_eq!(pos2, (prompt.len() + 5) as u32);
             assert_eq!(spec_eng.mtp_position(), Some(spec_eng.trunk_position() - 1));
-
-            if let Some(dir) = shard1.parent() {
-                let _ = std::fs::remove_dir_all(dir);
-            }
         }
         Ok(())
     }
@@ -4895,7 +4962,7 @@ pub(crate) mod tests {
     /// A two-layer `qwen4exp` GGUF with real IQ4_XS routed experts (h = expert ff = 256, four
     /// experts, top-2), plus layer 0's raw expert and shared-expert bytes.
     struct Iq4XsQwen4Fixture {
-        dir: PathBuf,
+        _dir: tempfile::TempDir,
         gpath: PathBuf,
         l0_gate_exps: Vec<Vec<u8>>,
         l0_up_exps: Vec<Vec<u8>>,
@@ -4942,16 +5009,8 @@ pub(crate) mod tests {
         let (tokens, token_types) = gpt2_byte_vocab_plus_specials()?;
         let vocab = tokens.len() as u64;
 
-        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "fwe_qwen4_iq4xs_test_{}_{}_{}",
-            std::process::id(),
-            id,
-            if merged_layout { "merged" } else { "sep" }
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
-        let gpath = dir.join("tiny-qwen4-iq4xs.gguf");
+        let dir = tempfile::tempdir()?;
+        let gpath = dir.path().join("tiny-qwen4-iq4xs.gguf");
 
         let mut tensors: Vec<(String, Vec<u64>, u32, Vec<u8>)> = vec![
             (
@@ -5294,7 +5353,7 @@ pub(crate) mod tests {
         ];
         write_test_gguf(&gpath, &kvs, &tensors)?;
         Ok(Iq4XsQwen4Fixture {
-            dir,
+            _dir: dir,
             gpath,
             l0_gate_exps,
             l0_up_exps,
@@ -5317,7 +5376,7 @@ pub(crate) mod tests {
         let shexp_ff = IQ4_FIXTURE_SHEXP_FF;
         for merged_layout in [true, false] {
             let Iq4XsQwen4Fixture {
-                dir,
+                _dir,
                 gpath,
                 l0_gate_exps,
                 l0_up_exps,
@@ -5421,8 +5480,6 @@ pub(crate) mod tests {
                     .execute_moe_routed_experts(0, &x, &[0, 1, 2], &[0.5, 0.3, 0.2], &mut zero_out)
                     .is_err()
             );
-
-            let _ = std::fs::remove_dir_all(&dir);
         }
         Ok(())
     }
@@ -5458,6 +5515,12 @@ pub(crate) mod tests {
                 None,
                 Some(&cfg),
             )?;
+            assert_eq!(cpu.compute_placement(), ComputePlacement::SingleCpu);
+            assert_eq!(
+                split.compute_placement(),
+                ComputePlacement::Split,
+                "expert rows on the FPGA are a second arithmetic order"
+            );
             let fpga = split.fpga_split().ok_or("FPGA split missing")?;
             assert_eq!(fpga.rows(), 64);
             assert_eq!(fpga.placed_layers(), 2);
@@ -5537,21 +5600,23 @@ pub(crate) mod tests {
             // The engine loads a Qwen4 model with an FPGA config and reports the placement.
             let eng = load_engine(
                 &fx.gpath,
-                2,
-                16,
-                Some(KvPrecision::F32),
-                0,
-                Some(&cfg),
-                false,
-                true,
-                false,
+                EngineLoadOptions {
+                    threads: 2,
+                    max_seq_len: 16,
+                    kv_precision: Some(KvPrecision::F32),
+                    gpu_vram_bytes: 0,
+                    fpga_cfg: Some(&cfg),
+                    use_speculative: false,
+                    accel_qsa: true,
+                    mmap_release_after_use: false,
+                    expert_store: None,
+                },
             )?
             .engine;
             assert!(
                 eng.format_load_summary(0.0, KvPrecision::F32, "")
                     .contains("fpga_ddr4=")
             );
-            let _ = std::fs::remove_dir_all(&fx.dir);
         }
         Ok(())
     }
@@ -5626,7 +5691,6 @@ pub(crate) mod tests {
             assert_bits(&want_narrow, &got, &format!("{fault:?} next call"));
             assert_eq!(batches, 0, "{fault:?} next call");
         }
-        let _ = std::fs::remove_dir_all(&fx.dir);
         Ok(())
     }
 
@@ -5648,7 +5712,7 @@ pub(crate) mod tests {
     #[test]
     fn fpga_expert_split_leaves_non_iq4_xs_experts_on_the_cpu()
     -> Result<(), Box<dyn std::error::Error>> {
-        let shard1 = make_synthetic_two_shard_qwen4(false)?;
+        let (_dir, shard1) = make_synthetic_two_shard_qwen4(false)?;
         let cfg = FpgaSplitConfig::simulated(0.25)?;
         let model = Qwen4GgufModel::from_sharded_gguf_with_state(
             ShardedGgufFile::open(&shard1)?,

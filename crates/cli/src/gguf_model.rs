@@ -23,7 +23,7 @@ use fwe_core::attention::{KvCacheView, KvPrecision};
 use fwe_core::backend::BackendError;
 use fwe_core::config::{AttentionSpec, LayerIndex, LayerKind, ModelConfig};
 use fwe_core::cptc::{cptc_row_bytes, dequantize_cptc_row, validate_cptc_row};
-use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping};
+use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping, GdnHostStep};
 use fwe_core::ggml_quant::{QuantType, dequantize_row};
 use fwe_core::ops::RmsNormConvention;
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
@@ -33,6 +33,7 @@ use fwe_formats::model_bundle::{ModelBundleError, ModelBundleReader, ModelTensor
 use fwe_runtime::model::{ModelError, ProjectionOp, Qwen35Weights};
 
 use crate::call_trace::{CallPath, CallRecord, CallSpans, CallTrace};
+use crate::engine::ComputePlacement;
 
 /// Hard cap on a single 2D matrix tensor payload loaded into host RAM (8 GiB).
 const MAX_SINGLE_MATRIX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -70,6 +71,8 @@ pub(crate) struct FpgaRowSplit {
 #[derive(Debug, Clone)]
 pub struct FpgaSplitConfig {
     transport: FpgaSplitTransport,
+    /// Optional explicit PCIe BDF for `BAR4` UltraRAM mapping (`None` resolves via `/sys/class/xdma`).
+    pci_bdf: Option<String>,
     /// Explicit row share; `None` lets each model apply its own default.
     row_share: Option<f64>,
     pin_cpu: Option<usize>,
@@ -93,11 +96,32 @@ impl FpgaSplitConfig {
         }
         Ok(Self {
             transport: FpgaSplitTransport::Xdma { dev_prefix },
+            pci_bdf: None,
             row_share,
             pin_cpu: None,
             max_k: DEFAULT_FPGA_MAX_K,
             prefill_tiles: true,
         })
+    }
+
+    #[must_use]
+    pub fn with_pci_bdf(mut self, pci_bdf: Option<String>) -> Self {
+        self.pci_bdf = pci_bdf;
+        self
+    }
+
+    #[must_use]
+    pub fn xdma_dev_prefix(&self) -> Option<&str> {
+        match &self.transport {
+            FpgaSplitTransport::Xdma { dev_prefix } => Some(dev_prefix.as_str()),
+            #[cfg(test)]
+            FpgaSplitTransport::Simulated { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn pci_bdf(&self) -> Option<&str> {
+        self.pci_bdf.as_deref()
     }
 
     /// Validates and constructs an optional `FpgaSplitConfig` from shared CLI flag values.
@@ -131,6 +155,7 @@ impl FpgaSplitConfig {
         Self::validate_share(row_share)?;
         Ok(Self {
             transport: FpgaSplitTransport::Simulated { has_queue: true },
+            pci_bdf: None,
             row_share: Some(row_share),
             pin_cpu: None,
             max_k: DEFAULT_FPGA_MAX_K,
@@ -186,6 +211,17 @@ impl FpgaSplitConfig {
     #[must_use]
     pub fn row_share_or(&self, default: f64) -> f64 {
         self.row_share.unwrap_or(default)
+    }
+
+    /// Deterministic arithmetic-placement fingerprint of the FPGA split settings
+    /// (`row_share`, `max_k`, and `prefill_tiles`) for on-disk prompt-cache keys.
+    #[must_use]
+    pub fn placement_fingerprint(&self) -> String {
+        let share = match self.row_share {
+            Some(s) => format!("{:016x}", s.to_bits()),
+            None => "default".to_owned(),
+        };
+        format!("{share}:{}:{}", self.max_k, self.prefill_tiles)
     }
 
     /// Opens the configured device (Kintex UltraScale+ profile) with an async worker sized for
@@ -444,6 +480,17 @@ enum LoadedMatrix {
 }
 
 impl LoadedMatrix {
+    /// Where this matrix computes after load.
+    fn placement(&self) -> ComputePlacement {
+        match self {
+            Self::Cuda { .. } => ComputePlacement::SingleCuda,
+            Self::Iq4XsFpgaSplit { .. } => ComputePlacement::Split,
+            Self::Iq4Xs { .. } | Self::Mixed { .. } | Self::Cptc { .. } => {
+                ComputePlacement::SingleCpu
+            }
+        }
+    }
+
     fn load(
         source: &mut ModelSource<'_>,
         name: &str,
@@ -1299,6 +1346,58 @@ struct GgufWeightStore {
     mtp: Option<MtpWeights>,
 }
 
+impl GgufWeightStore {
+    /// Applies `f` to every matrix in the store. A matrix field added to the store,
+    /// a mixer variant, or `MtpWeights` must be added here so placement-derived
+    /// facts stay complete.
+    fn visit_matrices(&self, f: &mut dyn FnMut(&LoadedMatrix)) {
+        f(&self.token_embd);
+        if let Some(head) = &self.output_head {
+            f(head);
+        }
+        for layer in &self.layers {
+            match &layer.mixer {
+                LayerMixerWeights::Linear {
+                    qkv,
+                    z,
+                    alpha,
+                    beta,
+                    out,
+                    ..
+                } => {
+                    f(qkv);
+                    f(z);
+                    f(alpha);
+                    f(beta);
+                    f(out);
+                }
+                LayerMixerWeights::Full { q, k, v, out, .. } => {
+                    f(q);
+                    f(k);
+                    f(v);
+                    f(out);
+                }
+            }
+            f(&layer.ffn_gate);
+            f(&layer.ffn_up);
+            f(&layer.ffn_down);
+        }
+        if let Some(mtp) = &self.mtp {
+            f(&mtp.eh_proj);
+            f(&mtp.q);
+            f(&mtp.k);
+            f(&mtp.v);
+            f(&mtp.out);
+            f(&mtp.ffn_gate);
+            f(&mtp.ffn_up);
+            f(&mtp.ffn_down);
+            if let Some(head) = &mtp.shared_head_head {
+                f(head);
+            }
+        }
+    }
+}
+
 /// Zero-allocation decode profiler counters (enabled via `--profile` on `fwe generate`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ModelProfile {
@@ -1355,6 +1454,29 @@ pub struct GgufCpuModel {
 }
 
 impl GgufCpuModel {
+    /// Where this model's matrix-vector compute lives after load (`docs/spec/
+    /// scheduler-signals.md`, arithmetic order): the signals endpoint's
+    /// `model.order_id` names the reference order of the backend that holds every
+    /// matrix, and the compute is mixed when the matrices span backends.
+    pub(crate) fn compute_placement(&self) -> ComputePlacement {
+        let mut saw_cuda = false;
+        let mut saw_cpu = false;
+        let mut split = false;
+        self.weights
+            .visit_matrices(&mut |matrix| match matrix.placement() {
+                ComputePlacement::SingleCuda => saw_cuda = true,
+                ComputePlacement::SingleCpu => saw_cpu = true,
+                ComputePlacement::Split => split = true,
+            });
+        if split || (saw_cuda && saw_cpu) {
+            ComputePlacement::Split
+        } else if saw_cuda {
+            ComputePlacement::SingleCuda
+        } else {
+            ComputePlacement::SingleCpu
+        }
+    }
+
     /// Loads every tensor required by `ModelConfig`, placing `lm_head`, full-attention mixers,
     /// linear-attention mixers, and (when `cuda_state` is provided) GPU-resident KV/GDN state
     /// onto CUDA VRAM in RoleSplit priority order up to `gpu_vram_budget_bytes` (`0` = CPU-only),
@@ -1950,6 +2072,11 @@ impl GgufCpuModel {
     #[must_use]
     pub(crate) const fn call_trace(&self) -> Option<&CallTrace> {
         self.call_trace.as_ref()
+    }
+
+    #[must_use]
+    pub fn cuda_target(&self) -> Option<&fwe_backend_cuda::nvrtc::CudaTarget> {
+        self.cuda.as_ref().map(CudaBackend::target)
     }
 
     #[must_use]
@@ -2682,6 +2809,39 @@ impl Qwen35Weights for GgufCpuModel {
         Ok(true)
     }
 
+    fn try_host_gdn_columns(
+        &mut self,
+        layer: LayerIndex,
+        step: GdnHostStep<'_>,
+    ) -> Result<bool, ModelError> {
+        let (conv1d, ssm_a, dt_bias, ssm_norm) = match &self.weights.layer(layer)?.mixer {
+            LayerMixerWeights::Linear {
+                cuda_gdn: Some(_), ..
+            } => return Ok(false),
+            LayerMixerWeights::Linear {
+                conv1d,
+                ssm_a,
+                dt_bias,
+                ssm_norm,
+                cuda_gdn: None,
+                ..
+            } => (
+                conv1d.as_slice(),
+                ssm_a.as_slice(),
+                dt_bias.as_slice(),
+                ssm_norm.as_slice(),
+            ),
+            LayerMixerWeights::Full { .. } => {
+                return Err(ModelError::WeightProvider(
+                    "GDN host step requested on full-attn layer",
+                ));
+            }
+        };
+        let mut job = step.into_job(conv1d, ssm_a, dt_bias, ssm_norm);
+        self.backend.execute_gdn_columns(&mut job)?;
+        Ok(true)
+    }
+
     fn try_accel_gdn_step(
         &mut self,
         layer: LayerIndex,
@@ -2808,6 +2968,14 @@ impl Qwen35Weights for GgufCpuModel {
             }
         }
         Ok(())
+    }
+
+    fn has_accel_state(&self) -> bool {
+        self.cuda.is_some()
+            && self.weights.layers.iter().any(|layer| match &layer.mixer {
+                LayerMixerWeights::Full { cuda_kv, .. } => cuda_kv.is_some(),
+                LayerMixerWeights::Linear { cuda_gdn, .. } => cuda_gdn.is_some(),
+            })
     }
 }
 
@@ -3651,6 +3819,32 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[test]
+    fn compute_placement_reports_where_the_matrices_compute()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let gguf_path = dir.path().join("placement_tiny.gguf");
+        write_tiny_qwen35_gguf(&gguf_path)?;
+
+        // Budget 0 and no FPGA: every matrix stays on the host CPU.
+        let mut gguf = GgufFile::open(&gguf_path)?;
+        let cpu_model = GgufCpuModel::from_gguf(&mut gguf, 4, 0, None, None)?;
+        assert!(matches!(
+            cpu_model.compute_placement(),
+            ComputePlacement::SingleCpu
+        ));
+
+        // A simulated FPGA row split makes the compute span CPU and FPGA.
+        let fpga_cfg = FpgaSplitConfig::simulated(0.25)?;
+        let mut gguf_fpga = GgufFile::open(&gguf_path)?;
+        let fpga_model = GgufCpuModel::from_gguf(&mut gguf_fpga, 4, 0, None, Some(&fpga_cfg))?;
+        assert!(fpga_model.fpga_split_matrices() > 0);
+        assert!(matches!(
+            fpga_model.compute_placement(),
+            ComputePlacement::Split
+        ));
+        Ok(())
+    }
     /// `out_dim` rows of `in_dim / QK_K` distinct IQ4_XS blocks.
     fn synthetic_iq4xs_blocks(in_dim: usize, out_dim: usize) -> Vec<Iq4XsBlock> {
         (0..out_dim * (in_dim / QK_K))

@@ -26,4 +26,5 @@ pub mod quant;
 pub mod qwen4;
 pub mod reference_order;
 pub mod rope;
+pub mod splitmix64;
 pub mod tensor;

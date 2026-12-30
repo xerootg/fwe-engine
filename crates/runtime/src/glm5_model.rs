@@ -34,10 +34,11 @@ use fwe_core::kda::{KDA_CONV_KERNEL, KdaError, KdaState, KdaWeights};
 use fwe_core::quant::QuantError;
 use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 
-use crate::cache::{CacheError, LayerCache};
+use crate::cache::{CacheError, LayerCache, PrefixEpochRuns};
 use crate::runner::ModelRunner;
 use crate::seq_state::{SeqFamily, SeqState};
 use crate::stage_digest::{StageDigest, StageId, fork_fnv1a64_f32, fork_fnv1a64_update_f32};
+use crate::state_io::{self, HashingReader, HashingWriter, StateIoError};
 
 static NEXT_GLM5_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -186,6 +187,10 @@ pub enum Glm5RunnerError {
         got: usize,
         max: usize,
     },
+    DecodeBatchSequenceMismatch {
+        seqs: usize,
+        tokens: usize,
+    },
     VerifyBatchOutOfRange {
         got: usize,
         max: usize,
@@ -213,6 +218,17 @@ pub enum Glm5RunnerError {
     CachePoisoned,
     InvalidSnapshot,
     MtpNotConfigured,
+    /// A sequence checkpoint's position no longer carries the write epoch it was captured
+    /// with (the cache was reset, or the position was overwritten and rewound since).
+    CheckpointStale,
+    /// A sequence checkpoint cannot be captured: the runner or the weights hold
+    /// single-conversation state on an accelerator.
+    CheckpointUnsupported,
+    /// A sequence checkpoint needs a captured sequence length of at least one token.
+    CheckpointEmpty,
+    /// A streamed sequence state or checkpoint failed a header, framing, or geometry check
+    /// against this runner's configuration.
+    StateFormat(&'static str),
     /// Advising the OS to release a trunk layer's mapped weight pages failed.
     WeightRelease {
         layer: usize,
@@ -240,6 +256,10 @@ impl fmt::Display for Glm5RunnerError {
             Self::BatchTooLarge { got, max } => {
                 write!(f, "token batch length {got} exceeds runner capacity {max}")
             }
+            Self::DecodeBatchSequenceMismatch { seqs, tokens } => write!(
+                f,
+                "decode batch sequence count {seqs} does not match token count {tokens}"
+            ),
             Self::VerifyBatchOutOfRange { got, max } => {
                 write!(f, "speculative verify batch length {got} outside 2..={max}")
             }
@@ -288,6 +308,18 @@ impl fmt::Display for Glm5RunnerError {
                 f.write_str("snapshot is uncaptured, stale, or mismatched with cache geometry")
             }
             Self::MtpNotConfigured => f.write_str("NextN draft block is not configured"),
+            Self::CheckpointStale => {
+                f.write_str("sequence checkpoint no longer matches the cache's write epochs")
+            }
+            Self::CheckpointUnsupported => f.write_str(
+                "sequence checkpoints are unavailable while accelerator-resident state holds one conversation",
+            ),
+            Self::CheckpointEmpty => {
+                f.write_str("a sequence checkpoint needs a sequence length of at least 1")
+            }
+            Self::StateFormat(what) => {
+                write!(f, "streamed sequence state rejected: {what}")
+            }
             Self::WeightRelease { layer, reason } => {
                 write!(f, "releasing trunk layer {layer} weight pages failed: {reason}")
             }
@@ -296,6 +328,18 @@ impl fmt::Display for Glm5RunnerError {
 }
 
 impl std::error::Error for Glm5RunnerError {}
+
+impl From<StateIoError> for Glm5RunnerError {
+    fn from(err: StateIoError) -> Self {
+        Self::Cache(CacheError::Stream(err.to_string()))
+    }
+}
+
+impl From<std::io::Error> for Glm5RunnerError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Cache(CacheError::Stream(err.to_string()))
+    }
+}
 
 impl From<CacheError> for Glm5RunnerError {
     fn from(e: CacheError) -> Self {
@@ -564,6 +608,82 @@ impl Glm5TrunkSnapshot {
     }
 }
 
+/// One DSA indexer's streamed open-pool key/gate rows, closed-pool keys, and open-pool tail count.
+#[derive(Debug)]
+struct DsaIndexerTail {
+    open_rows: Box<[u16]>,
+    pooled_keys: Box<[u16]>,
+    tail_count: usize,
+}
+
+/// One DSA layer's full streamed state at an exact token boundary: MLA latent rows, open-pool
+/// key/gate rows, and closed-pool keys.
+#[derive(Debug)]
+struct Glm5DsaFullState {
+    latent_rows: Box<[u16]>,
+    open_rows: Box<[u16]>,
+    pooled_keys: Box<[u16]>,
+}
+
+/// One DSA layer's compact indexer state inside a [`Glm5Checkpoint`], sized to the exact
+/// checkpoint boundary (`open_rows` holds `tail_count` rows and `pooled_keys` holds `N / pool`).
+#[derive(Debug, Clone)]
+pub(crate) struct DsaCheckpointIndexer {
+    open_rows: Box<[u16]>,
+    pooled_keys: Box<[u16]>,
+    tail_count: usize,
+}
+
+/// The copied post-`output_norm` hidden and `hc_mean` pair of position `N - 1`.
+#[derive(Debug)]
+pub(crate) struct SavedGlm5Hidden {
+    pub(crate) hidden: Box<[f32]>,
+    pub(crate) hc_mean: Box<[f32]>,
+}
+
+/// The copied state of a [`Glm5Checkpoint`], restored into a [`Glm5Cache`] as one unit.
+struct Glm5CheckpointState<'a> {
+    n: usize,
+    kda_layers: &'a [KdaSavedState],
+    dsa_layers: &'a [DsaCheckpointIndexer],
+    mtp_seq_len: Option<usize>,
+    trunk_stamp: (u64, u64),
+    mtp_stamp: Option<(u64, u64)>,
+    router_ties: u64,
+    indexer_cut_ties: u64,
+    hc_mean: Option<&'a [f32]>,
+}
+
+/// Immutable copied state arrays of a [`Glm5Checkpoint`], shared behind an [`Arc`](std::sync::Arc)
+/// so rebinding a checkpoint onto another slot's cache clones the `Arc` rather than copying the
+/// KDA or DSA indexer arrays.
+#[derive(Debug)]
+struct Glm5CheckpointData {
+    seq_len: usize,
+    mtp_seq_len: Option<usize>,
+    router_ties: u64,
+    indexer_cut_ties: u64,
+    kda_layers: Vec<KdaSavedState>,
+    dsa_layers: Vec<DsaCheckpointIndexer>,
+    saved_hidden: Option<SavedGlm5Hidden>,
+}
+
+/// [`ModelRunner::Checkpoint`] of a `Glm5Runner` conversation at one exact sequence length.
+///
+/// DSA layers' MLA latent rows stay in the slot's [`Glm5Cache`] and are rewound to the
+/// checkpoint's boundary on restore; the KDA layers' recurrent state and conv windows and the
+/// DSA layers' compact indexer state are copied, together with the cache identity, write-epoch
+/// stamps, tie counters, and the optional `(post-norm hidden, hc_mean)` pair of position
+/// `N - 1`. The cache identity and write-epoch stamps stay outside the `Arc` because every
+/// rebinding gives them fresh values.
+#[derive(Clone, Debug)]
+pub struct Glm5Checkpoint {
+    data: std::sync::Arc<Glm5CheckpointData>,
+    cache_id: u64,
+    trunk_stamp: (u64, u64),
+    mtp_stamp: Option<(u64, u64)>,
+}
+
 /// Self-contained cold-cache prefix checkpoint at exact token boundary `N` (`SPEC.md` §12).
 ///
 /// Owns every KDA layer's `S` and 3-wide `q/k/v` conv windows, every DSA layer's `[N][latent]`
@@ -744,6 +864,10 @@ pub struct Glm5Cache {
     /// Full `[max_seq_len][2 * idx_head_dim]` F16 key+gate history for the single NextN MTP
     /// indexer so [`LayerCache::rollback_mtp_to`] can rewind across closed pool boundaries in O(1).
     mtp_indexer_history: Option<Box<[u16]>>,
+    /// Write epochs of the trunk sequence, stamping sequence checkpoints.
+    trunk_epochs: PrefixEpochRuns,
+    /// Write epochs of the NextN MTP draft cursor.
+    mtp_epochs: PrefixEpochRuns,
 }
 
 impl Glm5Cache {
@@ -826,6 +950,8 @@ impl Glm5Cache {
             mtp_mla,
             mtp_indexer,
             mtp_indexer_history,
+            trunk_epochs: PrefixEpochRuns::new(),
+            mtp_epochs: PrefixEpochRuns::new(),
         }))
     }
 
@@ -922,6 +1048,7 @@ impl Glm5Cache {
         let d_idx = idx_spec.head_dim();
 
         // Commit atomically across all layers.
+        self.poisoned = true;
         let mut kda_i = 0usize;
         let mut dsa_i = 0usize;
         for slot in &mut self.layers {
@@ -952,6 +1079,11 @@ impl Glm5Cache {
         self.router_ties = 0;
         self.indexer_cut_ties = 0;
         self.seq_len = snapshot.seq_len;
+        self.trunk_epochs.reset();
+        if snapshot.seq_len > 0 {
+            self.trunk_epochs.record_advance(snapshot.seq_len);
+        }
+        self.mtp_epochs.reset();
         self.poisoned = false;
         self.generation = self.generation.wrapping_add(1);
         Ok(())
@@ -995,6 +1127,7 @@ impl Glm5Cache {
             return Err(err);
         }
         hist[new_seq_len * 2 * d..prev_len * 2 * d].fill(0);
+        self.mtp_epochs.record_rewind(new_seq_len);
         Ok(true)
     }
 
@@ -1038,6 +1171,144 @@ impl Glm5Cache {
         }
         true
     }
+
+    /// The `(reset_epoch, write_epoch)` stamp of trunk position `pos`.
+    fn trunk_stamp_at(&self, pos: usize) -> Option<(u64, u64)> {
+        self.trunk_epochs.stamp_at(pos)
+    }
+
+    /// The `(reset_epoch, write_epoch)` stamp of MTP draft position `pos`.
+    fn mtp_stamp_at(&self, pos: usize) -> Option<(u64, u64)> {
+        self.mtp_epochs.stamp_at(pos)
+    }
+
+    /// Validates and restores a sequence checkpoint: rewinds every DSA layer's MLA latent
+    /// cursor to `n` in place, restores every KDA layer and the compact DSA indexer state
+    /// from the checkpoint's copies, rewinds the NextN draft cursor, and restores the tie
+    /// counters and the post-`hc_mean` hidden state.
+    fn restore_checkpoint_state(
+        &mut self,
+        state: Glm5CheckpointState<'_>,
+    ) -> Result<(), Glm5RunnerError> {
+        let Glm5CheckpointState {
+            n,
+            kda_layers,
+            dsa_layers,
+            mtp_seq_len,
+            trunk_stamp,
+            mtp_stamp,
+            router_ties,
+            indexer_cut_ties,
+            hc_mean,
+        } = state;
+        if self.poisoned {
+            return Err(Glm5RunnerError::CachePoisoned);
+        }
+        if !self.trunk_epochs.matches_stamp(n, trunk_stamp) {
+            return Err(Glm5RunnerError::CheckpointStale);
+        }
+        if mtp_seq_len.is_some() != self.mtp_mla.is_some()
+            || kda_layers.len() != self.config.kda_layer_count()
+            || dsa_layers.len() != self.config.dsa_layer_count()
+        {
+            return Err(Glm5RunnerError::InvalidSnapshot);
+        }
+        if let Some(m) = mtp_seq_len {
+            let Some(stamp) = mtp_stamp else {
+                return Err(Glm5RunnerError::CheckpointStale);
+            };
+            if !self.mtp_epochs.matches_stamp(m, stamp) {
+                return Err(Glm5RunnerError::CheckpointStale);
+            }
+        }
+        if n > self.seq_len {
+            return Err(CacheError::InvalidRollback {
+                target: n,
+                current: self.seq_len,
+            }
+            .into());
+        }
+        let idx_spec = self.config.indexer();
+        let pool = idx_spec.pool();
+        let d_idx = idx_spec.head_dim();
+        let expected_tail = n % pool;
+        let expected_pools = n / pool;
+        let kda_spec = self.config.kda();
+        let expected_conv_len = 3usize
+            .checked_mul(KDA_CONV_KERNEL - 1)
+            .and_then(|n| n.checked_mul(kda_spec.inner()))
+            .ok_or(CacheError::CapacityOverflow)?;
+        let expected_rec_len = kda_spec
+            .heads()
+            .checked_mul(kda_spec.head_dim())
+            .and_then(|n| n.checked_mul(kda_spec.head_dim()))
+            .ok_or(CacheError::CapacityOverflow)?;
+        for kda in kda_layers {
+            if kda.conv_windows.len() != expected_conv_len
+                || kda.recurrent_state.len() != expected_rec_len
+            {
+                return Err(Glm5RunnerError::InvalidSnapshot);
+            }
+        }
+        for dsa in dsa_layers {
+            if dsa.tail_count != expected_tail
+                || dsa.open_rows.len() != expected_tail * 2 * d_idx
+                || dsa.pooled_keys.len() != expected_pools * d_idx
+            {
+                return Err(Glm5RunnerError::InvalidSnapshot);
+            }
+        }
+        for slot in &self.layers {
+            if let Glm5LayerSlot::Dsa { mla, .. } = slot
+                && n > mla.seq_len()
+            {
+                return Err(CacheError::InvalidRollback {
+                    target: n,
+                    current: mla.seq_len(),
+                }
+                .into());
+            }
+        }
+
+        if let Some(m) = mtp_seq_len {
+            let _ = self.rewind_mtp_in_place(m)?;
+        }
+        self.poisoned = true;
+        let mut kda_i = 0usize;
+        let mut dsa_i = 0usize;
+        for slot in &mut self.layers {
+            match slot {
+                Glm5LayerSlot::Kda(kda) => {
+                    let saved = &kda_layers[kda_i];
+                    kda.restore_snapshot(&saved.conv_windows, &saved.recurrent_state)?;
+                    kda_i += 1;
+                }
+                Glm5LayerSlot::Dsa { mla, indexer } => {
+                    let saved = &dsa_layers[dsa_i];
+                    mla.rollback_to(n)?;
+                    indexer.restore_raw(&idx_spec, &saved.open_rows, &saved.pooled_keys)?;
+                    dsa_i += 1;
+                }
+            }
+        }
+        match hc_mean {
+            Some(mean) => {
+                self.last_hc_mean.copy_from_slice(mean);
+                self.has_last_hc_mean = true;
+            }
+            None => {
+                self.last_hc_mean.fill(0.0);
+                self.has_last_hc_mean = false;
+            }
+        }
+        self.seq_len = n;
+        self.router_ties = router_ties;
+        self.indexer_cut_ties = indexer_cut_ties;
+        self.trunk_epochs.record_rewind(n);
+        self.generation = self.generation.wrapping_add(1);
+        self.poisoned = false;
+        Ok(())
+    }
 }
 
 impl LayerCache for Glm5Cache {
@@ -1052,6 +1323,8 @@ impl LayerCache for Glm5Cache {
         self.last_hc_mean.fill(0.0);
         self.has_last_hc_mean = false;
         self.generation = self.generation.wrapping_add(1);
+        self.trunk_epochs.reset();
+        self.mtp_epochs.reset();
         for slot in &mut self.layers {
             match slot {
                 Glm5LayerSlot::Kda(kda) => kda.reset(),
@@ -1279,6 +1552,7 @@ impl LayerCache for Glm5Cache {
         self.seq_len = snapshot.seq_len;
         self.router_ties = snapshot.router_ties;
         self.indexer_cut_ties = snapshot.indexer_cut_ties;
+        self.trunk_epochs.record_rewind(snapshot.seq_len);
         self.generation = self.generation.wrapping_add(1);
         Ok(())
     }
@@ -1381,6 +1655,7 @@ struct Glm5Scratch {
     idx: IndexerRunnerScratch,
     ffn: Glm5FfnScratch,
     logits: Box<[f32]>,
+    batch_logits: Box<[f32]>,
 }
 
 impl Glm5Scratch {
@@ -1404,6 +1679,8 @@ impl Glm5Scratch {
             checked_alloc_elems::<bool>(max_batch_cols.checked_mul(padded_cells_cap))?;
         let _ = checked_alloc_elems::<HcCoefficients>(Some(max_batch_cols))?;
         let vocab_len = checked_alloc_elems::<f32>(Some(config.vocab_size()))?;
+        let batch_logits_len =
+            checked_alloc_elems::<f32>(MAX_DECODE_COLUMNS.checked_mul(vocab_len))?;
         let q_rank_len = checked_alloc_elems::<f32>(Some(mla.q_rank()))?;
         let latent_len = checked_alloc_elems::<f32>(Some(mla.latent()))?;
         let _ = checked_alloc_elems::<f32>(mla.heads().checked_mul(mla.key_dim()))?;
@@ -1449,8 +1726,15 @@ impl Glm5Scratch {
             mla_proj: MlaProjectScratch::new(&mla),
             mla_attend: MlaAttendScratch::new(&mla),
             idx: IndexerRunnerScratch::new(&config.indexer(), max_seq_len)?,
-            ffn: Glm5FfnScratch::new(hidden, max_inter, num_experts, top_k),
+            ffn: Glm5FfnScratch::with_columns(
+                hidden,
+                max_inter,
+                num_experts,
+                top_k,
+                max_batch_cols,
+            ),
             logits: vec![0.0; vocab_len].into_boxed_slice(),
+            batch_logits: vec![0.0; batch_logits_len].into_boxed_slice(),
         })
     }
 
@@ -1476,6 +1760,7 @@ impl Glm5Scratch {
             + self.idx.allocated_bytes()
             + self.ffn.allocated_bytes()
             + core::mem::size_of_val(&*self.logits)
+            + core::mem::size_of_val(&*self.batch_logits)
     }
 }
 
@@ -2102,20 +2387,20 @@ impl Glm5Runner {
                             }
                             .into());
                         }
-                        for col in 0..k {
-                            let x = &scratch.normed_cols[col * hidden..(col + 1) * hidden];
-                            let y = &mut scratch.sublayer_cols[col * hidden..(col + 1) * hidden];
-                            let tied = moe.forward_with_ops::<_, Glm5RunnerError, _>(
-                                x,
-                                &mut scratch.xq,
-                                &mut scratch.ffn,
-                                y,
-                                |m, xin, xq, dst| ops.dot_mat_vec(m, xin, xq, dst),
-                            )?;
-                            if tied {
-                                cache.router_ties = cache.router_ties.saturating_add(1);
-                            }
-                        }
+                        // Every column is routed first. The experts then come from the stacks, or
+                        // from a source, which makes a run of columns resident before the run
+                        // is applied; the runner only sees one call.
+                        let tied = moe.forward_columns_with_ops::<_, Glm5RunnerError, _>(
+                            &scratch.normed_cols[..k * hidden],
+                            k,
+                            &mut scratch.xq,
+                            &mut scratch.ffn,
+                            &mut scratch.sublayer_cols[..k * hidden],
+                            |m, xin, xq, dst| ops.dot_mat_vec(m, xin, xq, dst),
+                        )?;
+                        cache.router_ties = cache
+                            .router_ties
+                            .saturating_add(u64::try_from(tied).unwrap_or(u64::MAX));
                     }
                     _ => return Err(Glm5RunnerError::LayerKindMismatch { layer: il }),
                 }
@@ -2162,6 +2447,7 @@ impl Glm5Runner {
             }
 
             cache.seq_len = start_pos + k;
+            cache.trunk_epochs.record_advance(cache.seq_len);
             Ok(())
         })();
 
@@ -2383,6 +2669,139 @@ impl ModelRunner for Glm5Runner {
         Ok(&self.scratch.logits)
     }
 
+    fn forward_decode_batch(
+        &mut self,
+        weights: &mut Self::Weights,
+        other_seqs: &mut [Box<SeqState<Self::Cache>>],
+        tokens: &[u32],
+    ) -> Result<&[f32], Self::Error> {
+        self.stage_digests.clear();
+        if weights.config() != &self.config {
+            return Err(Glm5RunnerError::ConfigMismatch);
+        }
+        if tokens.is_empty() {
+            return Err(Glm5RunnerError::EmptyTokenBatch);
+        }
+        let max_decode = MAX_DECODE_COLUMNS.min(self.max_batch_cols);
+        let k = tokens.len();
+        if k > max_decode {
+            return Err(Glm5RunnerError::BatchTooLarge {
+                got: k,
+                max: max_decode,
+            });
+        }
+        if other_seqs.len().checked_add(1) != Some(k) {
+            return Err(Glm5RunnerError::DecodeBatchSequenceMismatch {
+                seqs: other_seqs.len().saturating_add(1),
+                tokens: k,
+            });
+        }
+        if k == 1 {
+            return self.forward_columns(weights, tokens);
+        }
+        if self.accel_state_latched || weights.has_accel_state() {
+            return Err(Glm5RunnerError::SequenceSwapUnsupportedWithAccelState);
+        }
+        if weights.output_norm().len() != self.config.hidden() {
+            return Err(Glm5Error::Length {
+                what: "output_norm.weight",
+                expected: self.config.hidden(),
+                actual: weights.output_norm().len(),
+            }
+            .into());
+        }
+        let vocab_size = self.config.vocab_size();
+        for (col, &tok) in tokens.iter().enumerate() {
+            let seq_ref: &SeqState<Glm5Cache> = if col == 0 {
+                &self.seq
+            } else {
+                &other_seqs[col - 1]
+            };
+            if seq_ref.family() != self.family {
+                return Err(Glm5RunnerError::SequenceFamilyMismatch);
+            }
+            if seq_ref.cache().is_poisoned() {
+                return Err(Glm5RunnerError::CachePoisoned);
+            }
+            let end_pos = seq_ref
+                .cache()
+                .seq_len()
+                .checked_add(1)
+                .ok_or(CacheError::CapacityOverflow)?;
+            if end_pos > self.max_seq_len {
+                return Err(CacheError::SequenceFull {
+                    max_seq_len: self.max_seq_len,
+                }
+                .into());
+            }
+            if (tok as usize) >= vocab_size {
+                return Err(Glm5RunnerError::TokenOutOfVocabulary {
+                    token_id: tok,
+                    vocab_size,
+                });
+            }
+        }
+
+        struct RestoreSeqGuard<'a> {
+            runner: &'a mut Glm5Runner,
+            other: &'a mut Box<SeqState<Glm5Cache>>,
+        }
+
+        impl Drop for RestoreSeqGuard<'_> {
+            fn drop(&mut self) {
+                core::mem::swap(&mut self.runner.seq, self.other);
+            }
+        }
+
+        let poison_all = |bound: &mut SeqState<Glm5Cache>,
+                          others: &mut [Box<SeqState<Glm5Cache>>]| {
+            bound.cache_mut().poisoned = true;
+            bound.cache_mut().has_last_hc_mean = false;
+            bound.trunk_mut().clear();
+            bound.draft_mut().clear();
+            for seq in others.iter_mut() {
+                seq.cache_mut().poisoned = true;
+                seq.cache_mut().has_last_hc_mean = false;
+                seq.trunk_mut().clear();
+                seq.draft_mut().clear();
+            }
+        };
+
+        if let Err(err) = self.forward_columns(weights, &tokens[..1]) {
+            poison_all(&mut self.seq, other_seqs);
+            self.stage_digests.clear();
+            return Err(err);
+        }
+        self.scratch.batch_logits[..vocab_size].copy_from_slice(&self.scratch.logits);
+
+        for (idx, &tok) in tokens[1..].iter().enumerate() {
+            let col = idx + 1;
+            let step_res = {
+                core::mem::swap(&mut self.seq, &mut other_seqs[idx]);
+                let guard = RestoreSeqGuard {
+                    runner: self,
+                    other: &mut other_seqs[idx],
+                };
+                let res = guard
+                    .runner
+                    .forward_columns(&mut *weights, core::slice::from_ref(&tok))
+                    .map(|_| ());
+                if res.is_ok() {
+                    guard.runner.scratch.batch_logits[col * vocab_size..(col + 1) * vocab_size]
+                        .copy_from_slice(&guard.runner.scratch.logits);
+                }
+                res
+            };
+            if let Err(err) = step_res {
+                poison_all(&mut self.seq, other_seqs);
+                self.stage_digests.clear();
+                return Err(err);
+            }
+        }
+        self.stage_digests.clear();
+        Ok(&self.scratch.batch_logits[..k * vocab_size])
+    }
+
     fn forward_verify_batch(
         &mut self,
         weights: &mut Self::Weights,
@@ -2492,6 +2911,1075 @@ impl ModelRunner for Glm5Runner {
         self.seq.draft_mut().clear();
         Ok(())
     }
+
+    type Checkpoint = Glm5Checkpoint;
+
+    fn supports_checkpoints(&self, weights: &Self::Weights) -> bool {
+        !self.accel_state_latched && !weights.has_accel_state()
+    }
+
+    fn capture_checkpoint(
+        &self,
+        weights: &Self::Weights,
+        last_trunk_col: Option<usize>,
+    ) -> Result<Self::Checkpoint, Self::Error> {
+        let cache = self.seq.cache();
+        if cache.poisoned {
+            return Err(Glm5RunnerError::CachePoisoned);
+        }
+        if !self.supports_checkpoints(weights) {
+            return Err(Glm5RunnerError::CheckpointUnsupported);
+        }
+        let n = cache.seq_len;
+        if n == 0 {
+            return Err(Glm5RunnerError::CheckpointEmpty);
+        }
+        let pool = cache.config.indexer().pool();
+        for slot in &cache.layers {
+            if let Glm5LayerSlot::Dsa { mla, indexer } = slot
+                && (mla.seq_len() != n
+                    || indexer.tokens() != n
+                    || indexer.open_len() != n % pool
+                    || indexer.pools() != n / pool)
+            {
+                return Err(Glm5RunnerError::InvalidSnapshot);
+            }
+        }
+        let trunk_stamp = cache
+            .trunk_stamp_at(n)
+            .ok_or(Glm5RunnerError::InvalidSnapshot)?;
+        let mtp_seq_len = cache.mtp_seq_len();
+        let mtp_stamp = match mtp_seq_len {
+            Some(m) => Some(
+                cache
+                    .mtp_stamp_at(m)
+                    .ok_or(Glm5RunnerError::InvalidSnapshot)?,
+            ),
+            None => None,
+        };
+        let mut kda_layers = Vec::with_capacity(cache.config.kda_layer_count());
+        let mut dsa_layers = Vec::with_capacity(cache.config.dsa_layer_count());
+        for slot in &cache.layers {
+            match slot {
+                Glm5LayerSlot::Kda(kda) => {
+                    let mut conv_windows = vec![0.0_f32; kda.total_conv_len()].into_boxed_slice();
+                    let mut recurrent_state =
+                        vec![0.0_f32; kda.recurrent_state().len()].into_boxed_slice();
+                    kda.write_snapshot(&mut conv_windows, &mut recurrent_state)?;
+                    kda_layers.push(KdaSavedState {
+                        conv_windows,
+                        recurrent_state,
+                    });
+                }
+                Glm5LayerSlot::Dsa { indexer, .. } => {
+                    dsa_layers.push(DsaCheckpointIndexer {
+                        open_rows: indexer.open_raw().to_vec().into_boxed_slice(),
+                        pooled_keys: indexer.pooled_raw().to_vec().into_boxed_slice(),
+                        tail_count: indexer.open_len(),
+                    });
+                }
+            }
+        }
+        let mut saved_hidden = None;
+        if let Some(col) = last_trunk_col
+            && self.seq.trunk().start_pos().checked_add(col) == Some(n - 1)
+            && let Some(hidden) = self.seq.trunk().col(col)
+            && cache.has_last_hc_mean
+        {
+            saved_hidden = Some(SavedGlm5Hidden {
+                hidden: hidden.to_vec().into_boxed_slice(),
+                hc_mean: cache.last_hc_mean.clone(),
+            });
+        }
+        Ok(Glm5Checkpoint {
+            data: std::sync::Arc::new(Glm5CheckpointData {
+                seq_len: n,
+                mtp_seq_len,
+                router_ties: cache.router_ties,
+                indexer_cut_ties: cache.indexer_cut_ties,
+                kda_layers,
+                dsa_layers,
+                saved_hidden,
+            }),
+            cache_id: cache.cache_id,
+            trunk_stamp,
+            mtp_stamp,
+        })
+    }
+
+    fn restore_checkpoint(
+        &mut self,
+        weights: &mut Self::Weights,
+        checkpoint: &Self::Checkpoint,
+    ) -> Result<(), Self::Error> {
+        self.stage_digests.clear();
+        if weights.config() != &self.config {
+            return Err(Glm5RunnerError::ConfigMismatch);
+        }
+        if !self.supports_checkpoints(weights) {
+            return Err(Glm5RunnerError::CheckpointUnsupported);
+        }
+        if self.seq.cache().cache_id != checkpoint.cache_id {
+            return Err(Glm5RunnerError::InvalidSnapshot);
+        }
+        let hidden = self.config.hidden();
+        if let Some(saved) = &checkpoint.data.saved_hidden
+            && (saved.hidden.len() != hidden || saved.hc_mean.len() != hidden)
+        {
+            return Err(Glm5RunnerError::InvalidSnapshot);
+        }
+        self.seq
+            .cache_mut()
+            .restore_checkpoint_state(Glm5CheckpointState {
+                n: checkpoint.data.seq_len,
+                kda_layers: &checkpoint.data.kda_layers,
+                dsa_layers: &checkpoint.data.dsa_layers,
+                mtp_seq_len: checkpoint.data.mtp_seq_len,
+                trunk_stamp: checkpoint.trunk_stamp,
+                mtp_stamp: checkpoint.mtp_stamp,
+                router_ties: checkpoint.data.router_ties,
+                indexer_cut_ties: checkpoint.data.indexer_cut_ties,
+                hc_mean: checkpoint
+                    .data
+                    .saved_hidden
+                    .as_ref()
+                    .map(|saved| &*saved.hc_mean),
+            })?;
+        self.seq.draft_mut().clear();
+        if let Some(saved) = &checkpoint.data.saved_hidden {
+            self.seq.trunk_mut().buffer_mut()[..hidden].copy_from_slice(&saved.hidden);
+            self.seq
+                .trunk_mut()
+                .set_valid(checkpoint.data.seq_len - 1, 1);
+        } else {
+            self.seq.trunk_mut().clear();
+        }
+        Ok(())
+    }
+
+    fn checkpoint_position(checkpoint: &Self::Checkpoint) -> usize {
+        checkpoint.data.seq_len
+    }
+
+    fn checkpoint_allocated_bytes(checkpoint: &Self::Checkpoint) -> usize {
+        let mut bytes = 0usize;
+        for saved in &checkpoint.data.kda_layers {
+            bytes = bytes
+                .saturating_add(core::mem::size_of_val(&*saved.conv_windows))
+                .saturating_add(core::mem::size_of_val(&*saved.recurrent_state));
+        }
+        for saved in &checkpoint.data.dsa_layers {
+            bytes = bytes
+                .saturating_add(core::mem::size_of_val(&*saved.open_rows))
+                .saturating_add(core::mem::size_of_val(&*saved.pooled_keys));
+        }
+        if let Some(saved) = &checkpoint.data.saved_hidden {
+            bytes = bytes
+                .saturating_add(core::mem::size_of_val(&*saved.hidden))
+                .saturating_add(core::mem::size_of_val(&*saved.hc_mean));
+        }
+        bytes
+    }
+
+    fn state_serialized_bytes(
+        &self,
+        weights: &Self::Weights,
+        last_trunk_col: Option<usize>,
+    ) -> Result<usize, Self::Error> {
+        let mut sink = state_io::CountingSink::new();
+        self.write_state(weights, last_trunk_col, &mut sink)?;
+        Ok(sink.count())
+    }
+
+    fn write_state(
+        &self,
+        weights: &Self::Weights,
+        last_trunk_col: Option<usize>,
+        dst: &mut dyn std::io::Write,
+    ) -> Result<usize, Self::Error> {
+        if !self.supports_checkpoints(weights) {
+            return Err(Glm5RunnerError::CheckpointUnsupported);
+        }
+        let cache = self.seq.cache();
+        if cache.poisoned {
+            return Err(Glm5RunnerError::CachePoisoned);
+        }
+        if cache.seq_len == 0 {
+            return Err(Glm5RunnerError::CheckpointEmpty);
+        }
+        let mut w = HashingWriter::new(dst);
+        self.write_config_stream(&mut w, state_io::STATE_MAGIC)?;
+        self.write_state_body(&mut w, last_trunk_col)?;
+        w.finish_trailer()?;
+        Ok(w.total_bytes())
+    }
+
+    fn read_state(
+        &mut self,
+        weights: &mut Self::Weights,
+        src: &mut dyn std::io::Read,
+    ) -> Result<usize, Self::Error> {
+        if !self.supports_checkpoints(weights) {
+            return Err(Glm5RunnerError::CheckpointUnsupported);
+        }
+        let mut r = HashingReader::new(src);
+        let mut mutated = false;
+        if let Err(err) = self.read_state_body(&mut r, &mut mutated) {
+            if mutated {
+                // No half-written state may survive: reset the bound conversation clean.
+                let _ = self.reset(weights);
+            }
+            return Err(err);
+        }
+        Ok(self.seq.cache().seq_len)
+    }
+
+    fn rebind_checkpoint(
+        &self,
+        weights: &Self::Weights,
+        checkpoint: &Self::Checkpoint,
+    ) -> Result<Self::Checkpoint, Self::Error> {
+        if !self.supports_checkpoints(weights) {
+            return Err(Glm5RunnerError::CheckpointUnsupported);
+        }
+        let cache = self.seq.cache();
+        if cache.poisoned {
+            return Err(Glm5RunnerError::CachePoisoned);
+        }
+        let n = checkpoint.data.seq_len;
+        if n == 0 || n > cache.seq_len {
+            return Err(Glm5RunnerError::StateFormat(
+                "checkpoint position is outside the bound conversation",
+            ));
+        }
+        if checkpoint.data.mtp_seq_len.is_some() != cache.mtp_mla.is_some() {
+            return Err(Glm5RunnerError::StateFormat(
+                "checkpoint MTP presence does not match the bound conversation",
+            ));
+        }
+        if let Some(m) = checkpoint.data.mtp_seq_len
+            && m > cache.mtp_seq_len().unwrap_or_default()
+        {
+            return Err(Glm5RunnerError::StateFormat(
+                "checkpoint MTP position is outside the bound conversation",
+            ));
+        }
+        Self::validate_checkpoint_geometry(&self.config, &checkpoint.data)?;
+        let trunk_stamp = cache.trunk_stamp_at(n).ok_or(Glm5RunnerError::StateFormat(
+            "the bound conversation has no write epoch at the checkpoint position",
+        ))?;
+        let mtp_stamp = match checkpoint.data.mtp_seq_len {
+            Some(m) => Some(cache.mtp_stamp_at(m).ok_or(Glm5RunnerError::StateFormat(
+                "the bound conversation has no MTP write epoch at the checkpoint position",
+            ))?),
+            None => None,
+        };
+        Ok(Glm5Checkpoint {
+            data: std::sync::Arc::clone(&checkpoint.data),
+            cache_id: cache.cache_id,
+            trunk_stamp,
+            mtp_stamp,
+        })
+    }
+
+    fn checkpoint_serialized_bytes(
+        &self,
+        weights: &Self::Weights,
+        checkpoint: &Self::Checkpoint,
+    ) -> Result<usize, Self::Error> {
+        let mut sink = state_io::CountingSink::new();
+        self.write_checkpoint(weights, checkpoint, &mut sink)?;
+        Ok(sink.count())
+    }
+
+    fn write_checkpoint(
+        &self,
+        weights: &Self::Weights,
+        checkpoint: &Self::Checkpoint,
+        dst: &mut dyn std::io::Write,
+    ) -> Result<usize, Self::Error> {
+        if !self.supports_checkpoints(weights) {
+            return Err(Glm5RunnerError::CheckpointUnsupported);
+        }
+        let mut w = HashingWriter::new(dst);
+        self.write_config_stream(&mut w, state_io::CHECKPOINT_MAGIC)?;
+        let data = &checkpoint.data;
+        state_io::write_len_u64(&mut w, data.seq_len)?;
+        match data.mtp_seq_len {
+            Some(m) => {
+                w.byte(1)?;
+                state_io::write_len_u64(&mut w, m)?;
+            }
+            None => w.byte(0)?,
+        }
+        w.u64(data.router_ties)?;
+        w.u64(data.indexer_cut_ties)?;
+        match &data.saved_hidden {
+            Some(saved) => {
+                w.byte(1)?;
+                state_io::write_len_u32(&mut w, saved.hidden.len())?;
+                w.f32_slice(&saved.hidden)?;
+                state_io::write_len_u32(&mut w, saved.hc_mean.len())?;
+                w.f32_slice(&saved.hc_mean)?;
+            }
+            None => w.byte(0)?,
+        }
+        // Trunk layers stream in mixer schedule order (KDA and DSA interleaved), matching
+        // the reader and the full state stream.
+        let mut kda_iter = data.kda_layers.iter();
+        let mut dsa_iter = data.dsa_layers.iter();
+        for mixer in self.config.spec().mixers() {
+            match mixer {
+                Glm5Mixer::Kda => {
+                    let saved = kda_iter.next().ok_or(Glm5RunnerError::InvalidSnapshot)?;
+                    state_io::write_len_u32(&mut w, saved.conv_windows.len())?;
+                    w.f32_slice(&saved.conv_windows)?;
+                    state_io::write_len_u32(&mut w, saved.recurrent_state.len())?;
+                    w.f32_slice(&saved.recurrent_state)?;
+                }
+                Glm5Mixer::Dsa => {
+                    let saved = dsa_iter.next().ok_or(Glm5RunnerError::InvalidSnapshot)?;
+                    state_io::write_len_u32(&mut w, saved.open_rows.len())?;
+                    w.u16_slice(&saved.open_rows)?;
+                    state_io::write_len_u32(&mut w, saved.pooled_keys.len())?;
+                    w.u16_slice(&saved.pooled_keys)?;
+                    state_io::write_len_u32(&mut w, saved.tail_count)?;
+                }
+            }
+        }
+        w.finish_trailer()?;
+        Ok(w.total_bytes())
+    }
+
+    fn read_checkpoint(
+        &self,
+        weights: &Self::Weights,
+        src: &mut dyn std::io::Read,
+    ) -> Result<Self::Checkpoint, Self::Error> {
+        if !self.supports_checkpoints(weights) {
+            return Err(Glm5RunnerError::CheckpointUnsupported);
+        }
+        let mut r = HashingReader::new(src);
+        self.validate_config_stream(&mut r, state_io::CHECKPOINT_MAGIC)?;
+        let n = state_io::read_len_u64(&mut r)?;
+        if n == 0 {
+            return Err(Glm5RunnerError::StateFormat(
+                "checkpoint position must be at least one token",
+            ));
+        }
+        let mtp_seq_len = match r.byte()? {
+            0 => None,
+            1 => Some(state_io::read_len_u64(&mut r)?),
+            _ => {
+                return Err(Glm5RunnerError::StateFormat(
+                    "checkpoint MTP flag must be 0 or 1",
+                ));
+            }
+        };
+        let router_ties = r.u64()?;
+        let indexer_cut_ties = r.u64()?;
+        let saved_hidden = match r.byte()? {
+            0 => None,
+            1 => {
+                let hidden_len = state_io::read_len_u32(&mut r)?;
+                if hidden_len != self.config.hidden() {
+                    return Err(Glm5RunnerError::StateFormat(
+                        "checkpoint hidden width does not match this runner",
+                    ));
+                }
+                let mut hidden = vec![0.0_f32; hidden_len].into_boxed_slice();
+                r.f32_slice_finite(&mut hidden)?;
+                let hc_mean_len = state_io::read_len_u32(&mut r)?;
+                if hc_mean_len != hidden_len {
+                    return Err(Glm5RunnerError::StateFormat(
+                        "checkpoint hc_mean width does not match this runner",
+                    ));
+                }
+                let mut hc_mean = vec![0.0_f32; hc_mean_len].into_boxed_slice();
+                r.f32_slice_finite(&mut hc_mean)?;
+                Some(SavedGlm5Hidden { hidden, hc_mean })
+            }
+            _ => {
+                return Err(Glm5RunnerError::StateFormat(
+                    "checkpoint hidden flag must be 0 or 1",
+                ));
+            }
+        };
+        let mut kda_layers = Vec::new();
+        let mut dsa_layers = Vec::new();
+        for mixer in self.config.spec().mixers() {
+            match mixer {
+                Glm5Mixer::Kda => kda_layers.push(Self::read_kda_layer(&mut r, &self.config, n)?),
+                Glm5Mixer::Dsa => {
+                    let tail = Self::read_dsa_indexer_tail(&mut r, &self.config, n)?;
+                    dsa_layers.push(DsaCheckpointIndexer {
+                        open_rows: tail.open_rows,
+                        pooled_keys: tail.pooled_keys,
+                        tail_count: tail.tail_count,
+                    });
+                }
+            }
+        }
+        r.finish_trailer()?;
+        let data = Glm5CheckpointData {
+            seq_len: n,
+            mtp_seq_len,
+            router_ties,
+            indexer_cut_ties,
+            kda_layers,
+            dsa_layers,
+            saved_hidden,
+        };
+        Self::validate_checkpoint_geometry(&self.config, &data)?;
+        let cache = self.seq.cache();
+        if cache.poisoned {
+            return Err(Glm5RunnerError::CachePoisoned);
+        }
+        if n == 0 || n > cache.seq_len {
+            return Err(Glm5RunnerError::StateFormat(
+                "checkpoint position is outside the bound conversation",
+            ));
+        }
+        if mtp_seq_len.is_some() != cache.mtp_mla.is_some() {
+            return Err(Glm5RunnerError::StateFormat(
+                "checkpoint MTP presence does not match the bound conversation",
+            ));
+        }
+        if let Some(m) = mtp_seq_len
+            && m > cache.mtp_seq_len().unwrap_or_default()
+        {
+            return Err(Glm5RunnerError::StateFormat(
+                "checkpoint MTP position is outside the bound conversation",
+            ));
+        }
+        let trunk_stamp = cache.trunk_stamp_at(n).ok_or(Glm5RunnerError::StateFormat(
+            "the bound conversation has no write epoch at the checkpoint position",
+        ))?;
+        let mtp_stamp = match mtp_seq_len {
+            Some(m) => Some(cache.mtp_stamp_at(m).ok_or(Glm5RunnerError::StateFormat(
+                "the bound conversation has no MTP write epoch at the checkpoint position",
+            ))?),
+            None => None,
+        };
+        Ok(Glm5Checkpoint {
+            data: std::sync::Arc::new(data),
+            cache_id: cache.cache_id,
+            trunk_stamp,
+            mtp_stamp,
+        })
+    }
+}
+
+impl Glm5Runner {
+    /// Writes the stream's opening magic, version, architecture tag, and this runner's
+    /// configuration geometry (a reader validates every field against its own config).
+    fn write_config_stream(
+        &self,
+        w: &mut HashingWriter<'_>,
+        magic: [u8; 4],
+    ) -> std::io::Result<()> {
+        w.bytes(&magic[..])?;
+        w.u32(state_io::FORMAT_VERSION)?;
+        w.u32(state_io::ARCH_GLM5)?;
+        let config = &self.config;
+        state_io::write_len_u32(w, config.spec().layers())?;
+        for &mixer in config.spec().mixers() {
+            w.byte(state_io::mixer_tag(mixer))?;
+        }
+        let kda = config.kda();
+        state_io::write_len_u32(w, kda.heads())?;
+        state_io::write_len_u32(w, kda.head_dim())?;
+        state_io::write_len_u32(w, kda.inner())?;
+        state_io::write_len_u32(w, config.mla().latent())?;
+        let idx = config.indexer();
+        state_io::write_len_u32(w, idx.pool())?;
+        state_io::write_len_u32(w, idx.head_dim())?;
+        state_io::write_len_u32(w, config.hidden())?;
+        state_io::write_len_u32(w, config.vocab_size())?;
+        w.byte(u8::from(config.spec().nextn_layers() == 1))?;
+        w.byte(state_io::precision_tag(config.cache_precision()))?;
+        Ok(())
+    }
+
+    /// Validates the stream header (magic, version, architecture, and every configuration
+    /// field) against this runner's own configuration before any payload byte is read.
+    fn validate_config_stream(
+        &self,
+        r: &mut HashingReader<'_>,
+        expected_magic: [u8; 4],
+    ) -> Result<(), Glm5RunnerError> {
+        let mut magic = [0_u8; 4];
+        r.read_into(&mut magic)?;
+        if magic != expected_magic {
+            return Err(Glm5RunnerError::StateFormat(
+                "stream magic does not match the expected stream kind",
+            ));
+        }
+        let version = r.u32()?;
+        if version != state_io::FORMAT_VERSION {
+            return Err(Glm5RunnerError::StateFormat(
+                "stream format version does not match this build",
+            ));
+        }
+        let arch = r.u32()?;
+        if arch != state_io::ARCH_GLM5 {
+            return Err(Glm5RunnerError::StateFormat(
+                "stream architecture does not match this runner",
+            ));
+        }
+        let config = &self.config;
+        let expect_len = |r: &mut HashingReader<'_>,
+                          expected: usize,
+                          what: &'static str|
+         -> Result<(), Glm5RunnerError> {
+            let got = state_io::read_len_u32(r)?;
+            if got != expected {
+                return Err(Glm5RunnerError::StateFormat(what));
+            }
+            Ok(())
+        };
+        expect_len(
+            r,
+            config.spec().layers(),
+            "stream layer count does not match this runner",
+        )?;
+        for &mixer in config.spec().mixers() {
+            let tag = r.byte()?;
+            if state_io::mixer_from_tag(tag) != Some(mixer) {
+                return Err(Glm5RunnerError::StateFormat(
+                    "stream mixer schedule does not match this runner",
+                ));
+            }
+        }
+        let kda = config.kda();
+        expect_len(
+            r,
+            kda.heads(),
+            "stream KDA head count does not match this runner",
+        )?;
+        expect_len(
+            r,
+            kda.head_dim(),
+            "stream KDA head dimension does not match this runner",
+        )?;
+        expect_len(
+            r,
+            kda.inner(),
+            "stream KDA inner width does not match this runner",
+        )?;
+        expect_len(
+            r,
+            config.mla().latent(),
+            "stream MLA latent width does not match this runner",
+        )?;
+        let idx = config.indexer();
+        expect_len(
+            r,
+            idx.pool(),
+            "stream indexer pool size does not match this runner",
+        )?;
+        expect_len(
+            r,
+            idx.head_dim(),
+            "stream indexer head dimension does not match this runner",
+        )?;
+        expect_len(
+            r,
+            config.hidden(),
+            "stream hidden size does not match this runner",
+        )?;
+        expect_len(
+            r,
+            config.vocab_size(),
+            "stream vocabulary size does not match this runner",
+        )?;
+        let nextn = r.byte()?;
+        if nextn != u8::from(config.spec().nextn_layers() == 1) {
+            return Err(Glm5RunnerError::StateFormat(
+                "stream MTP presence does not match this runner",
+            ));
+        }
+        let precision = r.byte()?;
+        if state_io::precision_from_tag(precision) != Some(config.cache_precision()) {
+            return Err(Glm5RunnerError::StateFormat(
+                "stream KV precision does not match this runner",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Writes the bound conversation's full state payload after the header.
+    fn write_state_body(
+        &self,
+        w: &mut HashingWriter<'_>,
+        last_trunk_col: Option<usize>,
+    ) -> Result<(), Glm5RunnerError> {
+        let cache = self.seq.cache();
+        let n = cache.seq_len;
+        state_io::write_len_u64(w, n)?;
+        match cache.mtp_seq_len() {
+            Some(m) => {
+                w.byte(1)?;
+                state_io::write_len_u64(w, m)?;
+            }
+            None => w.byte(0)?,
+        }
+        w.u64(cache.router_ties)?;
+        w.u64(cache.indexer_cut_ties)?;
+        if cache.has_last_hc_mean {
+            w.byte(1)?;
+            w.f32_slice(&cache.last_hc_mean)?;
+        } else {
+            w.byte(0)?;
+        }
+        let saved_hidden = last_trunk_col
+            .and_then(|col| {
+                if self.seq.trunk().start_pos().checked_add(col) == Some(n - 1) {
+                    self.seq.trunk().col(col)
+                } else {
+                    None
+                }
+            })
+            .map(<[f32]>::to_vec);
+        match &saved_hidden {
+            Some(hidden) => {
+                w.byte(1)?;
+                state_io::write_len_u32(w, hidden.len())?;
+                w.f32_slice(hidden)?;
+            }
+            None => w.byte(0)?,
+        }
+        for slot in &cache.layers {
+            match slot {
+                Glm5LayerSlot::Kda(kda) => {
+                    let mut conv_windows = vec![0.0_f32; kda.total_conv_len()].into_boxed_slice();
+                    let mut recurrent_state =
+                        vec![0.0_f32; kda.recurrent_state().len()].into_boxed_slice();
+                    kda.write_snapshot(&mut conv_windows, &mut recurrent_state)?;
+                    state_io::write_len_u32(w, conv_windows.len())?;
+                    w.f32_slice(&conv_windows)?;
+                    state_io::write_len_u32(w, recurrent_state.len())?;
+                    w.f32_slice(&recurrent_state)?;
+                }
+                Glm5LayerSlot::Dsa { mla, indexer } => {
+                    state_io::write_len_u32(w, mla.active_rows().len())?;
+                    w.u16_slice(mla.active_rows())?;
+                    state_io::write_len_u32(w, indexer.open_raw().len())?;
+                    w.u16_slice(indexer.open_raw())?;
+                    state_io::write_len_u32(w, indexer.pooled_raw().len())?;
+                    w.u16_slice(indexer.pooled_raw())?;
+                    state_io::write_len_u32(w, indexer.open_len())?;
+                }
+            }
+        }
+        if let (Some(mtp_mla), Some(mtp_indexer), Some(history)) = (
+            &cache.mtp_mla,
+            &cache.mtp_indexer,
+            &cache.mtp_indexer_history,
+        ) {
+            let d_idx = self.config.indexer().head_dim();
+            let m = mtp_mla.seq_len();
+            state_io::write_len_u32(w, mtp_mla.active_rows().len())?;
+            w.u16_slice(mtp_mla.active_rows())?;
+            state_io::write_len_u32(w, mtp_indexer.open_raw().len())?;
+            w.u16_slice(mtp_indexer.open_raw())?;
+            state_io::write_len_u32(w, mtp_indexer.pooled_raw().len())?;
+            w.u16_slice(mtp_indexer.pooled_raw())?;
+            state_io::write_len_u32(w, mtp_indexer.open_len())?;
+            let written = m * 2 * d_idx;
+            state_io::write_len_u32(w, written)?;
+            w.u16_slice(&history[..written])?;
+        }
+        Ok(())
+    }
+
+    /// Reads and commits a full state payload into the bound conversation. Every buffer and
+    /// the trailer checksum are validated before `*mutated` flips true, so any framing,
+    /// bounds, finiteness, or checksum failure leaves the bound conversation untouched.
+    fn read_state_body(
+        &mut self,
+        r: &mut HashingReader<'_>,
+        mutated: &mut bool,
+    ) -> Result<(), Glm5RunnerError> {
+        let f16_finite = |s: &[u16]| s.iter().all(|&h| (h & 0x7c00) != 0x7c00);
+        self.validate_config_stream(r, state_io::STATE_MAGIC)?;
+        let n = state_io::read_len_u64(r)?;
+        if n == 0 || n > self.max_seq_len {
+            return Err(Glm5RunnerError::StateFormat(
+                "stream sequence length is outside this runner's context window",
+            ));
+        }
+        let mtp_seq_len = match r.byte()? {
+            0 => None,
+            1 => {
+                let m = state_io::read_len_u64(r)?;
+                if m > n {
+                    return Err(Glm5RunnerError::StateFormat(
+                        "stream MTP position exceeds the sequence length",
+                    ));
+                }
+                Some(m)
+            }
+            _ => {
+                return Err(Glm5RunnerError::StateFormat(
+                    "stream MTP flag must be 0 or 1",
+                ));
+            }
+        };
+        if mtp_seq_len.is_some() != self.seq.cache().mtp_mla.is_some() {
+            return Err(Glm5RunnerError::StateFormat(
+                "stream MTP presence does not match this runner",
+            ));
+        }
+        let router_ties = r.u64()?;
+        let indexer_cut_ties = r.u64()?;
+        let hidden = self.config.hidden();
+        let hc_mean = match r.byte()? {
+            0 => None,
+            1 => {
+                let mut values = vec![0.0_f32; hidden].into_boxed_slice();
+                r.f32_slice_finite(&mut values)?;
+                Some(values)
+            }
+            _ => {
+                return Err(Glm5RunnerError::StateFormat(
+                    "stream hc-mean flag must be 0 or 1",
+                ));
+            }
+        };
+        let last_trunk_hidden = match r.byte()? {
+            0 => None,
+            1 => {
+                let len = state_io::read_len_u32(r)?;
+                if len != hidden {
+                    return Err(Glm5RunnerError::StateFormat(
+                        "stream hidden width does not match this runner",
+                    ));
+                }
+                let mut values = vec![0.0_f32; len].into_boxed_slice();
+                r.f32_slice_finite(&mut values)?;
+                Some(values)
+            }
+            _ => {
+                return Err(Glm5RunnerError::StateFormat(
+                    "stream hidden flag must be 0 or 1",
+                ));
+            }
+        };
+        let (kda_layers, dsa_layers) = Self::read_trunk_layers(r, &self.config, n)?;
+        let mtp_state = if self.seq.cache().mtp_mla.is_some() {
+            let m = mtp_seq_len.unwrap_or_default();
+            let d_idx = self.config.indexer().head_dim();
+            let latent_len = state_io::read_len_u32(r)?;
+            let expected_latent = m * self.config.mla().latent();
+            if latent_len != expected_latent {
+                return Err(Glm5RunnerError::StateFormat(
+                    "stream MTP latent length does not match this runner",
+                ));
+            }
+            let mut latent_rows = vec![0_u16; latent_len].into_boxed_slice();
+            r.u16_slice(&mut latent_rows)?;
+            if !f16_finite(&latent_rows) {
+                return Err(Glm5RunnerError::StateFormat(
+                    "non-finite f16 in MTP latent stream",
+                ));
+            }
+            let tail = Self::read_dsa_indexer_tail(r, &self.config, m)?;
+            let open_rows = tail.open_rows;
+            let pooled_keys = tail.pooled_keys;
+            let hist_len = state_io::read_len_u32(r)?;
+            if hist_len != m * 2 * d_idx {
+                return Err(Glm5RunnerError::StateFormat(
+                    "stream MTP indexer history length does not match this runner",
+                ));
+            }
+            let mut history_data = vec![0_u16; hist_len].into_boxed_slice();
+            r.u16_slice(&mut history_data)?;
+            if !f16_finite(&history_data) {
+                return Err(Glm5RunnerError::StateFormat(
+                    "non-finite f16 in MTP indexer history stream",
+                ));
+            }
+            Some((latent_rows, open_rows, pooled_keys, history_data))
+        } else {
+            None
+        };
+        r.finish_trailer()?;
+        // Payload and trailer verified: commit atomically.
+        *mutated = true;
+        self.seq.cache_mut().poisoned = true;
+        let mut kda_i = 0usize;
+        let mut dsa_i = 0usize;
+        let idx_spec = self.config.indexer();
+        for slot in &mut self.seq.cache_mut().layers {
+            match slot {
+                Glm5LayerSlot::Kda(kda) => {
+                    let saved = &kda_layers[kda_i];
+                    kda.restore_snapshot(&saved.conv_windows, &saved.recurrent_state)?;
+                    kda_i += 1;
+                }
+                Glm5LayerSlot::Dsa { mla, indexer } => {
+                    let saved = &dsa_layers[dsa_i];
+                    mla.restore_rows(&saved.latent_rows, n)?;
+                    indexer.restore_raw(&idx_spec, &saved.open_rows, &saved.pooled_keys)?;
+                    dsa_i += 1;
+                }
+            }
+        }
+        let cache = self.seq.cache_mut();
+        if let (Some(mtp_mla), Some(mtp_indexer), Some(history), Some(mtp)) = (
+            cache.mtp_mla.as_mut(),
+            cache.mtp_indexer.as_mut(),
+            cache.mtp_indexer_history.as_mut(),
+            &mtp_state,
+        ) {
+            let (latent_rows, open_rows, pooled_keys, history_data) = mtp;
+            mtp_mla.restore_rows(latent_rows, mtp_seq_len.unwrap_or_default())?;
+            mtp_indexer
+                .restore_raw(&idx_spec, open_rows, pooled_keys)
+                .map_err(Glm5RunnerError::Indexer)?;
+            let d_idx = self.config.indexer().head_dim();
+            let m = mtp_seq_len.unwrap_or_default();
+            history[..m * 2 * d_idx].copy_from_slice(history_data);
+            history[m * 2 * d_idx..].fill(0);
+        }
+        cache.seq_len = n;
+        cache.router_ties = router_ties;
+        cache.indexer_cut_ties = indexer_cut_ties;
+        match hc_mean {
+            Some(values) => {
+                cache.last_hc_mean.copy_from_slice(&values);
+                cache.has_last_hc_mean = true;
+            }
+            None => {
+                cache.last_hc_mean.fill(0.0);
+                cache.has_last_hc_mean = false;
+            }
+        }
+        cache.trunk_epochs.reset();
+        cache.trunk_epochs.record_advance(n);
+        cache.mtp_epochs.reset();
+        if let Some(m) = mtp_seq_len
+            && m > 0
+        {
+            cache.mtp_epochs.record_advance(m);
+        }
+        cache.poisoned = false;
+        cache.generation = cache.generation.wrapping_add(1);
+        self.stage_digests.clear();
+        self.accel_state_latched = false;
+        self.seq.draft_mut().clear();
+        if let Some(saved) = last_trunk_hidden {
+            self.seq.trunk_mut().buffer_mut()[..hidden].copy_from_slice(&saved);
+            self.seq.trunk_mut().set_valid(n - 1, 1);
+        } else {
+            self.seq.trunk_mut().clear();
+        }
+        Ok(())
+    }
+
+    /// Reads one KDA layer's `(conv_windows, recurrent_state)` pair, validating lengths,
+    /// finiteness, and unwritten conv-tap zeroes at boundary `n` before returning.
+    fn read_kda_layer(
+        r: &mut HashingReader<'_>,
+        config: &Glm5Config,
+        n: usize,
+    ) -> Result<KdaSavedState, Glm5RunnerError> {
+        let kda_spec = config.kda();
+        let w_len = KDA_CONV_KERNEL - 1;
+        let expected_conv = 3usize
+            .checked_mul(w_len)
+            .and_then(|v| v.checked_mul(kda_spec.inner()))
+            .ok_or(CacheError::CapacityOverflow)?;
+        let expected_rec = kda_spec
+            .heads()
+            .checked_mul(kda_spec.head_dim())
+            .and_then(|v| v.checked_mul(kda_spec.head_dim()))
+            .ok_or(CacheError::CapacityOverflow)?;
+        let conv_len = state_io::read_len_u32(r)?;
+        if conv_len != expected_conv {
+            return Err(Glm5RunnerError::StateFormat(
+                "stream KDA conv-window length does not match this runner",
+            ));
+        }
+        let mut conv_windows = vec![0.0_f32; conv_len].into_boxed_slice();
+        r.f32_slice_finite(&mut conv_windows)?;
+        let unwritten = w_len.saturating_sub(n);
+        if unwritten > 0
+            && conv_windows
+                .chunks_exact(w_len)
+                .any(|win| win[..unwritten].iter().any(|v| v.to_bits() != 0))
+        {
+            return Err(Glm5RunnerError::StateFormat(
+                "stream KDA conv window carries non-zero unwritten taps",
+            ));
+        }
+        let rec_len = state_io::read_len_u32(r)?;
+        if rec_len != expected_rec {
+            return Err(Glm5RunnerError::StateFormat(
+                "stream KDA recurrent-state length does not match this runner",
+            ));
+        }
+        let mut recurrent_state = vec![0.0_f32; rec_len].into_boxed_slice();
+        r.f32_slice_finite(&mut recurrent_state)?;
+        Ok(KdaSavedState {
+            conv_windows,
+            recurrent_state,
+        })
+    }
+
+    /// Reads every trunk layer's state in mixer schedule order (KDA and DSA interleaved the
+    /// way the cache stacks them), for the full state stream.
+    fn read_trunk_layers(
+        r: &mut HashingReader<'_>,
+        config: &Glm5Config,
+        n: usize,
+    ) -> Result<(Vec<KdaSavedState>, Vec<Glm5DsaFullState>), Glm5RunnerError> {
+        let mut kda_layers = Vec::new();
+        let mut dsa_layers = Vec::new();
+        for mixer in config.spec().mixers() {
+            match mixer {
+                Glm5Mixer::Kda => kda_layers.push(Self::read_kda_layer(r, config, n)?),
+                Glm5Mixer::Dsa => {
+                    let latent_len = state_io::read_len_u32(r)?;
+                    let expected_latent = n
+                        .checked_mul(config.mla().latent())
+                        .ok_or(CacheError::CapacityOverflow)?;
+                    if latent_len != expected_latent {
+                        return Err(Glm5RunnerError::StateFormat(
+                            "stream MLA latent length does not match this runner",
+                        ));
+                    }
+                    let mut latent_rows = vec![0_u16; latent_len].into_boxed_slice();
+                    r.u16_slice(&mut latent_rows)?;
+                    if !latent_rows.iter().all(|&h| (h & 0x7c00) != 0x7c00) {
+                        return Err(Glm5RunnerError::StateFormat(
+                            "non-finite f16 in MLA latent stream",
+                        ));
+                    }
+                    let tail = Self::read_dsa_indexer_tail(r, config, n)?;
+                    dsa_layers.push(Glm5DsaFullState {
+                        latent_rows,
+                        open_rows: tail.open_rows,
+                        pooled_keys: tail.pooled_keys,
+                    });
+                }
+            }
+        }
+        Ok((kda_layers, dsa_layers))
+    }
+
+    /// Reads one DSA indexer's open-pool rows, pooled keys, and tail count at boundary `n`.
+    fn read_dsa_indexer_tail(
+        r: &mut HashingReader<'_>,
+        config: &Glm5Config,
+        n: usize,
+    ) -> Result<DsaIndexerTail, Glm5RunnerError> {
+        let idx_spec = config.indexer();
+        let pool = idx_spec.pool();
+        let d_idx = idx_spec.head_dim();
+        let open_len = state_io::read_len_u32(r)?;
+        let expected_open = (n % pool)
+            .checked_mul(2 * d_idx)
+            .ok_or(CacheError::CapacityOverflow)?;
+        if open_len != expected_open {
+            return Err(Glm5RunnerError::StateFormat(
+                "stream indexer open-pool length does not match this runner",
+            ));
+        }
+        let mut open_rows = vec![0_u16; open_len].into_boxed_slice();
+        r.u16_slice(&mut open_rows)?;
+        if !open_rows.iter().all(|&h| (h & 0x7c00) != 0x7c00) {
+            return Err(Glm5RunnerError::StateFormat(
+                "non-finite f16 in indexer open-pool stream",
+            ));
+        }
+        let pooled_len = state_io::read_len_u32(r)?;
+        let expected_pooled = (n / pool)
+            .checked_mul(d_idx)
+            .ok_or(CacheError::CapacityOverflow)?;
+        if pooled_len != expected_pooled {
+            return Err(Glm5RunnerError::StateFormat(
+                "stream indexer pooled-key length does not match this runner",
+            ));
+        }
+        let mut pooled_keys = vec![0_u16; pooled_len].into_boxed_slice();
+        r.u16_slice(&mut pooled_keys)?;
+        if !pooled_keys.iter().all(|&h| (h & 0x7c00) != 0x7c00) {
+            return Err(Glm5RunnerError::StateFormat(
+                "non-finite f16 in indexer pooled-key stream",
+            ));
+        }
+        let tail_count = state_io::read_len_u32(r)?;
+        if tail_count != n % pool {
+            return Err(Glm5RunnerError::StateFormat(
+                "stream indexer tail count does not match the sequence length",
+            ));
+        }
+        Ok(DsaIndexerTail {
+            open_rows,
+            pooled_keys,
+            tail_count,
+        })
+    }
+
+    /// Validates a checkpoint payload's geometry against `config`.
+    fn validate_checkpoint_geometry(
+        config: &Glm5Config,
+        data: &Glm5CheckpointData,
+    ) -> Result<(), Glm5RunnerError> {
+        if data.seq_len == 0 {
+            return Err(Glm5RunnerError::StateFormat(
+                "checkpoint position must be at least one token",
+            ));
+        }
+        if data.kda_layers.len() != config.kda_layer_count()
+            || data.dsa_layers.len() != config.dsa_layer_count()
+        {
+            return Err(Glm5RunnerError::StateFormat(
+                "checkpoint layer counts do not match this runner",
+            ));
+        }
+        let kda_spec = config.kda();
+        let expected_conv = 3usize
+            .checked_mul(KDA_CONV_KERNEL - 1)
+            .and_then(|n| n.checked_mul(kda_spec.inner()))
+            .ok_or(CacheError::CapacityOverflow)?;
+        let expected_rec = kda_spec
+            .heads()
+            .checked_mul(kda_spec.head_dim())
+            .and_then(|n| n.checked_mul(kda_spec.head_dim()))
+            .ok_or(CacheError::CapacityOverflow)?;
+        for saved in &data.kda_layers {
+            if saved.conv_windows.len() != expected_conv
+                || saved.recurrent_state.len() != expected_rec
+            {
+                return Err(Glm5RunnerError::StateFormat(
+                    "checkpoint KDA geometry does not match this runner",
+                ));
+            }
+        }
+        let d_idx = config.indexer().head_dim();
+        let pool = config.indexer().pool();
+        for saved in &data.dsa_layers {
+            if saved.open_rows.len() != (data.seq_len % pool) * 2 * d_idx
+                || saved.pooled_keys.len() != (data.seq_len / pool) * d_idx
+                || saved.tail_count != data.seq_len % pool
+            {
+                return Err(Glm5RunnerError::StateFormat(
+                    "checkpoint DSA indexer geometry does not match this runner",
+                ));
+            }
+        }
+        if let Some(saved) = &data.saved_hidden
+            && (saved.hidden.len() != config.hidden() || saved.hc_mean.len() != config.hidden())
+        {
+            return Err(Glm5RunnerError::StateFormat(
+                "checkpoint hidden width does not match this runner",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2502,21 +3990,19 @@ mod tests {
     use fwe_core::glm5_ffn::{ExpertStack, Glm5Router, RoutedExperts};
     use fwe_core::kda::{GateForm, KDA_CONV_KERNEL, KdaSpec};
     use fwe_core::quant::{Q8_0_BLOCK_BYTES, QK8_0, quantize_q8_0_block};
+    use fwe_core::splitmix64::SplitMix64;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     fn make_q8_matrix(rows: usize, cols: usize, seed: u64) -> Result<Box<[u8]>, QuantError> {
         let blocks_per_row = cols / QK8_0;
         let mut out = vec![0_u8; rows * blocks_per_row * Q8_0_BLOCK_BYTES];
-        let mut state = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let mut rng = SplitMix64::new(seed ^ 0x9e37_79b9_7f4a_7c15);
         let mut block = [0.0_f32; QK8_0];
         let scale = 1.0 / (cols as f32).sqrt();
         for b in 0..(rows * blocks_per_row) {
             for val in &mut block {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1);
-                let unit = ((state >> 40) as f32) / ((1_u32 << 24) as f32) - 0.5;
+                let unit = ((rng.next_u64() >> 40) as f32) / ((1_u32 << 24) as f32) - 0.5;
                 *val = unit * scale;
             }
             quantize_q8_0_block(
@@ -2528,19 +4014,16 @@ mod tests {
     }
 
     fn make_f32_vec(len: usize, seed: u64, lo: f32, hi: f32) -> Box<[f32]> {
-        let mut state = seed ^ 0xd1b5_4a32_d192_ed03;
+        let mut rng = SplitMix64::new(seed ^ 0xd1b5_4a32_d192_ed03);
         let mut v = Vec::with_capacity(len);
         for _ in 0..len {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1);
-            let t = ((state >> 40) as f32) / ((1_u32 << 24) as f32);
+            let t = ((rng.next_u64() >> 40) as f32) / ((1_u32 << 24) as f32);
             v.push(lo + (hi - lo) * t);
         }
         v.into_boxed_slice()
     }
 
-    fn tiny_test_config(
+    pub(super) fn tiny_test_config(
         num_layers: usize,
         dense_lead: usize,
         nextn: usize,
@@ -2618,11 +4101,11 @@ mod tests {
         Release(usize),
     }
 
-    struct SyntheticGlm5Weights {
+    pub(super) struct SyntheticGlm5Weights {
         config: Glm5Config,
         threads: NonZeroUsize,
         ops: TestMatrixOps,
-        accel_state: bool,
+        pub(super) accel_state: bool,
         fail_on_reset_accel: bool,
         reset_accel_calls: usize,
         fail_on_embed_token: Option<u32>,
@@ -2687,7 +4170,7 @@ mod tests {
     }
 
     impl SyntheticGlm5Weights {
-        fn new(config: Glm5Config) -> Result<Self, Box<dyn std::error::Error>> {
+        pub(super) fn new(config: Glm5Config) -> Result<Self, Box<dyn std::error::Error>> {
             let h = config.hidden();
             let hc_dim = h * HC_STREAMS;
             let inner = config.kda().inner();
@@ -3729,6 +5212,833 @@ mod tests {
             passes(4),
             "speculative verify batch runs one pass per column"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn glm5_forward_decode_batch_matches_solo_at_mixed_depths_and_guards() -> TestResult {
+        let cfg = tiny_test_config(4, 1, 0)?;
+        let vocab = cfg.vocab_size();
+        let prompts: &[&[u32]] = &[&[1, 3], &[2, 4, 6, 8, 10], &[5, 7, 9]];
+        let step = [11u32, 12, 13];
+
+        let mut solo_logits: Vec<Vec<f32>> = Vec::with_capacity(3);
+        for (s, &prompt) in prompts.iter().enumerate() {
+            let mut w = SyntheticGlm5Weights::new(cfg.clone())?;
+            let mut r = Glm5Runner::new_boxed(cfg.clone(), 32, KvPrecision::F16)?;
+            let _ = r.forward_prefill_chunk(&mut w, prompt, false)?;
+            solo_logits.push(r.forward_columns(&mut w, &[step[s]])?.to_vec());
+        }
+
+        let mut weights = SyntheticGlm5Weights::new(cfg.clone())?;
+        let mut runner = Glm5Runner::new_boxed(cfg.clone(), 32, KvPrecision::F16)?;
+        let mut others = [runner.new_sequence()?, runner.new_sequence()?];
+        let _ = runner.forward_prefill_chunk(&mut weights, prompts[0], false)?;
+        for s in 1..3 {
+            runner.swap_sequence(&mut others[s - 1])?;
+            let _ = runner.forward_prefill_chunk(&mut weights, prompts[s], false)?;
+            runner.swap_sequence(&mut others[s - 1])?;
+        }
+
+        let out = runner
+            .forward_decode_batch(&mut weights, &mut others, &step)?
+            .to_vec();
+        assert_eq!(out.len(), 3 * vocab);
+        for (s, want) in solo_logits.iter().enumerate() {
+            let got = &out[s * vocab..(s + 1) * vocab];
+            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "GLM5 seq={s} idx={i}");
+            }
+        }
+        assert_eq!(runner.trunk_position(), prompts[0].len() + 1);
+        assert_eq!(others[0].cache().seq_len(), prompts[1].len() + 1);
+        assert_eq!(others[1].cache().seq_len(), prompts[2].len() + 1);
+
+        assert_eq!(
+            runner
+                .forward_decode_batch(&mut weights, &mut [], &[4])?
+                .len(),
+            vocab
+        );
+        assert_eq!(
+            runner.forward_decode_batch(&mut weights, &mut [], &[]),
+            Err(Glm5RunnerError::EmptyTokenBatch)
+        );
+        assert_eq!(
+            runner.forward_decode_batch(&mut weights, &mut others[..1], &[1, 2, 3]),
+            Err(Glm5RunnerError::DecodeBatchSequenceMismatch { seqs: 2, tokens: 3 })
+        );
+        let other_runner = Glm5Runner::new_boxed(cfg, 32, KvPrecision::F16)?;
+        let mut foreign = [other_runner.new_sequence()?];
+        assert_eq!(
+            runner.forward_decode_batch(&mut weights, &mut foreign, &[1, 2]),
+            Err(Glm5RunnerError::SequenceFamilyMismatch)
+        );
+        weights.accel_state = true;
+        assert_eq!(
+            runner.forward_decode_batch(&mut weights, &mut others[..1], &[1, 2]),
+            Err(Glm5RunnerError::SequenceSwapUnsupportedWithAccelState)
+        );
+        weights.accel_state = false;
+
+        let mut bystander = runner.new_sequence()?;
+        weights.fail_on_embed_token = Some(29);
+        assert!(
+            runner
+                .forward_decode_batch(&mut weights, &mut others, &[14, 15, 29])
+                .is_err()
+        );
+        assert!(
+            runner.cache().is_poisoned(),
+            "primary column 0 must be poisoned when column 2 fails"
+        );
+        assert!(
+            others[0].cache().is_poisoned(),
+            "already-advanced non-primary column 1 must be poisoned when column 2 fails"
+        );
+        assert!(others[1].cache().is_poisoned());
+        assert!(!bystander.cache().is_poisoned());
+        runner.swap_sequence(&mut bystander)?;
+        assert!(!runner.cache().is_poisoned());
+        assert!(bystander.cache().is_poisoned());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use super::tests::{SyntheticGlm5Weights, tiny_test_config};
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn greedy_argmax(logits: &[f32]) -> Result<u32, Box<dyn std::error::Error>> {
+        let mut best_idx = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            if !v.is_finite() {
+                return Err(format!("non-finite logit at {i}").into());
+            }
+            if v > best_val {
+                best_val = v;
+                best_idx = i;
+            }
+        }
+        Ok(u32::try_from(best_idx)?)
+    }
+
+    /// Prefills `prompt` in `chunk_len`-token chunks and greedily decodes `decode_count`
+    /// tokens, returning the decoded ids.
+    fn run_prompt_and_decode(
+        runner: &mut Glm5Runner,
+        weights: &mut SyntheticGlm5Weights,
+        prompt: &[u32],
+        chunk_len: usize,
+        decode_count: usize,
+    ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+        let mut ids = Vec::with_capacity(decode_count);
+        let mut logits: Vec<f32> = Vec::new();
+        for (ci, chunk) in prompt.chunks(chunk_len).enumerate() {
+            let is_last = (ci + 1) * chunk_len >= prompt.len();
+            if let Some(l) = runner
+                .forward_prefill_chunk(weights, chunk, is_last)?
+                .map(<[f32]>::to_vec)
+            {
+                logits = l;
+            }
+        }
+        let mut cur = greedy_argmax(&logits)?;
+        for _ in 0..decode_count {
+            ids.push(cur);
+            logits = runner.forward_columns(weights, &[cur])?.to_vec();
+            cur = greedy_argmax(&logits)?;
+        }
+        Ok(ids)
+    }
+
+    #[test]
+    fn glm5_checkpoint_restore_across_pool_boundaries_matches_cold_run() -> TestResult {
+        let cfg = tiny_test_config(12, 2, 0)?;
+        let prompt: Vec<u32> = (0..40u32).map(|i| (i * 7 + 3) % 60).collect();
+
+        // Uninterrupted cold run across several 4-token DSA pool boundaries.
+        let mut weights = SyntheticGlm5Weights::new(cfg.clone())?;
+        let mut cold = Glm5Runner::new_boxed(cfg.clone(), 128, KvPrecision::F16)?;
+        let want_ids = run_prompt_and_decode(&mut cold, &mut weights, &prompt, 7, 8)?;
+
+        // Checkpointed run: prefill 35 tokens (phase 35 % 4 = 3) in ragged chunks, capture,
+        // diverge past several pool closures, restore, then decode.
+        let mut weights2 = SyntheticGlm5Weights::new(cfg.clone())?;
+        let mut ckpt_runner = Glm5Runner::new_boxed(cfg.clone(), 128, KvPrecision::F16)?;
+        let n = 35usize;
+        let mut logits: Vec<f32> = Vec::new();
+        for chunk in prompt[..n].chunks(11) {
+            if let Some(l) = ckpt_runner
+                .forward_prefill_chunk(&mut weights2, chunk, false)?
+                .map(<[f32]>::to_vec)
+            {
+                logits = l;
+            }
+        }
+        let _ = logits;
+        assert_eq!(ckpt_runner.trunk_position(), n);
+        assert!(ckpt_runner.supports_checkpoints(&weights2));
+        let checkpoint = ckpt_runner.capture_checkpoint(&weights2, Some(1))?;
+        assert_eq!(Glm5Runner::checkpoint_position(&checkpoint), n);
+        // The DSA indexer state is compact: sized to the exact boundary, not the cache cap.
+        assert!(Glm5Runner::checkpoint_allocated_bytes(&checkpoint) > 0);
+        let dsa_pooled_bytes: usize = checkpoint
+            .data
+            .dsa_layers
+            .iter()
+            .map(|d| core::mem::size_of_val(&*d.pooled_keys))
+            .sum();
+        let d_idx = cfg.indexer().head_dim();
+        let dsa_layers = cfg.dsa_layer_count();
+        assert_eq!(
+            dsa_pooled_bytes,
+            (n / 4) * d_idx * 2 * dsa_layers,
+            "pooled keys are sized to N / pool, not max_seq_len / pool"
+        );
+
+        let junk: Vec<u32> = [1u32, 2, 3, 4, 5].to_vec();
+        let _ = ckpt_runner.forward_columns(&mut weights2, &junk)?;
+        assert_eq!(ckpt_runner.trunk_position(), n + 5);
+        ckpt_runner.restore_checkpoint(&mut weights2, &checkpoint)?;
+        assert_eq!(ckpt_runner.trunk_position(), n);
+        assert!(
+            ckpt_runner.trunk_hidden_col(0).is_some(),
+            "the restored hidden column continues the checkpoint's last position"
+        );
+        let got_ids = run_prompt_and_decode(&mut ckpt_runner, &mut weights2, &prompt[n..], 11, 8)?;
+        assert_eq!(
+            got_ids, want_ids,
+            "restored ids match the uninterrupted run"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn glm5_checkpoint_rejects_empty_and_accelerated_state() -> TestResult {
+        let cfg = tiny_test_config(8, 2, 0)?;
+        let mut weights = SyntheticGlm5Weights::new(cfg.clone())?;
+        let mut runner = Glm5Runner::new_boxed(cfg, 64, KvPrecision::F16)?;
+        assert!(matches!(
+            runner.capture_checkpoint(&weights, None),
+            Err(Glm5RunnerError::CheckpointEmpty)
+        ));
+        let _ = runner.forward_columns(&mut weights, &[3])?;
+        weights.accel_state = true;
+        assert!(!runner.supports_checkpoints(&weights));
+        assert!(matches!(
+            runner.capture_checkpoint(&weights, None),
+            Err(Glm5RunnerError::CheckpointUnsupported)
+        ));
+        weights.accel_state = false;
+        let checkpoint = runner.capture_checkpoint(&weights, None)?;
+        assert!(checkpoint.data.saved_hidden.is_none(), "no column named");
+        weights.accel_state = true;
+        assert!(matches!(
+            runner.restore_checkpoint(&mut weights, &checkpoint),
+            Err(Glm5RunnerError::CheckpointUnsupported)
+        ));
+        weights.accel_state = false;
+
+        // `router_ties`, `indexer_cut_ties`, and `last_hc_mean` round-trip across capture/restore,
+        // and both `restore_checkpoint` and `restore_trunk` invalidate checkpoints above a rewritten
+        // rewind point.
+        runner.seq.cache_mut().router_ties = 17;
+        runner.seq.cache_mut().indexer_cut_ties = 9;
+        let expected_hc_mean = runner.cache().last_hc_mean.clone();
+        assert!(runner.cache().has_last_hc_mean);
+        let ckpt_with_hidden = runner.capture_checkpoint(&weights, Some(0))?;
+        let _ = runner.forward_columns(&mut weights, &[4, 5])?; // seq_len = 3
+        runner.seq.cache_mut().router_ties = 99;
+        runner.seq.cache_mut().indexer_cut_ties = 88;
+        let ckpt_at_3 = runner.capture_checkpoint(&weights, None)?;
+        runner.restore_checkpoint(&mut weights, &ckpt_with_hidden)?;
+        assert_eq!(runner.trunk_position(), 1);
+        assert_eq!(runner.selection_ties(), (17, 9));
+        assert!(runner.cache().has_last_hc_mean);
+        assert_eq!(runner.cache().last_hc_mean, expected_hc_mean);
+
+        // Rewriting past position 1 invalidates `ckpt_at_3`; rewinding via `restore_trunk` and
+        // rewriting also invalidates a checkpoint captured above the `restore_trunk` target.
+        let _ = runner.forward_columns(&mut weights, &[21, 22])?; // seq_len = 3 (new epoch)
+        assert_eq!(
+            runner.restore_checkpoint(&mut weights, &ckpt_at_3),
+            Err(Glm5RunnerError::CheckpointStale)
+        );
+        let mut snap = runner.allocate_trunk_snapshot()?;
+        runner.forward_verify_batch(&mut weights, &[23, 24, 25], &mut snap)?; // snap = 4, seq = 6
+        let ckpt_at_6 = runner.capture_checkpoint(&weights, None)?;
+        runner.restore_trunk(&mut weights, &snap)?; // rewind 6 -> 4
+        let _ = runner.forward_columns(&mut weights, &[26, 27])?; // rewrite 4 -> 6
+        assert_eq!(
+            runner.restore_checkpoint(&mut weights, &ckpt_at_6),
+            Err(Glm5RunnerError::CheckpointStale)
+        );
+        runner.restore_checkpoint(&mut weights, &checkpoint)?;
+        assert_eq!(runner.trunk_position(), 1);
+        assert!(!runner.cache().has_last_hc_mean);
+
+        // `restore_prefix_snapshot` overwrites `0..snapshot.seq_len` from external state: it must
+        // invalidate checkpoints captured before the overwrite (even at `N <= snapshot.seq_len`)
+        // AND stamp `1..=snapshot.seq_len` on a reset cache so new checkpoints capture cleanly.
+        let _ = runner.forward_columns(&mut weights, &[6, 7, 8])?;
+        let pre_overwrite_ckpt = runner.capture_checkpoint(&weights, None)?;
+        assert_eq!(Glm5Runner::checkpoint_position(&pre_overwrite_ckpt), 4);
+
+        let mut alt_runner = Glm5Runner::new_boxed(weights.config().clone(), 64, KvPrecision::F16)?;
+        let _ = alt_runner.forward_columns(&mut weights, &[11, 12, 13, 14, 15])?;
+        let prefix_snap = alt_runner.cache().capture_prefix_snapshot()?;
+
+        runner
+            .seq
+            .cache_mut()
+            .restore_prefix_snapshot(&prefix_snap)?;
+        assert_eq!(
+            runner.restore_checkpoint(&mut weights, &pre_overwrite_ckpt),
+            Err(Glm5RunnerError::CheckpointStale),
+            "restore_prefix_snapshot must invalidate checkpoints over overwritten prefix rows"
+        );
+        runner.reset(&mut weights)?;
+        runner
+            .seq
+            .cache_mut()
+            .restore_prefix_snapshot(&prefix_snap)?;
+        let post_snap_ckpt = runner.capture_checkpoint(&weights, None)?;
+        assert_eq!(Glm5Runner::checkpoint_position(&post_snap_ckpt), 5);
+        let _ = runner.forward_columns(&mut weights, &[16, 17])?;
+        runner.restore_checkpoint(&mut weights, &post_snap_ckpt)?;
+        assert_eq!(runner.trunk_position(), 5);
+
+        // NextN (`nextn = 1`) MTP rewind via `rollback_mtp_to` also invalidates a checkpoint
+        // captured over discarded draft rows when MTP re-advances at unchanged trunk position.
+        let cfg_mtp = tiny_test_config(8, 2, 1)?;
+        let mut w_mtp = SyntheticGlm5Weights::new(cfg_mtp.clone())?;
+        let mut r_mtp = Glm5Runner::new_boxed(cfg_mtp.clone(), 64, KvPrecision::F16)?;
+        let _ = r_mtp.forward_columns(&mut w_mtp, &[3, 4, 5])?;
+        let d_idx = cfg_mtp.indexer().head_dim();
+        let latent = cfg_mtp.mla().latent();
+        for _ in 0..2 {
+            let cache = r_mtp.seq.cache_mut();
+            cache
+                .mtp_mla
+                .as_mut()
+                .ok_or("missing mtp_mla")?
+                .push_latent(&vec![0.1_f32; latent])?;
+            let idx = cache.mtp_indexer.as_mut().ok_or("missing mtp_indexer")?;
+            let cur = idx.open_len();
+            let mut open = idx.open_raw().to_vec();
+            open.extend_from_slice(&vec![0_u16; 2 * d_idx]);
+            let _ = cur;
+            idx.restore_raw(&cfg_mtp.indexer(), &open, &[])?;
+            cache.mtp_epochs.record_advance(idx.tokens());
+        }
+        let ckpt_mtp2 = r_mtp.capture_checkpoint(&w_mtp, None)?;
+        r_mtp.seq.cache_mut().rollback_mtp_to(1)?;
+        {
+            let cache = r_mtp.seq.cache_mut();
+            cache
+                .mtp_mla
+                .as_mut()
+                .ok_or("missing mtp_mla")?
+                .push_latent(&vec![0.2_f32; latent])?;
+            let idx = cache.mtp_indexer.as_mut().ok_or("missing mtp_indexer")?;
+            let mut open = idx.open_raw().to_vec();
+            open.extend_from_slice(&vec![1_u16; 2 * d_idx]);
+            idx.restore_raw(&cfg_mtp.indexer(), &open, &[])?;
+            cache.mtp_epochs.record_advance(idx.tokens());
+        }
+        assert_eq!(
+            r_mtp.restore_checkpoint(&mut w_mtp, &ckpt_mtp2),
+            Err(Glm5RunnerError::CheckpointStale)
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod state_stream_tests {
+    //! Streamed sequence-state serialization for the GLM-5.3-Flash runner: KDA + DSA +
+    //! NextN framing, every k-pool phase of `N mod pool`, the compact checkpoint path, and
+    //! the corruption guards.
+
+    use std::io::Cursor;
+
+    use super::tests::{SyntheticGlm5Weights, tiny_test_config};
+    use super::*;
+    use crate::runner::ModelRunner;
+    use crate::stage_digest::StageDigest;
+    use crate::state_io::test_support::{find_u64, fnv1a64};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    type GreedyRun = Result<(Vec<u32>, Vec<(StageId, u64)>), Box<dyn std::error::Error>>;
+
+    fn greedy_run(
+        runner: &mut Glm5Runner,
+        weights: &mut SyntheticGlm5Weights,
+        first_logits: &[f32],
+        count: usize,
+        vocab: usize,
+    ) -> GreedyRun {
+        runner.set_stage_digests_enabled(true);
+        let mut tokens = Vec::with_capacity(count);
+        let mut next = crate::model::argmax_token(first_logits)?.min((vocab - 1) as u32);
+        for _ in 0..count {
+            let logits = runner.forward_columns(weights, &[next])?.to_vec();
+            tokens.push(next);
+            next = crate::model::argmax_token(&logits)?.min((vocab - 1) as u32);
+        }
+        let digests = runner.stage_digests().to_vec();
+        runner.set_stage_digests_enabled(false);
+        Ok((tokens, digests))
+    }
+
+    /// Full-state AND compact-checkpoint round-trips into fresh runners at every `N mod pool`
+    /// phase (`N in {5, 6, 7, 8}`), generating 64 greedy tokens and asserting bit-exact token
+    /// IDs, stage digests, `saved_hidden`/`hc_mean` preservation, and `N - 1` credit-mismatch
+    /// divergence through the serialized form.
+    fn round_trip(n: usize) -> TestResult {
+        let cfg = tiny_test_config(8, 2, 1)?;
+        let vocab = cfg.vocab_size();
+        let pool = cfg.indexer().pool();
+        assert_eq!(pool, 4, "the tiny fixture pools 4 tokens per block");
+        let full_tokens: Vec<u32> = (0..(n + 4) as u32).map(|i| (i * 5 % 40) + 1).collect();
+        let prompt = &full_tokens[..n];
+        let next_prompt_tok = full_tokens[n];
+
+        let mut writer = Glm5Runner::new_boxed(cfg.clone(), 128, KvPrecision::F16)?;
+        let mut w = SyntheticGlm5Weights::new(cfg.clone())?;
+        let _ = writer.forward_columns(&mut w, prompt)?;
+
+        // Seed non-zero tie counters and non-empty NextN MTP MLA + indexer + indexer-history
+        // rows (`0..n - 1`) so full-state and checkpoint round-trips exercise `router_ties`,
+        // `indexer_cut_ties`, and `mtp_indexer_history` restoration and rewind end to end.
+        let seed_mtp_to = |runner: &mut Glm5Runner, m: usize| -> TestResult {
+            let idx_spec = cfg.indexer();
+            let d = idx_spec.head_dim();
+            let pool = idx_spec.pool();
+            let latent = cfg.mla().latent();
+            let cache = runner.seq.cache_mut();
+            let cur_m = cache.mtp_mla.as_ref().ok_or("mtp_mla")?.seq_len();
+            for t in cur_m..m {
+                let lat = vec![0.05 * (t as f32 + 1.0); latent];
+                cache.mtp_mla.as_mut().ok_or("mtp_mla")?.push_latent(&lat)?;
+            }
+            let hist = cache
+                .mtp_indexer_history
+                .as_mut()
+                .ok_or("mtp_indexer_history")?;
+            for t in 0..m {
+                for j in 0..(2 * d) {
+                    let v = 0.03 * (((t * 5 + j + 1) % 31 + 1) as f32);
+                    hist[t * 2 * d + j] = fwe_core::quant::f32_to_f16(v);
+                }
+            }
+            let closed_pools = m / pool;
+            let tail_start = closed_pools * pool;
+            let open_rows = hist[tail_start * 2 * d..m * 2 * d].to_vec();
+            let pooled_keys: Vec<u16> = (0..closed_pools * d)
+                .map(|i| fwe_core::quant::f32_to_f16(0.04 * ((i % 23 + 1) as f32)))
+                .collect();
+            cache
+                .mtp_indexer
+                .as_mut()
+                .ok_or("mtp_indexer")?
+                .restore_raw(&idx_spec, &open_rows, &pooled_keys)?;
+            if m > cur_m {
+                cache.mtp_epochs.record_advance(m);
+            }
+            Ok(())
+        };
+        seed_mtp_to(&mut writer, n - 1)?;
+        writer.seq.cache_mut().router_ties = 13 + n as u64;
+        writer.seq.cache_mut().indexer_cut_ties = 29 + n as u64;
+        let expected_mtp_hist = writer
+            .cache()
+            .mtp_indexer_history
+            .as_ref()
+            .ok_or("writer mtp_indexer_history")?[..(n - 1) * 2 * cfg.indexer().head_dim()]
+            .to_vec();
+        let expected_mtp_open = writer
+            .cache()
+            .mtp_indexer
+            .as_ref()
+            .ok_or("writer mtp_indexer")?
+            .open_raw()
+            .to_vec();
+
+        let ties = (writer.router_ties(), writer.indexer_cut_ties());
+        let checkpoint_at_n = writer.capture_checkpoint(&w, Some(n - 1))?;
+        assert!(
+            checkpoint_at_n.data.saved_hidden.is_some(),
+            "checkpoint at {n} carries saved_hidden + hc_mean"
+        );
+        let mut stream = Vec::new();
+        writer.write_state(&w, Some(n - 1), &mut stream)?;
+        assert_eq!(&stream[..4], &state_io::STATE_MAGIC);
+
+        // Uninterrupted reference: feed `next_prompt_tok` at position `n`, then generate 64
+        // greedy tokens.
+        let mut cold = Glm5Runner::new_boxed(cfg.clone(), 128, KvPrecision::F16)?;
+        let mut wc = SyntheticGlm5Weights::new(cfg.clone())?;
+        let _ = cold.forward_columns(&mut wc, prompt)?;
+        let cold_logits = cold.forward_columns(&mut wc, &[next_prompt_tok])?.to_vec();
+        let (cold_tokens, cold_digests) = greedy_run(&mut cold, &mut wc, &cold_logits, 64, vocab)?;
+
+        // 1. Full serialized state into a brand-new runner: byte-identical re-serialization,
+        //    MTP history & tie-counter fidelity, 64-token greedy parity, and deliberate
+        //    `N - 1` credit-mismatch divergence.
+        let mut reader = Glm5Runner::new_boxed(cfg.clone(), 128, KvPrecision::F16)?;
+        let mut r = SyntheticGlm5Weights::new(cfg.clone())?;
+        assert_eq!(reader.read_state(&mut r, &mut Cursor::new(&stream))?, n);
+        assert!(
+            reader.trunk_hidden_col(0).is_some(),
+            "last trunk hidden restores at col 0"
+        );
+        assert!(reader.cache().has_last_hc_mean);
+        assert_eq!(
+            (reader.router_ties(), reader.indexer_cut_ties()),
+            ties,
+            "the tie counters ride the stream"
+        );
+        assert_eq!(
+            &reader
+                .cache()
+                .mtp_indexer_history
+                .as_ref()
+                .ok_or("reader mtp_indexer_history")?[..expected_mtp_hist.len()],
+            expected_mtp_hist.as_slice(),
+            "MTP indexer history must be restored at n={n}"
+        );
+        let mut rewritten = Vec::new();
+        reader.write_state(&r, Some(0), &mut rewritten)?;
+        assert_eq!(
+            stream, rewritten,
+            "the state re-serializes identically at n={n}"
+        );
+
+        let hot_logits = reader.forward_columns(&mut r, &[next_prompt_tok])?.to_vec();
+        let (hot_tokens, hot_digests) = greedy_run(&mut reader, &mut r, &hot_logits, 64, vocab)?;
+        assert_eq!(
+            hot_tokens, cold_tokens,
+            "restored 64-token greedy decode matches at n={n}"
+        );
+        assert_eq!(
+            hot_digests, cold_digests,
+            "restored stage digests match at n={n}"
+        );
+
+        // Deliberate `N - 1` credit mismatch through the serialized state: re-feeding
+        // `prompt[n - 1]` onto the restored `n`-token state must diverge.
+        let mut miscredited = Glm5Runner::new_boxed(cfg.clone(), 128, KvPrecision::F16)?;
+        let mut wm = SyntheticGlm5Weights::new(cfg.clone())?;
+        assert_eq!(
+            miscredited.read_state(&mut wm, &mut Cursor::new(&stream))?,
+            n
+        );
+        let _ = miscredited.forward_columns(&mut wm, &[prompt[n - 1]])?;
+        let bad_logits = miscredited
+            .forward_columns(&mut wm, &[next_prompt_tok])?
+            .to_vec();
+        let (bad_tokens, bad_digests) =
+            greedy_run(&mut miscredited, &mut wm, &bad_logits, 64, vocab)?;
+        assert!(
+            bad_tokens != cold_tokens || bad_digests != cold_digests,
+            "re-feeding token N - 1 onto restored N-token state must diverge at n={n}"
+        );
+
+        // 2. Divergent longer state (`n + 3`, with MTP also advanced across a pool boundary to
+        //    `n + 2`) + serialized compact checkpoint at `n` (`FWEC`), both streamed into a
+        //    brand-new runner: restores back to `n` (rebuilding MTP open pool from restored
+        //    `mtp_indexer_history`) and generates the same 64 tokens bit-for-bit.
+        let _ = writer.forward_columns(&mut w, &[37, 38, 39])?;
+        seed_mtp_to(&mut writer, n + 2)?;
+        writer.seq.cache_mut().router_ties = 999;
+        assert_eq!(writer.trunk_position(), n + 3);
+        let mut divergent_state_stream = Vec::new();
+        writer.write_state(&w, Some(2), &mut divergent_state_stream)?;
+        let mut ckpt_stream = Vec::new();
+        let ckpt_bytes = writer.checkpoint_serialized_bytes(&w, &checkpoint_at_n)?;
+        let ckpt_written = writer.write_checkpoint(&w, &checkpoint_at_n, &mut ckpt_stream)?;
+        assert_eq!(ckpt_bytes, ckpt_written);
+        assert_eq!(&ckpt_stream[..4], &state_io::CHECKPOINT_MAGIC);
+        assert!(
+            ckpt_stream.len() < divergent_state_stream.len(),
+            "the compact checkpoint omits MLA latent KV rows"
+        );
+
+        let mut ckpt_reader = Glm5Runner::new_boxed(cfg.clone(), 128, KvPrecision::F16)?;
+        let mut wr = SyntheticGlm5Weights::new(cfg.clone())?;
+        assert_eq!(
+            ckpt_reader.read_state(&mut wr, &mut Cursor::new(&divergent_state_stream))?,
+            n + 3
+        );
+        assert_eq!(ckpt_reader.router_ties(), 999);
+        let restored_ckpt = ckpt_reader.read_checkpoint(&wr, &mut Cursor::new(&ckpt_stream))?;
+        assert_eq!(Glm5Runner::checkpoint_position(&restored_ckpt), n);
+        ckpt_reader.restore_checkpoint(&mut wr, &restored_ckpt)?;
+        assert_eq!(ckpt_reader.trunk_position(), n);
+        assert_eq!(
+            (ckpt_reader.router_ties(), ckpt_reader.indexer_cut_ties()),
+            ties
+        );
+        assert_eq!(ckpt_reader.cache().mtp_seq_len(), Some(n - 1));
+        assert_eq!(
+            ckpt_reader
+                .cache()
+                .mtp_indexer
+                .as_ref()
+                .ok_or("ckpt_reader mtp_indexer")?
+                .open_raw(),
+            expected_mtp_open.as_slice(),
+            "MTP rewind on restored state must rebuild the exact open pool from mtp_indexer_history"
+        );
+        assert!(ckpt_reader.trunk_hidden_col(0).is_some());
+        let ckpt_logits = ckpt_reader
+            .forward_columns(&mut wr, &[next_prompt_tok])?
+            .to_vec();
+        let (ckpt_tokens, ckpt_digests) =
+            greedy_run(&mut ckpt_reader, &mut wr, &ckpt_logits, 64, vocab)?;
+        assert_eq!(
+            ckpt_tokens, cold_tokens,
+            "serialized checkpoint restore 64-token decode matches at n={n}"
+        );
+        assert_eq!(
+            ckpt_digests, cold_digests,
+            "serialized checkpoint restore digests match at n={n}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn glm5_state_round_trip_matches_at_every_k_pool_phase() -> TestResult {
+        for n in [5usize, 6, 7, 8] {
+            round_trip(n)?;
+        }
+        Ok(())
+    }
+
+    /// A checkpoint one token shorter restores a diverging continuation: restoring at `N`
+    /// and at `N - 1` must produce different greedy continuations, so a wrong credit of one
+    /// token cannot pass unnoticed.
+    #[test]
+    fn glm5_state_off_by_one_credit_diverges() -> TestResult {
+        let cfg = tiny_test_config(8, 2, 1)?;
+        let vocab = cfg.vocab_size();
+        let prompt: Vec<u32> = (0..8u32).map(|i| (i * 5 % 40) + 1).collect();
+        let mut writer = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut w = SyntheticGlm5Weights::new(cfg.clone())?;
+        let first_logits = writer.forward_columns(&mut w, &prompt)?.to_vec();
+
+        let mut short_prompt: Vec<u32> = prompt[..prompt.len() - 1].to_vec();
+        let short_last = (prompt[prompt.len() - 1] % 40) + 1;
+        short_prompt.push(short_last.min(39) + 1);
+        let mut short = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut ws = SyntheticGlm5Weights::new(cfg.clone())?;
+        let short_logits = short.forward_columns(&mut ws, &short_prompt)?.to_vec();
+
+        let (full_tokens, _) = greedy_run(&mut writer, &mut w, &first_logits, 8, vocab)?;
+        let (short_tokens, _) = greedy_run(&mut short, &mut ws, &short_logits, 8, vocab)?;
+        assert_ne!(
+            full_tokens, short_tokens,
+            "a one-token credit difference must diverge"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn glm5_state_guards_reject_corruption_and_reset_cleanly() -> TestResult {
+        let cfg = tiny_test_config(8, 2, 1)?;
+        let mut writer = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut w = SyntheticGlm5Weights::new(cfg.clone())?;
+        let prompt: Vec<u32> = (0..6u32).map(|i| (i * 5 % 40) + 1).collect();
+        let _ = writer.forward_columns(&mut w, &prompt)?;
+        let mut stream = Vec::new();
+        writer.write_state(&w, None, &mut stream)?;
+
+        let seal = |mut stream: Vec<u8>| {
+            let payload_end = stream.len() - 20;
+            let checksum = fnv1a64(&stream[..payload_end]);
+            stream[payload_end + 12..payload_end + 20].copy_from_slice(&checksum.to_le_bytes());
+            stream
+        };
+
+        // All stream validation runs before committing into `self.seq`, so every bad stream
+        // leaves the bound conversation untouched at its pre-existing position.
+        for cut in [10usize, stream.len() / 2] {
+            let mut reader = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+            let mut r = SyntheticGlm5Weights::new(cfg.clone())?;
+            let _ = reader.forward_columns(&mut r, &[9])?;
+            assert!(
+                reader
+                    .read_state(&mut r, &mut Cursor::new(&stream[..cut]))
+                    .is_err()
+            );
+            assert_eq!(
+                reader.cache().seq_len(),
+                1,
+                "cut at {cut} leaves pre-existing conversation untouched"
+            );
+            assert!(!reader.cache().is_poisoned());
+        }
+        let mut flipped = stream.clone();
+        let mid = flipped.len() * 3 / 4;
+        flipped[mid] ^= 0x04;
+        let mut reader = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut r = SyntheticGlm5Weights::new(cfg.clone())?;
+        let _ = reader.forward_columns(&mut r, &[9])?;
+        assert!(
+            reader
+                .read_state(&mut r, &mut Cursor::new(&flipped))
+                .is_err()
+        );
+        assert_eq!(reader.cache().seq_len(), 1);
+
+        // Non-finite f16 (`0x7c00`) in the DSA/MTP tail with a resealed trailer is rejected.
+        let mut nan_f16_stream = stream.clone();
+        // Layer 3 and layer 7 are DSA layers (late in the payload): overwrite a u16 half near
+        // the end of layer 7's MLA latent rows with f16 +Inf (`0x7c00`) and reseal.
+        let f16_offset = nan_f16_stream.len() - 20 - 48;
+        nan_f16_stream[f16_offset..f16_offset + 2].copy_from_slice(&0x7c00_u16.to_le_bytes());
+        let nan_f16_stream = seal(nan_f16_stream);
+        let mut reader = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut r = SyntheticGlm5Weights::new(cfg.clone())?;
+        let _ = reader.forward_columns(&mut r, &[9])?;
+        assert!(
+            reader
+                .read_state(&mut r, &mut Cursor::new(&nan_f16_stream))
+                .is_err(),
+            "non-finite f16 in state payload must be rejected"
+        );
+        assert_eq!(reader.cache().seq_len(), 1);
+
+        // Zero or oversized sequence lengths and cross-kind magics (`FWEC` vs `FWES`) fail
+        // without touching the bound conversation.
+        let seq_len_offset = find_u64(&stream, prompt.len() as u64).ok_or("seq_len offset")?;
+        for bad_len in [0_u64, 65_u64] {
+            let mut bad = stream.clone();
+            bad[seq_len_offset..seq_len_offset + 8].copy_from_slice(&bad_len.to_le_bytes());
+            let bad = seal(bad);
+            let mut reader = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+            let mut r = SyntheticGlm5Weights::new(cfg.clone())?;
+            let _ = reader.forward_columns(&mut r, &[9, 10])?;
+            assert!(reader.read_state(&mut r, &mut Cursor::new(&bad)).is_err());
+            assert_eq!(reader.cache().seq_len(), 2);
+        }
+        let ckpt = writer.capture_checkpoint(&w, Some(prompt.len() - 1))?;
+        assert!(ckpt.data.saved_hidden.is_some());
+        let mut ckpt_stream = Vec::new();
+        writer.write_checkpoint(&w, &ckpt, &mut ckpt_stream)?;
+        assert_eq!(&ckpt_stream[..4], &state_io::CHECKPOINT_MAGIC);
+        assert!(
+            reader
+                .read_state(&mut r, &mut Cursor::new(&ckpt_stream))
+                .is_err()
+        );
+        assert!(
+            reader
+                .read_checkpoint(&r, &mut Cursor::new(&stream))
+                .is_err()
+        );
+        // Resealed magic-only swaps (`FWEC` on a valid `FWES` body into `read_state`, and
+        // `FWES` on a valid `FWEC` body into `read_checkpoint`) pin `validate_config_stream`'s
+        // expected-magic check directly.
+        let mut state_with_ckpt_magic = stream.clone();
+        state_with_ckpt_magic[..4].copy_from_slice(&state_io::CHECKPOINT_MAGIC);
+        let state_with_ckpt_magic = seal(state_with_ckpt_magic);
+        assert!(matches!(
+            reader.read_state(&mut r, &mut Cursor::new(&state_with_ckpt_magic)),
+            Err(Glm5RunnerError::StateFormat(msg)) if msg.contains("magic")
+        ));
+        let mut writer_ready = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut wr_ready = SyntheticGlm5Weights::new(cfg.clone())?;
+        let _ = writer_ready.forward_columns(&mut wr_ready, &prompt)?;
+        let mut ckpt_with_state_magic = ckpt_stream.clone();
+        ckpt_with_state_magic[..4].copy_from_slice(&state_io::STATE_MAGIC);
+        let ckpt_with_state_magic = seal(ckpt_with_state_magic);
+        assert!(matches!(
+            writer_ready.read_checkpoint(&wr_ready, &mut Cursor::new(&ckpt_with_state_magic)),
+            Err(Glm5RunnerError::StateFormat(msg)) if msg.contains("magic")
+        ));
+
+        // `read_checkpoint` must enforce `finish_trailer()` (checksum and trailing bytes)
+        // and the `hc_mean` length prefix when `saved_hidden` is present.
+        let mut bad_ckpt_crc = ckpt_stream.clone();
+        if let Some(last) = bad_ckpt_crc.last_mut() {
+            *last ^= 0x01;
+        }
+        assert!(
+            writer_ready
+                .read_checkpoint(&wr_ready, &mut Cursor::new(&bad_ckpt_crc))
+                .is_err()
+        );
+        let mut trailing_ckpt = ckpt_stream.clone();
+        trailing_ckpt.push(0);
+        assert!(
+            writer_ready
+                .read_checkpoint(&wr_ready, &mut Cursor::new(&trailing_ckpt))
+                .is_err()
+        );
+        // Locate `saved_hidden` in `ckpt_stream`: after `n: u64`, `mtp_flag: u8` (`1` + `m: u64`
+        // here `m == 0`), `router_ties: u64`, `indexer_cut_ties: u64`, `saved_hidden_flag == 1`,
+        // `hidden_len: u32`, `hidden_len * 4` float bytes, then `hc_mean_len: u32`.
+        let ckpt_n_off = find_u64(&ckpt_stream, prompt.len() as u64).ok_or("ckpt n offset")?;
+        assert_eq!(ckpt_stream[ckpt_n_off + 8], 1, "mtp flag");
+        let saved_flag_off = ckpt_n_off + 8 + 1 + 8 + 8 + 8;
+        assert_eq!(ckpt_stream[saved_flag_off], 1, "saved_hidden flag");
+        let hidden = cfg.hidden();
+        let hc_mean_len_off = saved_flag_off + 1 + 4 + hidden * 4;
+        assert_eq!(
+            u32::from_le_bytes(
+                ckpt_stream[hc_mean_len_off..hc_mean_len_off + 4]
+                    .try_into()
+                    .map_err(|_| "slice")?
+            ) as usize,
+            hidden
+        );
+        let mut bad_hc_len = ckpt_stream.clone();
+        bad_hc_len[hc_mean_len_off..hc_mean_len_off + 4]
+            .copy_from_slice(&((hidden as u32) ^ 1).to_le_bytes());
+        let bad_hc_len = seal(bad_hc_len);
+        assert!(matches!(
+            writer_ready.read_checkpoint(&wr_ready, &mut Cursor::new(&bad_hc_len)),
+            Err(Glm5RunnerError::StateFormat(msg)) if msg.contains("hc_mean width")
+        ));
+
+        // Non-zero unwritten KDA conv tap (`n = 1`, where 2 leading taps of the 3-tap window
+        // must be 0.0) with a resealed trailer is rejected.
+        {
+            let mut w1 = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+            let mut ww1 = SyntheticGlm5Weights::new(cfg.clone())?;
+            let _ = w1.forward_columns(&mut ww1, &[3])?;
+            let mut s1 = Vec::new();
+            w1.write_state(&ww1, None, &mut s1)?;
+            let conv_len_bytes =
+                u32::try_from(3 * (KDA_CONV_KERNEL - 1) * cfg.kda().inner())?.to_le_bytes();
+            let pos = s1
+                .windows(4)
+                .position(|win| win == conv_len_bytes)
+                .ok_or("first KDA conv_len")?;
+            // First f32 immediately after `conv_len` is tap 0 (unwritten at `n = 1`).
+            s1[pos + 4..pos + 8].copy_from_slice(&1.0_f32.to_le_bytes());
+            let s1 = seal(s1);
+            assert!(
+                reader.read_state(&mut r, &mut Cursor::new(&s1)).is_err(),
+                "non-zero unwritten KDA conv tap must be rejected"
+            );
+        }
+
+        // Accelerator-resident state refuses all stream I/O.
+        let mut accel = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut wa = SyntheticGlm5Weights::new(cfg.clone())?;
+        wa.accel_state = true;
+        assert!(accel.state_serialized_bytes(&wa, None).is_err());
+        let mut sink = Vec::new();
+        assert!(accel.write_state(&wa, None, &mut sink).is_err());
+        assert!(accel.read_state(&mut wa, &mut Cursor::new(vec![])).is_err());
         Ok(())
     }
 }

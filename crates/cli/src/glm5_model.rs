@@ -24,6 +24,7 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+use crate::glm5_expert_store::{BankedExperts, BankedLayer, CheckedExpertStore, ExpertStoreStats};
 use fwe_backend_cpu::CpuBackend;
 use fwe_core::backend::BackendError;
 use fwe_core::ggml_dot::{DotMatrix, DotWeight, quantize_activation_row, vec_dot};
@@ -124,6 +125,8 @@ pub enum Glm5GgufError {
         actual: usize,
     },
     NonFiniteTensor(String),
+    /// The expert store's bank could not be opened over the store, or does not fit the model.
+    ExpertStore(String),
     DimensionOverflow,
 }
 
@@ -172,6 +175,7 @@ impl fmt::Display for Glm5GgufError {
             Self::NonFiniteTensor(name) => {
                 write!(f, "non-finite float in GLM-5.3-Flash F32 tensor `{name}`")
             }
+            Self::ExpertStore(why) => write!(f, "expert store: {why}"),
             Self::DimensionOverflow => f.write_str("GLM-5.3-Flash tensor dimension overflow"),
         }
     }
@@ -273,6 +277,19 @@ enum MappedMixer {
     },
 }
 
+/// Where a MoE layer's routed experts come from.
+#[derive(Debug)]
+enum MoeExperts {
+    /// The GGUF's three expert tensors.
+    Stacked {
+        gate: MappedDot,
+        up: MappedDot,
+        down: MappedDot,
+    },
+    /// The layer's experts from the expert store's bank: their source, held here.
+    FromStore(BankedLayer),
+}
+
 #[derive(Debug)]
 enum MappedFfn {
     Dense {
@@ -284,9 +301,7 @@ enum MappedFfn {
     Moe {
         router_w: Box<[f32]>,
         router_b: Box<[f32]>,
-        gate_exps: MappedDot,
-        up_exps: MappedDot,
-        down_exps: MappedDot,
+        experts: MoeExperts,
         gate_shexp: MappedDot,
         up_shexp: MappedDot,
         down_shexp: MappedDot,
@@ -423,9 +438,7 @@ impl Glm5WeightStore {
             MappedFfn::Moe {
                 router_w,
                 router_b,
-                gate_exps,
-                up_exps,
-                down_exps,
+                experts,
                 gate_shexp,
                 up_shexp,
                 down_shexp,
@@ -439,15 +452,22 @@ impl Glm5WeightStore {
                     self.config.experts_per_tok(),
                     self.config.routed_scale(),
                 )?;
-                let exps = self.config.num_experts();
-                let routed = RoutedExperts::new(
-                    gate_exps.stack(&self.map, exps)?,
-                    up_exps.stack(&self.map, exps)?,
-                    down_exps.stack(&self.map, exps)?,
-                    hidden,
-                    self.config.expert_ffn(),
-                    *clamp_exp,
-                )?;
+                let routed = match experts {
+                    MoeExperts::Stacked { gate, up, down } => {
+                        let exps = self.config.num_experts();
+                        RoutedExperts::new(
+                            gate.stack(&self.map, exps)?,
+                            up.stack(&self.map, exps)?,
+                            down.stack(&self.map, exps)?,
+                            hidden,
+                            self.config.expert_ffn(),
+                            *clamp_exp,
+                        )?
+                    }
+                    // From the expert store's bank: the source makes an expert resident before
+                    // it hands it out.
+                    MoeExperts::FromStore(source) => RoutedExperts::sourced(source),
+                };
                 let shared = SwiGlu::new(
                     gate_shexp.matrix(&self.map)?,
                     up_shexp.matrix(&self.map)?,
@@ -752,6 +772,29 @@ impl<'a> TensorLoader<'a> {
         expected_out: usize,
         num_experts: usize,
     ) -> Result<MappedDot, Glm5GgufError> {
+        let (mapped, ggml_type) =
+            self.check_experts_3d(name, expected_in, expected_out, num_experts)?;
+        let bytes = self.map.bytes(mapped.slice)?.len();
+        self.records.push(LoadedGlm5Tensor {
+            name: name.to_owned(),
+            ggml_type,
+            role: Glm5TensorRole::QuantizedExperts,
+            byte_len: bytes,
+            slice: mapped.slice,
+        });
+        Ok(mapped)
+    }
+
+    /// Checks that the expert tensor `name` is what a layer's matrix has to be: `num_experts`
+    /// matrices of `expected_out` rows and `expected_in` columns, in a type a dot can read, with
+    /// exactly those bytes, and the type it is stored in. Binds nothing.
+    fn check_experts_3d(
+        &self,
+        name: &str,
+        expected_in: usize,
+        expected_out: usize,
+        num_experts: usize,
+    ) -> Result<(MappedDot, GgmlType), Glm5GgufError> {
         let expected_dims = [expected_in as u64, expected_out as u64, num_experts as u64];
         let info = self
             .map
@@ -791,14 +834,7 @@ impl<'a> TensorLoader<'a> {
                 actual: bytes.len(),
             });
         }
-        self.records.push(LoadedGlm5Tensor {
-            name: name.to_owned(),
-            ggml_type,
-            role: Glm5TensorRole::QuantizedExperts,
-            byte_len: bytes.len(),
-            slice,
-        });
-        Ok(MappedDot { weight, slice })
+        Ok((MappedDot { weight, slice }, ggml_type))
     }
 }
 
@@ -807,6 +843,24 @@ impl Glm5GgufModel {
     pub fn from_sharded_gguf(
         gguf: ShardedGgufFile,
         num_threads: usize,
+    ) -> Result<Self, Glm5GgufError> {
+        Self::load(gguf, num_threads, None)
+    }
+
+    /// As [`Self::from_sharded_gguf`], with the routed experts read from the expert store that
+    /// `store` holds, checked against this GGUF: none of their tensors is bound.
+    pub fn from_sharded_gguf_with_expert_store(
+        gguf: ShardedGgufFile,
+        num_threads: usize,
+        store: &CheckedExpertStore,
+    ) -> Result<Self, Glm5GgufError> {
+        Self::load(gguf, num_threads, Some(store))
+    }
+
+    fn load(
+        gguf: ShardedGgufFile,
+        num_threads: usize,
+        store: Option<&CheckedExpertStore>,
     ) -> Result<Self, Glm5GgufError> {
         let threads =
             NonZeroUsize::new(num_threads).ok_or(Glm5GgufError::InvalidThreadCount(num_threads))?;
@@ -840,6 +894,12 @@ impl Glm5GgufModel {
         let hc_in = HC_STREAMS
             .checked_mul(hidden)
             .ok_or(Glm5GgufError::DimensionOverflow)?;
+        let mut from_store = match store {
+            Some(store) => Some(
+                BankedExperts::open(store, &config, threads).map_err(Glm5GgufError::ExpertStore)?,
+            ),
+            None => None,
+        };
         let mut layers = Vec::with_capacity(num_layers);
         let mut layer_slices: Vec<Vec<MappedTensorSlice>> = Vec::with_capacity(num_layers);
 
@@ -1016,21 +1076,55 @@ impl Glm5GgufModel {
                     )?;
                     let router_b =
                         loader.load_f32_island(&p("exp_probs_b.bias"), &[exps as u64])?;
-                    let gate_exps = loader.load_experts_3d(
-                        &p("ffn_gate_exps.weight"),
-                        hidden,
-                        e_inter,
-                        exps,
-                    )?;
-                    let down_exps = loader.load_experts_3d(
-                        &p("ffn_down_exps.weight"),
-                        e_inter,
-                        hidden,
-                        exps,
-                    )?;
-                    let up_exps =
-                        loader.load_experts_3d(&p("ffn_up_exps.weight"), hidden, e_inter, exps)?;
-
+                    // The routed experts come from the GGUF's tensors, or from the expert store's
+                    // bank, which was checked against this GGUF before anything loaded: none of
+                    // their bytes is bound here. Their shapes are checked all the same, since a
+                    // tensor laid out another way would be served with wrong bytes.
+                    let experts = match &mut from_store {
+                        None => MoeExperts::Stacked {
+                            gate: loader.load_experts_3d(
+                                &p("ffn_gate_exps.weight"),
+                                hidden,
+                                e_inter,
+                                exps,
+                            )?,
+                            up: loader.load_experts_3d(
+                                &p("ffn_up_exps.weight"),
+                                hidden,
+                                e_inter,
+                                exps,
+                            )?,
+                            down: loader.load_experts_3d(
+                                &p("ffn_down_exps.weight"),
+                                e_inter,
+                                hidden,
+                                exps,
+                            )?,
+                        },
+                        Some(banked) => {
+                            loader.check_experts_3d(
+                                &p("ffn_gate_exps.weight"),
+                                hidden,
+                                e_inter,
+                                exps,
+                            )?;
+                            loader.check_experts_3d(
+                                &p("ffn_up_exps.weight"),
+                                hidden,
+                                e_inter,
+                                exps,
+                            )?;
+                            loader.check_experts_3d(
+                                &p("ffn_down_exps.weight"),
+                                e_inter,
+                                hidden,
+                                exps,
+                            )?;
+                            MoeExperts::FromStore(
+                                banked.take(il).map_err(Glm5GgufError::ExpertStore)?,
+                            )
+                        }
+                    };
                     let gate_shexp =
                         loader.load_dot_2d(&p("ffn_gate_shexp.weight"), hidden, s_inter)?;
                     let down_shexp =
@@ -1046,14 +1140,6 @@ impl Glm5GgufModel {
                         config.experts_per_tok(),
                         config.routed_scale(),
                     )?;
-                    let routed = RoutedExperts::new(
-                        ExpertStack::new(gate_exps.weight, map.bytes(gate_exps.slice)?, exps)?,
-                        ExpertStack::new(up_exps.weight, map.bytes(up_exps.slice)?, exps)?,
-                        ExpertStack::new(down_exps.weight, map.bytes(down_exps.slice)?, exps)?,
-                        hidden,
-                        e_inter,
-                        clamp_exp,
-                    )?;
                     let shared = SwiGlu::new(
                         DotMatrix::new(gate_shexp.weight, map.bytes(gate_shexp.slice)?),
                         DotMatrix::new(up_shexp.weight, map.bytes(up_shexp.slice)?),
@@ -1062,14 +1148,22 @@ impl Glm5GgufModel {
                         s_inter,
                         clamp_shexp,
                     )?;
-                    let _ = Glm5Moe::new(router, routed, shared)?;
+                    if let MoeExperts::Stacked { gate, up, down } = &experts {
+                        let routed = RoutedExperts::new(
+                            ExpertStack::new(gate.weight, map.bytes(gate.slice)?, exps)?,
+                            ExpertStack::new(up.weight, map.bytes(up.slice)?, exps)?,
+                            ExpertStack::new(down.weight, map.bytes(down.slice)?, exps)?,
+                            hidden,
+                            e_inter,
+                            clamp_exp,
+                        )?;
+                        let _ = Glm5Moe::new(router, routed, shared)?;
+                    }
 
                     MappedFfn::Moe {
                         router_w,
                         router_b,
-                        gate_exps,
-                        up_exps,
-                        down_exps,
+                        experts,
                         gate_shexp,
                         up_shexp,
                         down_shexp,
@@ -1195,6 +1289,26 @@ impl Glm5GgufModel {
         self.exec.profile = Glm5CpuProfile::default();
     }
 
+    /// What the run did through the expert store's bank, or `None` when the routed experts are
+    /// the GGUF's.
+    #[must_use]
+    pub fn bank_stats(&self) -> Option<ExpertStoreStats> {
+        self.store.layers.iter().find_map(|layer| match &layer.ffn {
+            MappedFfn::Moe {
+                experts: MoeExperts::FromStore(source),
+                ..
+            } => Some(source.stats()),
+            _ => None,
+        })
+    }
+
+    /// The expert store's bank for the load summary, or `None` when the routed experts are the
+    /// GGUF's.
+    #[must_use]
+    pub fn bank_summary(&self) -> Option<String> {
+        self.bank_stats().map(|stats| stats.describe_bank())
+    }
+
     #[must_use]
     pub const fn profile(&self) -> Glm5CpuProfile {
         self.exec.profile
@@ -1286,7 +1400,7 @@ impl Glm5WeightProvider for Glm5GgufModel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{HashMap, HashSet};
 
     use fwe_core::attention::KvPrecision;
@@ -1295,14 +1409,15 @@ mod tests {
 
     use super::*;
 
-    struct GoldenPrompt {
-        prompt: Vec<u32>,
-        generated: Vec<u32>,
-        logits_fnv: Vec<String>,
-        chain: String,
+    /// One prompt of `golden.json` with the run the fork gives for it.
+    pub(crate) struct GoldenPrompt {
+        pub(crate) prompt: Vec<u32>,
+        pub(crate) generated: Vec<u32>,
+        pub(crate) logits_fnv: Vec<String>,
+        pub(crate) chain: String,
     }
 
-    fn parse_golden_prompts() -> Result<Vec<GoldenPrompt>, Box<dyn std::error::Error>> {
+    pub(crate) fn parse_golden_prompts() -> Result<Vec<GoldenPrompt>, Box<dyn std::error::Error>> {
         let root: serde_json::Value = serde_json::from_str(GOLDEN_JSON)?;
         let arr = root
             .get("prompts")

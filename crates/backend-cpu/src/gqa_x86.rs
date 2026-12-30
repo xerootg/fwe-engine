@@ -586,6 +586,7 @@ mod tests {
     use crate::CpuBackend;
     use fwe_core::attention::{KvPrecision, gqa_decode_step};
     use fwe_core::quant::{f32_to_f16, quantize_q8_0_block};
+    use fwe_core::splitmix64::SplitMix64;
 
     #[test]
     fn avx2_grouped_gqa_matches_core_reference_across_f32_f16_q8_0()
@@ -595,11 +596,8 @@ mod tests {
         let q_dim = spec.num_attention_heads() * spec.head_dim();
         let kv_dim = spec.num_key_value_heads() * spec.head_dim();
 
-        let mut seed = 0x517C_C1B7_2722_0A95_u64;
-        let mut next_f32 = || -> f32 {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-            (((seed >> 33) as i32 % 2001) as f32) * 0.0005
-        };
+        let mut rng = SplitMix64::new(0x517C_C1B7_2722_0A95);
+        let mut next_f32 = || -> f32 { (((rng.next_u64() >> 33) as i32 % 2001) as f32) * 0.0005 };
 
         let q: Vec<f32> = (0..q_dim).map(|_| next_f32()).collect();
         let gate: Vec<f32> = (0..q_dim).map(|_| next_f32()).collect();

@@ -157,7 +157,7 @@ struct Samples {
 pub fn cmd_bench_fpga_moe(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let a = parse_args(args)?;
     let sb = HIDDEN / QK_K;
-    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let mut rng = Rng::new(0xD1B5_4A32_D192_ED03);
     let gate: Vec<Iq4XsBlock> = rng.iq4_xs_blocks(EXPERTS * FF * sb);
     let up: Vec<Iq4XsBlock> = rng.iq4_xs_blocks(EXPERTS * FF * sb);
     let gate_m = MoeExpertMatrix::Iq4Xs {

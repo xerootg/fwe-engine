@@ -6,12 +6,12 @@ use std::path::Path;
 use fwe_core::expert_bank::{BankGeometry, BankGroupLayout, EvictionPolicy, ExpertBank, Routing};
 use fwe_formats::expert_store::STORE_ALIGN;
 use fwe_formats::io::read_bounded;
-use fwe_formats::routing_trace::{TraceLimits, TraceReader, replay};
+use fwe_formats::routing_trace::{Consumer, TraceLimits, TraceReader, replay_as};
 
 const USAGE: &str =
     "usage: fwe bench-bank <trace> --bank-mib N --policy lfu:HALF_LIFE|lru:SECOND_CHANCE \
---group LAYERS:PAYLOAD_BYTES [--group ...] [--slot-align BYTES] [--n-expert N] [--n-used N] \
-[--n-layer N] [--max-ids N (default 1048576)]
+--group LAYERS:PAYLOAD_BYTES [--group ...] [--slot-align BYTES (default: the page size)] [--n-expert N] [--n-used N] \
+[--n-layer N] [--max-ids N (default 1048576)] [--consumer recorded|synchronous]
   LAYERS is a comma list of layers and ranges (3-10,13-43); PAYLOAD_BYTES is one expert's \
 tensor bytes (its store record is that rounded up to 4096)";
 
@@ -28,6 +28,7 @@ struct Args {
     n_used: u32,
     n_layer: u32,
     max_ids: u32,
+    consumer: Consumer,
 }
 
 fn parse_layers(s: &str) -> Result<Vec<u32>, String> {
@@ -49,7 +50,7 @@ fn parse_layers(s: &str) -> Result<Vec<u32>, String> {
     Ok(out)
 }
 
-fn parse_policy(s: &str) -> Result<EvictionPolicy, String> {
+pub(crate) fn parse_policy(s: &str) -> Result<EvictionPolicy, String> {
     let bad =
         || format!("bad policy `{s}`: lfu:HALF_LIFE (at least 1) or lru:SECOND_CHANCE (0 to 255)");
     match s.split_once(':') {
@@ -63,16 +64,35 @@ fn parse_policy(s: &str) -> Result<EvictionPolicy, String> {
     }
 }
 
+/// `--consumer`: the recorded kinds, or a consumer that applies its plan before it plans again.
+fn parse_consumer(s: &str) -> Result<Consumer, String> {
+    match s {
+        "recorded" => Ok(Consumer::Recorded),
+        "synchronous" => Ok(Consumer::Synchronous),
+        other => Err(format!(
+            "--consumer takes recorded or synchronous, not `{other}`"
+        )),
+    }
+}
+
 fn parse_args(args: &[String]) -> Result<Args, String> {
+    // A slot starts on a page, whatever the kernel's page size is.
+    let page = u64::try_from(
+        fwe_expert_store::page_size()
+            .map_err(|err| format!("could not read the OS page size: {err}"))?
+            .bytes(),
+    )
+    .map_err(|_| "the OS page size does not fit")?;
     let mut trace = None;
     let mut bank_mib = None;
     let mut policy = None;
     let mut groups = Vec::new();
-    let mut slot_align = 4096;
+    let mut slot_align = page;
     let mut n_expert = 288;
     let mut n_used = 8;
     let mut n_layer = 46;
     let mut max_ids = 1 << 20;
+    let mut consumer = Consumer::Recorded;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         if !arg.starts_with("--") {
@@ -113,6 +133,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--n-used" => n_used = num32(value)?,
             "--n-layer" => n_layer = num32(value)?,
             "--max-ids" => max_ids = num32(value)?,
+            "--consumer" => consumer = parse_consumer(value)?,
             _ => return Err(format!("unknown option {arg}\n{USAGE}")),
         }
     }
@@ -127,6 +148,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             n_used,
             n_layer,
             max_ids,
+            consumer,
         }),
         _ => Err(USAGE.into()),
     }
@@ -160,7 +182,7 @@ pub(crate) fn cmd_bench_bank(args: &[String]) -> Result<(), Box<dyn std::error::
     let mut reader = TraceReader::new(&data, limits);
     let mut bank = ExpertBank::new(&geometry, a.policy);
     let started = std::time::Instant::now();
-    let report = replay(&mut reader, &mut bank)?;
+    let report = replay_as(&mut reader, &mut bank, a.consumer)?;
     let damage = reader.damage();
     let [decode, columns, prompt_bank, prompt_staged] = report.records;
     println!(
@@ -169,6 +191,13 @@ pub(crate) fn cmd_bench_bank(args: &[String]) -> Result<(), Box<dyn std::error::
     println!(
         "torn records skipped: {} ({} bytes), trailing bytes {}",
         damage.gaps, damage.gap_bytes, damage.trailing_bytes
+    );
+    println!(
+        "consumer: {}",
+        match a.consumer {
+            Consumer::Recorded => "recorded",
+            Consumer::Synchronous => "synchronous",
+        }
     );
     println!(
         "decode: {} selected, {} hits, {} fills, hit rate {:.3} %",
@@ -181,6 +210,7 @@ pub(crate) fn cmd_bench_bank(args: &[String]) -> Result<(), Box<dyn std::error::
         "prompt: {} selected, {} resident",
         report.prompt_selected, report.prompt_hits
     );
+    println!("evicted: {}", bank.evicted());
     println!(
         "replay digest {:016x} ({:.1} s)",
         report.digest,
@@ -213,6 +243,58 @@ mod tests {
         for bad in ["lfu:0", "lru:256", "lfu", "mru:1"] {
             assert!(parse_policy(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn consumers_parse_by_their_name() -> Result<(), String> {
+        let args = |consumer: &str| -> Result<Consumer, String> {
+            let args = [
+                "t",
+                "--bank-mib",
+                "1",
+                "--policy",
+                "lru:0",
+                "--group",
+                "0-1:5000",
+                "--consumer",
+                consumer,
+            ]
+            .map(str::to_owned);
+            Ok(parse_args(&args)?.consumer)
+        };
+        assert_eq!(args("recorded")?, Consumer::Recorded);
+        assert_eq!(args("synchronous")?, Consumer::Synchronous);
+        let bare = [
+            "t",
+            "--bank-mib",
+            "1",
+            "--policy",
+            "lru:0",
+            "--group",
+            "0-1:5000",
+        ]
+        .map(str::to_owned);
+        assert_eq!(parse_args(&bare)?.consumer, Consumer::Recorded);
+        let refused = parse_args(
+            &[
+                "t",
+                "--bank-mib",
+                "1",
+                "--policy",
+                "lru:0",
+                "--group",
+                "0-1:5000",
+                "--consumer",
+                "sync",
+            ]
+            .map(str::to_owned),
+        );
+        assert!(
+            refused
+                .err()
+                .is_some_and(|why| why.contains("recorded or synchronous"))
+        );
+        Ok(())
     }
 
     #[test]

@@ -18,23 +18,41 @@ use fwe_runtime::cache::LayerCache;
 use fwe_runtime::glm5_model::{Glm5Runner, Glm5WeightProvider};
 use fwe_runtime::model::{Qwen35Runner, Qwen35Weights, argmax_token};
 use fwe_runtime::qwen4_model::{Qwen4Runner, Qwen4WeightProvider};
-use fwe_runtime::runner::{DraftHead, ModelRunner};
+use fwe_runtime::runner::{ColumnPlan, DraftHead, ModelRunner};
 use fwe_runtime::seq_state::SeqState;
 use fwe_runtime::stage_digest::{StageDigest, StageId};
 
 use crate::call_trace::CallTrace;
 use crate::gguf_model::{CudaStateConfig, FpgaSplitConfig, GgufCpuModel};
+use crate::glm5_expert_store::{CheckedExpertStore, ExpertStoreOptions, ExpertStoreStats};
 use crate::glm5_model::{Glm5GgufModel, Glm5TensorRole};
+use crate::qwen3next_model::Qwen3NextGgufModel;
 use crate::qwen4_model::Qwen4GgufModel;
 
 /// Per-column committed-logits observer callback used during speculative batch verification.
 pub(crate) type CommittedLogitsObserver<'a> = &'a mut dyn FnMut(&[f32], u32);
+
+/// What a model loader hands back: the tokenizer, the runtime engine, and where the
+/// loader placed the compute.
+pub(crate) type LoadedParts = (BpeTokenizer, Box<dyn EngineHandle>, ComputePlacement);
+
+/// Where a loaded model's matrix-vector compute lives after its loader placed the
+/// weights: every matrix on the host CPU, every matrix on the CUDA device, or split
+/// across backends (CPU+GPU row splits, CPU/FPGA splits). The signals endpoint's
+/// `model.order_id` derives from this, not from the pre-load flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComputePlacement {
+    SingleCpu,
+    SingleCuda,
+    Split,
+}
 
 /// Loaded tokenizer, runtime [`EngineHandle`], and resolved cache [`KvPrecision`].
 pub(crate) struct LoadedEngine {
     pub(crate) tokenizer: BpeTokenizer,
     pub(crate) engine: Box<dyn EngineHandle>,
     pub(crate) kv_precision: KvPrecision,
+    pub(crate) compute_placement: ComputePlacement,
 }
 
 /// Model-side metadata, weight access, and optional capability hooks paired with a [`ModelRunner`].
@@ -44,6 +62,8 @@ pub(crate) trait LoadedModel<W: ?Sized> {
     fn eos_token_id(&self) -> u32;
     fn has_mtp(&self) -> bool;
     fn weights_mut(&mut self) -> &mut W;
+    /// Read-only weight access for capability queries that inspect but never advance state.
+    fn weights(&self) -> &W;
 
     fn enable_call_trace(&mut self, capacity: usize) -> Result<(), String>;
     fn call_trace(&self) -> Option<&CallTrace>;
@@ -51,9 +71,20 @@ pub(crate) trait LoadedModel<W: ?Sized> {
     fn set_model_profile_enabled(&mut self, enabled: bool);
     fn reset_model_profile(&mut self);
 
+    /// Realized post-load device and tensor-split fingerprint (CUDA device target, allocated
+    /// VRAM, offloaded KV/GDN/QSA layer counts, and FPGA DDR4/layer split) so on-disk prompt
+    /// caches detect hardware swaps or VRAM-fallback splits even under identical CLI flags.
+    fn realized_placement_fingerprint(&self) -> String;
+
     fn format_load_summary(&self, load_secs: f64, kv_precision: KvPrecision, extra: &str)
     -> String;
     fn format_accel_summary(&self) -> Option<String>;
+
+    /// What the run did through the expert store's bank so far, or `None` when the routed
+    /// experts are the checkpoint's own.
+    fn expert_store_stats(&self) -> Option<ExpertStoreStats> {
+        None
+    }
 }
 
 /// Runner-side prefill and decode profiling hooks paired with a specific [`LoadedModel`].
@@ -220,6 +251,13 @@ struct ParkedSeq<C: LayerCache> {
     pending_verify: Option<([u32; MAX_DECODE_COLUMNS], usize)>,
 }
 
+/// Saved slot index and speculative rollback snapshot for a tail conversation temporarily
+/// extracted into `Engine::batch_seqs` during [`Engine::forward_decode_batch`].
+struct ParkedBatchMeta<C: LayerCache> {
+    seq_id: usize,
+    snap: Option<Box<C::Snapshot>>,
+}
+
 /// Generic model + runner + multi-conversation slot container implementing [`EngineHandle`].
 pub(crate) struct Engine<R: ModelRunner, M, D = WithDraftHead> {
     model: M,
@@ -227,6 +265,11 @@ pub(crate) struct Engine<R: ModelRunner, M, D = WithDraftHead> {
     snap: Option<Box<<R::Cache as LayerCache>::Snapshot>>,
     pending_verify: Option<([u32; MAX_DECODE_COLUMNS], usize)>,
     parked: Vec<Option<ParkedSeq<R::Cache>>>,
+    /// Pre-allocated pointer scratch for `forward_decode_batch` (`ParkedSeq` holds boxed
+    /// `SeqState`, so moving the box avoids copying multi-megabyte sequence caches).
+    #[allow(clippy::vec_box)]
+    batch_seqs: Vec<Box<SeqState<R::Cache>>>,
+    batch_meta: Vec<ParkedBatchMeta<R::Cache>>,
     bound: usize,
     _draft: PhantomData<fn() -> D>,
 }
@@ -248,6 +291,8 @@ where
             snap,
             pending_verify: None,
             parked: vec![None],
+            batch_seqs: Vec::with_capacity(MAX_DECODE_COLUMNS - 1),
+            batch_meta: Vec::with_capacity(MAX_DECODE_COLUMNS - 1),
             bound: 0,
             _draft: PhantomData,
         })
@@ -275,9 +320,36 @@ where
             snap,
             pending_verify: None,
             parked: vec![None],
+            batch_seqs: Vec::with_capacity(MAX_DECODE_COLUMNS - 1),
+            batch_meta: Vec::with_capacity(MAX_DECODE_COLUMNS - 1),
             bound: 0,
             _draft: PhantomData,
         })
+    }
+}
+
+/// Opaque sequence checkpoint of one conversation, captured by [`EngineHandle::capture_checkpoint`]
+/// at an exact token count.
+///
+/// The loaded architecture's own checkpoint rides inside as a type-erased `Arc`; a restore
+/// downcasts it to the engine's checkpoint type and rejects one captured by a different
+/// architecture.
+#[derive(Clone, Debug)]
+pub(crate) struct EngineCheckpoint {
+    token_count: usize,
+    allocated_bytes: usize,
+    inner: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl EngineCheckpoint {
+    /// Exact token count `N >= 1` the checkpoint captured.
+    pub(crate) fn token_count(&self) -> usize {
+        self.token_count
+    }
+
+    /// Heap bytes the checkpoint's copied state occupies.
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.allocated_bytes
     }
 }
 
@@ -300,6 +372,10 @@ pub(crate) trait EngineHandle {
     /// Swaps conversation `seq_id` (`0..capacity`) into the runner in O(1) pointer swaps.
     fn bind_conversation(&mut self, seq_id: usize) -> Result<(), String>;
 
+    /// Swaps the resident sequence states of conversations `a` and `b` (`0..capacity`) in O(1)
+    /// pointer swaps, rejecting runners whose layers hold non-swappable accelerator state.
+    fn swap_conversations(&mut self, a: usize, b: usize) -> Result<(), String>;
+
     fn reset(&mut self) -> Result<(), String>;
     fn set_profile_enabled(&mut self, enabled: bool);
     fn reset_profile(&mut self);
@@ -316,10 +392,19 @@ pub(crate) trait EngineHandle {
     /// Returns the recorded projection call trace when supported and enabled.
     fn call_trace(&self) -> Option<&CallTrace>;
 
+    /// Realized post-load device and tensor-split fingerprint for on-disk prompt-cache keys.
+    fn realized_placement_fingerprint(&self) -> String;
+
     fn format_load_summary(&self, load_secs: f64, kv_precision: KvPrecision, extra: &str)
     -> String;
     fn format_prefill_profile(&self, prompt_tokens: usize, prefill_secs: f64) -> Option<String>;
     fn format_accel_summary(&self) -> Option<String>;
+
+    /// What the run did through the expert store's bank so far, or `None` when the routed
+    /// experts are the checkpoint's own.
+    fn expert_store_stats(&self) -> Option<ExpertStoreStats> {
+        None
+    }
     fn format_decode_profile(&self, decode_steps: usize, decode_secs: f64) -> Option<String>;
 
     fn forward_prefill_chunk(
@@ -329,6 +414,15 @@ pub(crate) trait EngineHandle {
     ) -> Result<Option<&[f32]>, String>;
 
     fn forward_single_token(&mut self, tok: u32) -> Result<&[f32], String>;
+
+    /// Advances every conversation in `plan` (`1..=MAX_DECODE_COLUMNS`) by one decode token in a
+    /// single batched trunk and output-head pass, returning column-major `[plan.len() * vocab_size]`
+    /// logits in `plan.entries()` order. Engine-level slot checks (slot index bounds, resident
+    /// state presence, and uncommitted speculative verification) fail before changing the bound
+    /// conversation; runner-level validation and execution bind `plan.head().seq_id()` while
+    /// runner upfront validation errors leave every conversation's KV and recurrent state
+    /// untouched.
+    fn forward_decode_batch(&mut self, plan: &ColumnPlan) -> Result<&[f32], String>;
 
     fn sync_mtp_kv(&mut self, next_tok: u32, trunk_col: usize, pos_u32: u32) -> Result<(), String>;
 
@@ -376,6 +470,54 @@ pub(crate) trait EngineHandle {
         use_mtp: bool,
         max_seq_len: usize,
     ) -> Result<(usize, u32), String>;
+
+    /// Whether this engine can capture sequence checkpoints (host-resident sequence state,
+    /// no accelerator-resident conversation).
+    fn supports_checkpoints(&self) -> bool;
+
+    /// Captures a sequence checkpoint of the bound conversation at its current trunk
+    /// position, refusing while an uncommitted draft verification is armed.
+    fn capture_checkpoint(&self, last_trunk_col: Option<usize>)
+    -> Result<EngineCheckpoint, String>;
+
+    /// Restores a sequence checkpoint into the bound conversation, rewinding the in-place
+    /// KV and draft cursors and the copied sequence state to the checkpoint's positions.
+    fn restore_checkpoint(&mut self, checkpoint: &EngineCheckpoint) -> Result<(), String>;
+
+    /// Exact byte count [`Self::write_state`] emits for the bound conversation's full
+    /// sequence state (refusing an empty conversation).
+    fn state_serialized_bytes(&self, last_trunk_col: Option<usize>) -> Result<usize, String>;
+
+    /// Streams the bound conversation's full sequence state to `dst`, returning the byte count.
+    fn write_state(
+        &self,
+        last_trunk_col: Option<usize>,
+        dst: &mut dyn std::io::Write,
+    ) -> Result<usize, String>;
+
+    /// Restores a full sequence state from `src` into the bound conversation, returning the
+    /// restored token count. A header or bounds failure leaves the bound conversation
+    /// untouched; a payload or trailer failure after mutation started resets it clean.
+    fn read_state(&mut self, src: &mut dyn std::io::Read) -> Result<usize, String>;
+
+    /// Rebinds a checkpoint captured by this engine shape onto the currently bound cache:
+    /// validates its geometry and positions, and returns a checkpoint carrying this cache's
+    /// identity and current write-epoch stamps.
+    fn rebind_checkpoint(&self, checkpoint: &EngineCheckpoint) -> Result<EngineCheckpoint, String>;
+
+    /// Exact byte count [`Self::write_checkpoint`] emits for `checkpoint`.
+    fn checkpoint_serialized_bytes(&self, checkpoint: &EngineCheckpoint) -> Result<usize, String>;
+
+    /// Streams `checkpoint`'s copied state to `dst`, returning the byte count.
+    fn write_checkpoint(
+        &self,
+        checkpoint: &EngineCheckpoint,
+        dst: &mut dyn std::io::Write,
+    ) -> Result<usize, String>;
+
+    /// Reads a checkpoint from `src`, validating it against this engine's configuration and
+    /// binding it to the currently bound cache.
+    fn read_checkpoint(&self, src: &mut dyn std::io::Read) -> Result<EngineCheckpoint, String>;
 }
 
 impl<R, M, D> EngineHandle for Engine<R, M, D>
@@ -478,6 +620,34 @@ where
         Ok(())
     }
 
+    fn swap_conversations(&mut self, a: usize, b: usize) -> Result<(), String> {
+        let cap = self.parked.len();
+        if a >= cap || b >= cap {
+            return Err(format!(
+                "conversation swap ({a}, {b}) out of range for capacity {cap}"
+            ));
+        }
+        if a == b {
+            return Ok(());
+        }
+        if self.bound == a {
+            self.bind_conversation(b)?;
+            let a_state = self.parked[a]
+                .take()
+                .ok_or_else(|| "conversation state missing".to_owned())?;
+            self.parked[b] = Some(a_state);
+            self.bound = a;
+        } else {
+            self.bind_conversation(a)?;
+            let b_state = self.parked[b]
+                .take()
+                .ok_or_else(|| "conversation state missing".to_owned())?;
+            self.parked[a] = Some(b_state);
+            self.bound = b;
+        }
+        Ok(())
+    }
+
     fn reset(&mut self) -> Result<(), String> {
         self.pending_verify = None;
         self.runner
@@ -511,6 +681,10 @@ where
         self.model.call_trace()
     }
 
+    fn realized_placement_fingerprint(&self) -> String {
+        self.model.realized_placement_fingerprint()
+    }
+
     fn format_load_summary(
         &self,
         load_secs: f64,
@@ -528,6 +702,10 @@ where
 
     fn format_accel_summary(&self) -> Option<String> {
         self.model.format_accel_summary()
+    }
+
+    fn expert_store_stats(&self) -> Option<ExpertStoreStats> {
+        self.model.expert_store_stats()
     }
 
     fn format_decode_profile(&self, decode_steps: usize, decode_secs: f64) -> Option<String> {
@@ -551,6 +729,78 @@ where
         self.runner
             .forward_columns(self.model.weights_mut(), &[tok])
             .map_err(|err| err.to_string())
+    }
+
+    fn forward_decode_batch(&mut self, plan: &ColumnPlan) -> Result<&[f32], String> {
+        struct RestoreBatchGuard<'a, C: LayerCache> {
+            parked: &'a mut [Option<ParkedSeq<C>>],
+            #[allow(clippy::vec_box)]
+            batch_seqs: &'a mut Vec<Box<SeqState<C>>>,
+            batch_meta: &'a mut Vec<ParkedBatchMeta<C>>,
+        }
+
+        impl<C: LayerCache> Drop for RestoreBatchGuard<'_, C> {
+            fn drop(&mut self) {
+                while let (Some(seq), Some(meta)) = (self.batch_seqs.pop(), self.batch_meta.pop()) {
+                    self.parked[meta.seq_id] = Some(ParkedSeq {
+                        seq,
+                        snap: meta.snap,
+                        pending_verify: None,
+                    });
+                }
+            }
+        }
+
+        let cap = self.parked.len();
+        for entry in plan.entries() {
+            let sid = entry.seq_id();
+            if sid >= cap {
+                return Err(format!(
+                    "conversation {sid} out of range for capacity {cap}"
+                ));
+            }
+            let has_uncommitted_verify = if sid == self.bound {
+                self.pending_verify.is_some()
+            } else {
+                let Some(parked) = self.parked[sid].as_ref() else {
+                    return Err("conversation state missing".to_owned());
+                };
+                parked.pending_verify.is_some()
+            };
+            if has_uncommitted_verify {
+                return Err(format!(
+                    "conversation {sid} has uncommitted draft verification"
+                ));
+            }
+        }
+        self.bind_conversation(plan.head().seq_id())?;
+        if plan.tail().is_empty() {
+            return self
+                .runner
+                .forward_decode_batch(self.model.weights_mut(), &mut [], plan.tokens())
+                .map_err(|err| err.to_string());
+        }
+        let guard = RestoreBatchGuard {
+            parked: &mut self.parked,
+            batch_seqs: &mut self.batch_seqs,
+            batch_meta: &mut self.batch_meta,
+        };
+        for entry in plan.tail() {
+            let Some(state) = guard.parked[entry.seq_id()].take() else {
+                return Err("conversation state missing".to_owned());
+            };
+            guard.batch_seqs.push(state.seq);
+            guard.batch_meta.push(ParkedBatchMeta {
+                seq_id: entry.seq_id(),
+                snap: state.snap,
+            });
+        }
+        let res = self
+            .runner
+            .forward_decode_batch(self.model.weights_mut(), guard.batch_seqs, plan.tokens())
+            .map_err(|err| err.to_string());
+        drop(guard);
+        res
     }
 
     fn sync_mtp_kv(&mut self, next_tok: u32, trunk_col: usize, pos_u32: u32) -> Result<(), String> {
@@ -813,6 +1063,151 @@ where
             Ok((accepted - 1, new_pos))
         }
     }
+
+    fn supports_checkpoints(&self) -> bool {
+        self.runner.supports_checkpoints(self.model.weights())
+    }
+
+    fn capture_checkpoint(
+        &self,
+        last_trunk_col: Option<usize>,
+    ) -> Result<EngineCheckpoint, String> {
+        if self.pending_verify.is_some() {
+            return Err(
+                "checkpoint capture requires a committed state (an uncommitted draft \
+                 verification is armed)"
+                    .to_owned(),
+            );
+        }
+        let checkpoint = self
+            .runner
+            .capture_checkpoint(self.model.weights(), last_trunk_col)
+            .map_err(|err| err.to_string())?;
+        Ok(EngineCheckpoint {
+            token_count: R::checkpoint_position(&checkpoint),
+            allocated_bytes: R::checkpoint_allocated_bytes(&checkpoint),
+            inner: std::sync::Arc::new(checkpoint),
+        })
+    }
+
+    fn restore_checkpoint(&mut self, checkpoint: &EngineCheckpoint) -> Result<(), String> {
+        let restored = checkpoint
+            .inner
+            .downcast_ref::<R::Checkpoint>()
+            .ok_or_else(|| {
+                "checkpoint does not belong to this engine's loaded architecture".to_owned()
+            })?;
+        if R::checkpoint_position(restored) != checkpoint.token_count() {
+            return Err("checkpoint token count does not match inner payload".to_owned());
+        }
+        self.runner
+            .restore_checkpoint(self.model.weights_mut(), restored)
+            .map_err(|err| err.to_string())?;
+        self.pending_verify = None;
+        Ok(())
+    }
+
+    fn state_serialized_bytes(&self, last_trunk_col: Option<usize>) -> Result<usize, String> {
+        if self.pending_verify.is_some() {
+            return Err(
+                "state serialization requires a committed state (an uncommitted draft \
+                 verification is armed)"
+                    .to_owned(),
+            );
+        }
+        self.runner
+            .state_serialized_bytes(self.model.weights(), last_trunk_col)
+            .map_err(|err| err.to_string())
+    }
+
+    fn write_state(
+        &self,
+        last_trunk_col: Option<usize>,
+        dst: &mut dyn std::io::Write,
+    ) -> Result<usize, String> {
+        if self.pending_verify.is_some() {
+            return Err(
+                "state serialization requires a committed state (an uncommitted draft \
+                 verification is armed)"
+                    .to_owned(),
+            );
+        }
+        self.runner
+            .write_state(self.model.weights(), last_trunk_col, dst)
+            .map_err(|err| err.to_string())
+    }
+
+    fn read_state(&mut self, src: &mut dyn std::io::Read) -> Result<usize, String> {
+        let res = self
+            .runner
+            .read_state(self.model.weights_mut(), src)
+            .map_err(|err| err.to_string());
+        if res.is_ok() || self.runner.trunk_position() == 0 {
+            self.pending_verify = None;
+        }
+        res
+    }
+
+    fn rebind_checkpoint(&self, checkpoint: &EngineCheckpoint) -> Result<EngineCheckpoint, String> {
+        let restored = checkpoint
+            .inner
+            .downcast_ref::<R::Checkpoint>()
+            .ok_or_else(|| {
+                "checkpoint does not belong to this engine's loaded architecture".to_owned()
+            })?;
+        if R::checkpoint_position(restored) != checkpoint.token_count() {
+            return Err("checkpoint token count does not match inner payload".to_owned());
+        }
+        let rebound = self
+            .runner
+            .rebind_checkpoint(self.model.weights(), restored)
+            .map_err(|err| err.to_string())?;
+        Ok(EngineCheckpoint {
+            token_count: R::checkpoint_position(&rebound),
+            allocated_bytes: R::checkpoint_allocated_bytes(&rebound),
+            inner: std::sync::Arc::new(rebound),
+        })
+    }
+
+    fn checkpoint_serialized_bytes(&self, checkpoint: &EngineCheckpoint) -> Result<usize, String> {
+        let restored = checkpoint
+            .inner
+            .downcast_ref::<R::Checkpoint>()
+            .ok_or_else(|| {
+                "checkpoint does not belong to this engine's loaded architecture".to_owned()
+            })?;
+        self.runner
+            .checkpoint_serialized_bytes(self.model.weights(), restored)
+            .map_err(|err| err.to_string())
+    }
+
+    fn write_checkpoint(
+        &self,
+        checkpoint: &EngineCheckpoint,
+        dst: &mut dyn std::io::Write,
+    ) -> Result<usize, String> {
+        let restored = checkpoint
+            .inner
+            .downcast_ref::<R::Checkpoint>()
+            .ok_or_else(|| {
+                "checkpoint does not belong to this engine's loaded architecture".to_owned()
+            })?;
+        self.runner
+            .write_checkpoint(self.model.weights(), restored, dst)
+            .map_err(|err| err.to_string())
+    }
+
+    fn read_checkpoint(&self, src: &mut dyn std::io::Read) -> Result<EngineCheckpoint, String> {
+        let restored = self
+            .runner
+            .read_checkpoint(self.model.weights(), src)
+            .map_err(|err| err.to_string())?;
+        Ok(EngineCheckpoint {
+            token_count: R::checkpoint_position(&restored),
+            allocated_bytes: R::checkpoint_allocated_bytes(&restored),
+            inner: std::sync::Arc::new(restored),
+        })
+    }
 }
 
 impl LoadedModel<dyn Qwen35Weights> for GgufCpuModel {
@@ -836,6 +1231,10 @@ impl LoadedModel<dyn Qwen35Weights> for GgufCpuModel {
         self
     }
 
+    fn weights(&self) -> &(dyn Qwen35Weights + 'static) {
+        self
+    }
+
     fn enable_call_trace(&mut self, capacity: usize) -> Result<(), String> {
         GgufCpuModel::enable_call_trace(self, capacity).map_err(|err| err.to_string())
     }
@@ -850,6 +1249,20 @@ impl LoadedModel<dyn Qwen35Weights> for GgufCpuModel {
 
     fn reset_model_profile(&mut self) {
         self.reset_profile();
+    }
+
+    fn realized_placement_fingerprint(&self) -> String {
+        format!(
+            "avx2={},cuda_target={:?},cuda_vram={},cuda_kv={},cuda_gdn={},fpga_ddr4={},fpga_matrices={},fpga_tiles={:?}",
+            self.avx2_enabled(),
+            self.cuda_target(),
+            self.cuda_vram_allocated_bytes(),
+            self.cuda_kv_layers(),
+            self.cuda_gdn_layers(),
+            self.fpga_ddr4_used_bytes(),
+            self.fpga_split_matrices(),
+            self.fpga_prefill_tiles(),
+        )
     }
 
     fn format_load_summary(
@@ -1024,6 +1437,10 @@ impl LoadedModel<dyn Qwen4WeightProvider> for Qwen4GgufModel {
         self
     }
 
+    fn weights(&self) -> &(dyn Qwen4WeightProvider + 'static) {
+        self
+    }
+
     fn enable_call_trace(&mut self, _capacity: usize) -> Result<(), String> {
         Err(format!(
             "`--call-trace` is not supported for `{}` models",
@@ -1039,6 +1456,31 @@ impl LoadedModel<dyn Qwen4WeightProvider> for Qwen4GgufModel {
 
     fn reset_model_profile(&mut self) {
         self.reset_moe_stats();
+    }
+
+    fn realized_placement_fingerprint(&self) -> String {
+        let fpga = self.fpga_split().map_or_else(
+            || "none".to_owned(),
+            |f| {
+                format!(
+                    "{}:{}:{}:{}",
+                    f.ddr4_used_bytes(),
+                    f.placed_layers(),
+                    f.rows(),
+                    f.max_k(),
+                )
+            },
+        );
+        format!(
+            "avx2={},cuda_target={:?},cuda_vram={},cuda_gdn={},cuda_qsa_kv={}+{},cuda_qsa_idx={},fpga={fpga}",
+            self.avx2_enabled(),
+            self.cuda_target(),
+            self.cuda_vram_allocated_bytes(),
+            self.cuda_gdn_layers(),
+            self.cuda_qsa_kv_layers(),
+            usize::from(self.cuda_mtp_qsa_active()),
+            self.cuda_qsa_idx_layers(),
+        )
     }
 
     fn format_load_summary(
@@ -1209,6 +1651,30 @@ pub(crate) struct ModelLoadArgs<'a> {
     /// Opt-in streaming hint for mapped-checkpoint architectures: advise the OS, after each trunk
     /// layer's weights were last read in a pass, that its mapped pages are reclaimable.
     pub(crate) mmap_release_after_use: bool,
+    /// The expert store the routed experts come from, checked against the checkpoint, for a
+    /// loader that serves them ([`ModelLoader::supports_expert_store`]).
+    pub(crate) expert_store: Option<&'a CheckedExpertStore>,
+}
+
+/// How a model is loaded, the single argument bundle of [`ModelLoaderRegistry::load_path`],
+/// [`ModelLoaderRegistry::load_opened`], and [`load_engine`] after the checkpoint itself.
+/// Every field is written explicitly at each call site; there is no default load.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EngineLoadOptions<'a> {
+    pub(crate) threads: usize,
+    pub(crate) max_seq_len: usize,
+    /// `None` takes the architecture's [`ModelLoader::default_kv_precision`].
+    pub(crate) kv_precision: Option<KvPrecision>,
+    pub(crate) gpu_vram_bytes: u64,
+    pub(crate) fpga_cfg: Option<&'a FpgaSplitConfig>,
+    pub(crate) use_speculative: bool,
+    pub(crate) accel_qsa: bool,
+    /// Opt-in streaming hint for mapped-checkpoint architectures: advise the OS, after each trunk
+    /// layer's weights were last read in a pass, that its mapped pages are reclaimable.
+    pub(crate) mmap_release_after_use: bool,
+    /// The expert store the routed experts come from, checked against the checkpoint before any
+    /// loader runs, for a loader that serves them ([`ModelLoader::supports_expert_store`]).
+    pub(crate) expert_store: Option<&'a ExpertStoreOptions>,
 }
 
 /// Opened checkpoint payload resolved once before dispatching to a registered [`ModelLoader`].
@@ -1285,12 +1751,19 @@ pub(crate) trait ModelLoader: fmt::Debug + Send + Sync {
         false
     }
 
-    /// Loads the tokenizer and initialized [`EngineHandle`] from `checkpoint`.
+    /// Whether this architecture reads its routed experts from an expert store's bank
+    /// (`--expert-store`). The registry refuses the flag for a loader that does not.
+    fn supports_expert_store(&self) -> bool {
+        false
+    }
+
+    /// Loads the tokenizer and initialized [`EngineHandle`] from `checkpoint`, plus
+    /// where the loader placed the compute ([`ComputePlacement`]).
     fn load(
         &self,
         checkpoint: ModelCheckpoint,
         args: &ModelLoadArgs<'_>,
-    ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>>;
+    ) -> Result<LoadedParts, Box<dyn std::error::Error>>;
 
     /// Extracts and prints GGUF configuration summary for `fwe inspect-gguf`.
     fn inspect_gguf(
@@ -1313,7 +1786,7 @@ impl ModelLoader for Qwen35Loader {
         &self,
         checkpoint: ModelCheckpoint,
         args: &ModelLoadArgs<'_>,
-    ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
+    ) -> Result<LoadedParts, Box<dyn std::error::Error>> {
         match checkpoint {
             ModelCheckpoint::Bundle(reader) => {
                 let tokenizer = reader.load_tokenizer()?;
@@ -1324,13 +1797,14 @@ impl ModelLoader for Qwen35Loader {
                     args.cuda_state,
                     args.fpga_cfg,
                 )?;
+                let compute_placement = model.compute_placement();
                 let runner = Qwen35Runner::new_boxed(
                     model.config().clone(),
                     args.max_seq_len,
                     args.kv_precision,
                 )?;
                 let engine = Engine::new(model, runner, args.use_speculative)?;
-                Ok((tokenizer, Box::new(engine)))
+                Ok((tokenizer, Box::new(engine), compute_placement))
             }
             ModelCheckpoint::Gguf(sharded) => {
                 let mut gguf = sharded.into_single_shard().map_err(|multi| {
@@ -1347,13 +1821,14 @@ impl ModelLoader for Qwen35Loader {
                     args.cuda_state,
                     args.fpga_cfg,
                 )?;
+                let compute_placement = model.compute_placement();
                 let runner = Qwen35Runner::new_boxed(
                     model.config().clone(),
                     args.max_seq_len,
                     args.kv_precision,
                 )?;
                 let engine = Engine::new(model, runner, args.use_speculative)?;
-                Ok((tokenizer, Box::new(engine)))
+                Ok((tokenizer, Box::new(engine), compute_placement))
             }
         }
     }
@@ -1382,7 +1857,7 @@ impl ModelLoader for Qwen4Loader {
         &self,
         checkpoint: ModelCheckpoint,
         args: &ModelLoadArgs<'_>,
-    ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
+    ) -> Result<LoadedParts, Box<dyn std::error::Error>> {
         match checkpoint {
             ModelCheckpoint::Gguf(mut sharded) => {
                 let tokenizer = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
@@ -1393,13 +1868,14 @@ impl ModelLoader for Qwen4Loader {
                     args.cuda_state,
                     args.fpga_cfg,
                 )?;
+                let compute_placement = model.compute_placement();
                 let runner = Qwen4Runner::new_boxed(
                     model.config().clone(),
                     args.max_seq_len,
                     args.kv_precision,
                 )?;
                 let engine = Engine::new(model, runner, args.use_speculative)?;
-                Ok((tokenizer, Box::new(engine)))
+                Ok((tokenizer, Box::new(engine), compute_placement))
             }
             ModelCheckpoint::Bundle(_) => {
                 Err("model bundle loading is not supported for architecture `qwen4exp`".into())
@@ -1439,6 +1915,10 @@ impl LoadedModel<dyn Glm5WeightProvider> for Glm5GgufModel {
         self
     }
 
+    fn weights(&self) -> &(dyn Glm5WeightProvider + 'static) {
+        self
+    }
+
     fn enable_call_trace(&mut self, _capacity: usize) -> Result<(), String> {
         Err(format!(
             "`--call-trace` is not supported for `{}` models",
@@ -1456,6 +1936,10 @@ impl LoadedModel<dyn Glm5WeightProvider> for Glm5GgufModel {
 
     fn reset_model_profile(&mut self) {
         self.reset_profile();
+    }
+
+    fn realized_placement_fingerprint(&self) -> String {
+        "cpu".to_owned()
     }
 
     fn format_load_summary(
@@ -1477,8 +1961,11 @@ impl LoadedModel<dyn Glm5WeightProvider> for Glm5GgufModel {
                 quant_payload_bytes = quant_payload_bytes.saturating_add(t.byte_len() as u64);
             }
         }
+        let bank = self
+            .bank_summary()
+            .map_or_else(String::new, |bank| format!(", {bank}"));
         format!(
-            "Loaded {:.2} GiB mapped ({} shard(s), {} tensors [{:.2} GiB quant + {} F32 islands = {:.1} MiB]) in {:.2}s (arch=glm5-next, threads={}, kv={:?}, {extra})",
+            "Loaded {:.2} GiB mapped ({} shard(s), {} tensors [{:.2} GiB quant + {} F32 islands = {:.1} MiB]) in {:.2}s (arch=glm5-next, threads={}, kv={:?}, {extra}{bank})",
             self.mapped_weight_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
             self.shard_count(),
             tensors.len(),
@@ -1493,6 +1980,9 @@ impl LoadedModel<dyn Glm5WeightProvider> for Glm5GgufModel {
 
     fn format_accel_summary(&self) -> Option<String> {
         None
+    }
+    fn expert_store_stats(&self) -> Option<ExpertStoreStats> {
+        self.bank_stats()
     }
 }
 
@@ -1557,6 +2047,10 @@ impl ModelLoader for Glm5Loader {
         "glm5-next"
     }
 
+    fn supports_expert_store(&self) -> bool {
+        true
+    }
+
     fn default_kv_precision(&self) -> KvPrecision {
         KvPrecision::F16
     }
@@ -1569,7 +2063,7 @@ impl ModelLoader for Glm5Loader {
         &self,
         checkpoint: ModelCheckpoint,
         args: &ModelLoadArgs<'_>,
-    ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
+    ) -> Result<LoadedParts, Box<dyn std::error::Error>> {
         if args.kv_precision != KvPrecision::F16 {
             return Err(
                 fwe_runtime::glm5_model::Glm5RunnerError::UnsupportedKvPrecision {
@@ -1596,7 +2090,14 @@ impl ModelLoader for Glm5Loader {
         match checkpoint {
             ModelCheckpoint::Gguf(mut sharded) => {
                 let tokenizer = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
-                let mut model = Glm5GgufModel::from_sharded_gguf(sharded, args.threads)?;
+                let mut model = match args.expert_store {
+                    None => Glm5GgufModel::from_sharded_gguf(sharded, args.threads)?,
+                    Some(store) => Glm5GgufModel::from_sharded_gguf_with_expert_store(
+                        sharded,
+                        args.threads,
+                        store,
+                    )?,
+                };
                 if args.mmap_release_after_use {
                     model.enable_mmap_release_after_use();
                 }
@@ -1606,7 +2107,9 @@ impl ModelLoader for Glm5Loader {
                     args.kv_precision,
                 )?;
                 let engine = Engine::without_draft_head(model, runner, args.use_speculative)?;
-                Ok((tokenizer, Box::new(engine)))
+                // This loader refuses GPU VRAM and FPGA split above, so the compute is
+                // the host CPU's alone.
+                Ok((tokenizer, Box::new(engine), ComputePlacement::SingleCpu))
             }
             ModelCheckpoint::Bundle(_) => {
                 Err("model bundle loading is not supported for architecture `glm5-next`".into())
@@ -1621,6 +2124,65 @@ impl ModelLoader for Glm5Loader {
     ) -> Result<(), Box<dyn std::error::Error>> {
         let cfg = gguf.extract_glm5_config()?;
         crate::print_glm5_config(model_name, &cfg);
+        Ok(())
+    }
+}
+
+/// Loader for Qwen3-Next (`general.architecture == "qwen3next"`) single-file or sharded GGUFs.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Qwen3NextLoader;
+
+impl ModelLoader for Qwen3NextLoader {
+    fn architecture(&self) -> &'static str {
+        "qwen3next"
+    }
+
+    fn supports_expert_store(&self) -> bool {
+        true
+    }
+
+    fn load(
+        &self,
+        checkpoint: ModelCheckpoint,
+        args: &ModelLoadArgs<'_>,
+    ) -> Result<LoadedParts, Box<dyn std::error::Error>> {
+        if args.gpu_vram_bytes > 0 {
+            return Err(
+                "GPU VRAM offload (`--gpu-vram-mib`) is not wired for architecture `qwen3next`"
+                    .into(),
+            );
+        }
+        match checkpoint {
+            ModelCheckpoint::Gguf(mut sharded) => {
+                let tokenizer = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
+                let model = Qwen3NextGgufModel::load(
+                    sharded,
+                    args.threads,
+                    args.expert_store,
+                    args.fpga_cfg,
+                )?;
+                let placement = model.compute_placement();
+                let runner = Qwen35Runner::new_boxed(
+                    model.trunk_config().clone(),
+                    args.max_seq_len,
+                    args.kv_precision,
+                )?;
+                let engine = Engine::new(model, runner, args.use_speculative)?;
+                Ok((tokenizer, Box::new(engine), placement))
+            }
+            ModelCheckpoint::Bundle(_) => {
+                Err("model bundle loading is not supported for architecture `qwen3next`".into())
+            }
+        }
+    }
+
+    fn inspect_gguf(
+        &self,
+        model_name: &str,
+        gguf: &ShardedGgufFile,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = gguf.extract_qwen3next_config()?;
+        crate::print_qwen3next_config(model_name, &cfg);
         Ok(())
     }
 }
@@ -1643,6 +2205,7 @@ impl ModelLoaderRegistry {
         registry.register(Box::new(Qwen35Loader))?;
         registry.register(Box::new(Qwen4Loader))?;
         registry.register(Box::new(Glm5Loader))?;
+        registry.register(Box::new(Qwen3NextLoader))?;
         Ok(registry)
     }
 
@@ -1678,20 +2241,23 @@ impl ModelLoaderRegistry {
     /// Resolves `arch` against this registry, refuses `mmap_release_after_use` unless the resolved
     /// loader implements it, fills in [`ModelLoader::default_kv_precision`] when `kv_precision` is
     /// `None`, and loads `checkpoint` into a [`LoadedEngine`].
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_opened(
         &self,
         arch: &str,
         checkpoint: ModelCheckpoint,
-        threads: usize,
-        max_seq_len: usize,
-        kv_precision: Option<KvPrecision>,
-        gpu_vram_bytes: u64,
-        fpga_cfg: Option<&FpgaSplitConfig>,
-        use_speculative: bool,
-        accel_qsa: bool,
-        mmap_release_after_use: bool,
+        options: EngineLoadOptions<'_>,
     ) -> Result<LoadedEngine, Box<dyn std::error::Error>> {
+        let EngineLoadOptions {
+            threads,
+            max_seq_len,
+            kv_precision,
+            gpu_vram_bytes,
+            fpga_cfg,
+            use_speculative,
+            accel_qsa,
+            mmap_release_after_use,
+            expert_store,
+        } = options;
         let loader = self.resolve(arch)?;
         if mmap_release_after_use && !loader.supports_mmap_release_after_use() {
             return Err(format!(
@@ -1700,6 +2266,26 @@ impl ModelLoaderRegistry {
             )
             .into());
         }
+        // The store is proved against the checkpoint here, before any loader runs: its layout
+        // is the GGUF's plan and a record of every MoE layer is the GGUF's bytes.
+        let checked = match expert_store {
+            Some(options) => {
+                if !loader.supports_expert_store() {
+                    return Err(format!(
+                        "`--expert-store` is not supported for architecture `{}`",
+                        loader.architecture()
+                    )
+                    .into());
+                }
+                let ModelCheckpoint::Gguf(gguf) = &checkpoint else {
+                    return Err(
+                        "`--expert-store` takes a GGUF checkpoint, not a model bundle".into(),
+                    );
+                };
+                Some(crate::glm5_expert_store::check(options, gguf)?)
+            }
+            None => None,
+        };
         let resolved_kv = kv_precision.unwrap_or_else(|| loader.default_kv_precision());
         let cuda_state = (gpu_vram_bytes > 0).then_some(CudaStateConfig {
             max_seq_len,
@@ -1716,44 +2302,27 @@ impl ModelLoaderRegistry {
             fpga_cfg,
             use_speculative,
             mmap_release_after_use,
+            expert_store: checked.as_ref(),
         };
-        let (tokenizer, engine) = loader.load(checkpoint, &args)?;
+        let (tokenizer, engine, compute_placement) = loader.load(checkpoint, &args)?;
         Ok(LoadedEngine {
             tokenizer,
             engine,
             kv_precision: resolved_kv,
+            compute_placement,
         })
     }
 
     /// Opens `model_path` once, resolves its registered [`ModelLoader`], fills in the loader's
     /// [`ModelLoader::default_kv_precision`] when `kv_precision` is `None`, and returns the
     /// initialized [`LoadedEngine`].
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_path(
         &self,
         model_path: &Path,
-        threads: usize,
-        max_seq_len: usize,
-        kv_precision: Option<KvPrecision>,
-        gpu_vram_bytes: u64,
-        fpga_cfg: Option<&FpgaSplitConfig>,
-        use_speculative: bool,
-        accel_qsa: bool,
-        mmap_release_after_use: bool,
+        options: EngineLoadOptions<'_>,
     ) -> Result<LoadedEngine, Box<dyn std::error::Error>> {
         let (arch, checkpoint) = ModelCheckpoint::open(model_path)?;
-        self.load_opened(
-            &arch,
-            checkpoint,
-            threads,
-            max_seq_len,
-            kv_precision,
-            gpu_vram_bytes,
-            fpga_cfg,
-            use_speculative,
-            accel_qsa,
-            mmap_release_after_use,
-        )
+        self.load_opened(&arch, checkpoint, options)
     }
 
     pub(crate) fn inspect_gguf(
@@ -1770,38 +2339,20 @@ impl ModelLoaderRegistry {
 /// Loads a [`LoadedEngine`] from a single/sharded `.gguf` or `.fwe` model bundle via
 /// [`ModelLoaderRegistry::builtin`], using the architecture's
 /// [`ModelLoader::default_kv_precision`] when `kv_precision` is `None`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn load_engine(
     model_path: &Path,
-    threads: usize,
-    max_seq_len: usize,
-    kv_precision: Option<KvPrecision>,
-    gpu_vram_bytes: u64,
-    fpga_cfg: Option<&FpgaSplitConfig>,
-    use_speculative: bool,
-    accel_qsa: bool,
-    mmap_release_after_use: bool,
+    options: EngineLoadOptions<'_>,
 ) -> Result<LoadedEngine, Box<dyn std::error::Error>> {
-    ModelLoaderRegistry::builtin()?.load_path(
-        model_path,
-        threads,
-        max_seq_len,
-        kv_precision,
-        gpu_vram_bytes,
-        fpga_cfg,
-        use_speculative,
-        accel_qsa,
-        mmap_release_after_use,
-    )
+    ModelLoaderRegistry::builtin()?.load_path(model_path, options)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use fwe_formats::gguf::{GgufError, GgufFile};
     use fwe_formats::gguf_writer::{GgufKv, write_gguf};
     use fwe_formats::model_bundle::pack_qwen35_model_bundle;
     use fwe_runtime::cache::{HybridLayerCache, TrunkSnapshot};
-    use fwe_runtime::model::ModelError;
+    use fwe_runtime::model::{ModelError, Qwen35Checkpoint};
 
     use super::*;
 
@@ -1830,6 +2381,10 @@ mod tests {
             &mut self.0
         }
 
+        fn weights(&self) -> &(dyn Qwen35Weights + 'static) {
+            &self.0
+        }
+
         fn enable_call_trace(&mut self, _capacity: usize) -> Result<(), String> {
             Err("call trace unsupported on trunk-only adapter".to_owned())
         }
@@ -1840,6 +2395,10 @@ mod tests {
 
         fn set_model_profile_enabled(&mut self, _enabled: bool) {}
         fn reset_model_profile(&mut self) {}
+
+        fn realized_placement_fingerprint(&self) -> String {
+            self.0.realized_placement_fingerprint()
+        }
 
         fn format_load_summary(
             &self,
@@ -1966,6 +2525,15 @@ mod tests {
             self.0.project_logits(weights, trunk_col)
         }
 
+        fn forward_decode_batch(
+            &mut self,
+            weights: &mut Self::Weights,
+            other_seqs: &mut [Box<SeqState<Self::Cache>>],
+            tokens: &[u32],
+        ) -> Result<&[f32], Self::Error> {
+            self.0.forward_decode_batch(weights, other_seqs, tokens)
+        }
+
         fn forward_verify_batch(
             &mut self,
             weights: &mut Self::Weights,
@@ -1981,6 +2549,94 @@ mod tests {
             snapshot: &TrunkSnapshot,
         ) -> Result<(), Self::Error> {
             self.0.restore_trunk(weights, snapshot)
+        }
+
+        type Checkpoint = Qwen35Checkpoint;
+
+        fn supports_checkpoints(&self, weights: &Self::Weights) -> bool {
+            self.0.supports_checkpoints(weights)
+        }
+
+        fn capture_checkpoint(
+            &self,
+            weights: &Self::Weights,
+            last_trunk_col: Option<usize>,
+        ) -> Result<Self::Checkpoint, Self::Error> {
+            self.0.capture_checkpoint(weights, last_trunk_col)
+        }
+
+        fn restore_checkpoint(
+            &mut self,
+            weights: &mut Self::Weights,
+            checkpoint: &Self::Checkpoint,
+        ) -> Result<(), Self::Error> {
+            self.0.restore_checkpoint(weights, checkpoint)
+        }
+
+        fn checkpoint_position(checkpoint: &Self::Checkpoint) -> usize {
+            Qwen35Runner::checkpoint_position(checkpoint)
+        }
+
+        fn checkpoint_allocated_bytes(checkpoint: &Self::Checkpoint) -> usize {
+            Qwen35Runner::checkpoint_allocated_bytes(checkpoint)
+        }
+
+        fn state_serialized_bytes(
+            &self,
+            weights: &Self::Weights,
+            last_trunk_col: Option<usize>,
+        ) -> Result<usize, Self::Error> {
+            self.0.state_serialized_bytes(weights, last_trunk_col)
+        }
+
+        fn write_state(
+            &self,
+            weights: &Self::Weights,
+            last_trunk_col: Option<usize>,
+            dst: &mut dyn std::io::Write,
+        ) -> Result<usize, Self::Error> {
+            self.0.write_state(weights, last_trunk_col, dst)
+        }
+
+        fn read_state(
+            &mut self,
+            weights: &mut Self::Weights,
+            src: &mut dyn std::io::Read,
+        ) -> Result<usize, Self::Error> {
+            self.0.read_state(weights, src)
+        }
+
+        fn rebind_checkpoint(
+            &self,
+            weights: &Self::Weights,
+            checkpoint: &Self::Checkpoint,
+        ) -> Result<Self::Checkpoint, Self::Error> {
+            self.0.rebind_checkpoint(weights, checkpoint)
+        }
+
+        fn checkpoint_serialized_bytes(
+            &self,
+            weights: &Self::Weights,
+            checkpoint: &Self::Checkpoint,
+        ) -> Result<usize, Self::Error> {
+            self.0.checkpoint_serialized_bytes(weights, checkpoint)
+        }
+
+        fn write_checkpoint(
+            &self,
+            weights: &Self::Weights,
+            checkpoint: &Self::Checkpoint,
+            dst: &mut dyn std::io::Write,
+        ) -> Result<usize, Self::Error> {
+            self.0.write_checkpoint(weights, checkpoint, dst)
+        }
+
+        fn read_checkpoint(
+            &self,
+            weights: &Self::Weights,
+            src: &mut dyn std::io::Read,
+        ) -> Result<Self::Checkpoint, Self::Error> {
+            self.0.read_checkpoint(weights, src)
         }
     }
 
@@ -2111,26 +2767,32 @@ mod tests {
 
         let mut q35_plain = load_engine(
             &q35_path,
-            2,
-            48,
-            Some(KvPrecision::F32),
-            0,
-            None,
-            false,
-            true,
-            false,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 48,
+                kv_precision: Some(KvPrecision::F32),
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
         )?
         .engine;
         let mut q35_spec = load_engine(
             &q35_path,
-            2,
-            48,
-            Some(KvPrecision::F32),
-            0,
-            None,
-            true,
-            true,
-            false,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 48,
+                kv_precision: Some(KvPrecision::F32),
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: true,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
         )?
         .engine;
         assert_eq!(q35_plain.arch_label(), "qwen35");
@@ -2255,17 +2917,20 @@ mod tests {
         assert_eq!(q35_gen_ngram.generated_ids, q35_ref_ids);
         assert!(trace_csv.is_file());
 
-        let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+        let (_q4_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
         let mut q4_eng = load_engine(
             &shard,
-            2,
-            32,
-            Some(KvPrecision::F32),
-            0,
-            None,
-            false,
-            true,
-            false,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 32,
+                kv_precision: Some(KvPrecision::F32),
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
         )?
         .engine;
         assert_eq!(q4_eng.arch_label(), "qwen4exp");
@@ -2331,9 +2996,6 @@ mod tests {
         assert_eq!(q4_gen_plain.generated_ids, q4_ref_ids);
         assert_eq!(q4_gen_mtp.generated_ids, q4_ref_ids);
         assert_eq!(q4_gen_ngram.generated_ids, q4_ref_ids);
-        if let Some(parent) = shard.parent() {
-            let _ = std::fs::remove_dir_all(parent);
-        }
         Ok(())
     }
 
@@ -2470,7 +3132,38 @@ mod tests {
 
     /// Loader whose `load` always fails with a fixed message, so a test can tell whether `load` ran.
     #[derive(Debug)]
-    struct SyntheticLoader(&'static str);
+    pub(crate) struct SyntheticLoader(pub(crate) &'static str);
+
+    /// Like [`SyntheticLoader`], for an architecture that reads its routed experts from an
+    /// expert store, so a test can tell whether the store's check came before `load`.
+    #[derive(Debug)]
+    pub(crate) struct StoreLoader(pub(crate) &'static str);
+
+    impl ModelLoader for StoreLoader {
+        fn architecture(&self) -> &'static str {
+            self.0
+        }
+
+        fn supports_expert_store(&self) -> bool {
+            true
+        }
+
+        fn load(
+            &self,
+            checkpoint: ModelCheckpoint,
+            args: &ModelLoadArgs<'_>,
+        ) -> Result<LoadedParts, Box<dyn std::error::Error>> {
+            SyntheticLoader(self.0).load(checkpoint, args)
+        }
+
+        fn inspect_gguf(
+            &self,
+            model_name: &str,
+            gguf: &ShardedGgufFile,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            SyntheticLoader(self.0).inspect_gguf(model_name, gguf)
+        }
+    }
 
     impl ModelLoader for SyntheticLoader {
         fn architecture(&self) -> &'static str {
@@ -2481,7 +3174,7 @@ mod tests {
             &self,
             _checkpoint: ModelCheckpoint,
             _args: &ModelLoadArgs<'_>,
-        ) -> Result<(BpeTokenizer, Box<dyn EngineHandle>), Box<dyn std::error::Error>> {
+        ) -> Result<LoadedParts, Box<dyn std::error::Error>> {
             Err("synthetic loader invoked".into())
         }
 
@@ -2492,6 +3185,69 @@ mod tests {
         ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn an_expert_store_is_refused_for_an_architecture_without_it_and_for_a_bundle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        // Never opened: both refusals come before the store is looked at.
+        let options = crate::glm5_expert_store::ExpertStoreOptions::new(
+            dir.path().join("unused.k3xs"),
+            None,
+            std::num::NonZeroU32::new(1),
+            false,
+        )?;
+        let q35_path = dir.path().join("store_refused_q35.gguf");
+        crate::gguf_model::tests::write_tiny_qwen35_gguf(&q35_path)?;
+        let refused = |registry: &ModelLoaderRegistry,
+                       path: &std::path::Path|
+         -> Result<String, Box<dyn std::error::Error>> {
+            Ok(
+                match registry.load_path(
+                    path,
+                    EngineLoadOptions {
+                        threads: 1,
+                        max_seq_len: 16,
+                        kv_precision: None,
+                        gpu_vram_bytes: 0,
+                        fpga_cfg: None,
+                        use_speculative: false,
+                        accel_qsa: true,
+                        mmap_release_after_use: false,
+                        expert_store: Some(&options),
+                    },
+                ) {
+                    Ok(_) => "loaded".to_owned(),
+                    Err(err) => err.to_string(),
+                },
+            )
+        };
+        assert_eq!(
+            refused(&ModelLoaderRegistry::builtin()?, &q35_path)?,
+            "`--expert-store` is not supported for architecture `qwen35`"
+        );
+        // A bundle is refused for an architecture that serves stores too.
+        let bundle_dir = dir.path().join("store_refused.fwe");
+        {
+            let mut src_gguf = GgufFile::open(&q35_path)?;
+            let src_tok = BpeTokenizer::from_gguf(&mut src_gguf)?;
+            pack_qwen35_model_bundle(
+                &mut src_gguf,
+                &src_tok,
+                "tiny-qwen35".to_owned(),
+                &bundle_dir,
+                false,
+                2,
+            )?;
+        }
+        let mut serving = ModelLoaderRegistry::new();
+        serving.register(Box::new(StoreLoader("qwen35")))?;
+        assert_eq!(
+            refused(&serving, &bundle_dir)?,
+            "`--expert-store` takes a GGUF checkpoint, not a model bundle"
+        );
+        Ok(())
     }
 
     #[test]
@@ -2514,14 +3270,17 @@ mod tests {
                 |mmap_release_after_use: bool| -> Result<String, Box<dyn std::error::Error>> {
                     match registry.load_path(
                         &path,
-                        1,
-                        16,
-                        None,
-                        0,
-                        None,
-                        false,
-                        true,
-                        mmap_release_after_use,
+                        EngineLoadOptions {
+                            threads: 1,
+                            max_seq_len: 16,
+                            kv_precision: None,
+                            gpu_vram_bytes: 0,
+                            fpga_cfg: None,
+                            use_speculative: false,
+                            accel_qsa: true,
+                            mmap_release_after_use,
+                            expert_store: None,
+                        },
                     ) {
                         Ok(_) => {
                             Err(format!("`{arch}` unexpectedly loaded a header-only GGUF").into())
@@ -2550,7 +3309,20 @@ mod tests {
         // 1. Auto-detect `qwen35` single-file GGUF, packed `.fwe` bundle, and `qwen4exp` sharded GGUF.
         let q35_path = dir.path().join("auto_qwen35.gguf");
         crate::gguf_model::tests::write_tiny_qwen35_gguf(&q35_path)?;
-        let q35_loaded = load_engine(&q35_path, 2, 32, None, 0, None, false, true, false)?;
+        let q35_loaded = load_engine(
+            &q35_path,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 32,
+                kv_precision: None,
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
+        )?;
         assert_eq!(q35_loaded.engine.arch_label(), "qwen35");
         assert_eq!(q35_loaded.kv_precision, KvPrecision::Q8_0);
 
@@ -2569,14 +3341,17 @@ mod tests {
         }
         let bundle_eng = load_engine(
             &bundle_dir,
-            2,
-            32,
-            Some(KvPrecision::F32),
-            0,
-            None,
-            false,
-            true,
-            false,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 32,
+                kv_precision: Some(KvPrecision::F32),
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
         )?
         .engine;
         assert_eq!(bundle_eng.arch_label(), "qwen35");
@@ -2588,14 +3363,17 @@ mod tests {
         assert_eq!(Qwen4Loader.default_kv_precision(), KvPrecision::Q8_0);
         let q4_loaded = load_engine(
             &q4_shard1,
-            2,
-            32,
-            Some(KvPrecision::F32),
-            0,
-            None,
-            false,
-            true,
-            false,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 32,
+                kv_precision: Some(KvPrecision::F32),
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
         )?;
         assert_eq!(q4_loaded.engine.arch_label(), "qwen4exp");
         assert_eq!(q4_loaded.kv_precision, KvPrecision::F32);
@@ -2608,11 +3386,45 @@ mod tests {
 
         let glm5_path = dir.path().join("auto_glm5.gguf");
         std::fs::write(&glm5_path, fwe_glm5_fixture::tiny_glm5_gguf()?)?;
-        let glm5_loaded = load_engine(&glm5_path, 2, 32, None, 0, None, false, true, false)?;
+        let glm5_loaded = load_engine(
+            &glm5_path,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 32,
+                kv_precision: None,
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
+        )?;
         assert_eq!(glm5_loaded.engine.arch_label(), "glm5-next");
         assert_eq!(glm5_loaded.kv_precision, KvPrecision::F16);
         let glm5_sharded = ShardedGgufFile::open(&glm5_path)?;
         registry.inspect_gguf("tiny-glm5", &glm5_sharded)?;
+
+        let q3n_path = dir.path().join("auto_qwen3next.gguf");
+        crate::qwen3next_model::tests::write_tiny_qwen3next_gguf(&q3n_path)?;
+        let q3n_loaded = load_engine(
+            &q3n_path,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 32,
+                kv_precision: None,
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
+        )?;
+        assert_eq!(q3n_loaded.engine.arch_label(), "qwen3next");
+        assert_eq!(q3n_loaded.kv_precision, KvPrecision::Q8_0);
+        let q3n_sharded = ShardedGgufFile::open(&q3n_path)?;
+        registry.inspect_gguf("tiny-qwen3next", &q3n_sharded)?;
 
         // 2. Unknown `general.architecture` (including whitespace-padded names) produces one error
         // naming every registered architecture on both `load_engine` and `inspect_gguf`.
@@ -2628,14 +3440,17 @@ mod tests {
             }
             let load_err = match load_engine(
                 &unknown_path,
-                2,
-                32,
-                Some(KvPrecision::F32),
-                0,
-                None,
-                false,
-                true,
-                false,
+                EngineLoadOptions {
+                    threads: 2,
+                    max_seq_len: 32,
+                    kv_precision: Some(KvPrecision::F32),
+                    gpu_vram_bytes: 0,
+                    fpga_cfg: None,
+                    use_speculative: false,
+                    accel_qsa: true,
+                    mmap_release_after_use: false,
+                    expert_store: None,
+                },
             ) {
                 Ok(_) => return Err("unknown architecture unexpectedly loaded".into()),
                 Err(err) => err.to_string(),
@@ -2643,7 +3458,7 @@ mod tests {
             assert_eq!(
                 load_err,
                 format!(
-                    "unsupported GGUF architecture `{bad_arch}` (known architectures: qwen35, qwen4exp, glm5-next)"
+                    "unsupported GGUF architecture `{bad_arch}` (known architectures: qwen35, qwen4exp, glm5-next, qwen3next)"
                 )
             );
 
@@ -2666,14 +3481,17 @@ mod tests {
         }
         let missing_err = match load_engine(
             &missing_arch_path,
-            2,
-            32,
-            Some(KvPrecision::F32),
-            0,
-            None,
-            false,
-            true,
-            false,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 32,
+                kv_precision: Some(KvPrecision::F32),
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
         ) {
             Ok(_) => return Err("missing architecture unexpectedly loaded".into()),
             Err(err) => err,
@@ -2703,14 +3521,17 @@ mod tests {
             }
             let bad_err = match load_engine(
                 &bad_path,
-                2,
-                32,
-                Some(KvPrecision::F32),
-                0,
-                None,
-                false,
-                true,
-                false,
+                EngineLoadOptions {
+                    threads: 2,
+                    max_seq_len: 32,
+                    kv_precision: Some(KvPrecision::F32),
+                    gpu_vram_bytes: 0,
+                    fpga_cfg: None,
+                    use_speculative: false,
+                    accel_qsa: true,
+                    mmap_release_after_use: false,
+                    expert_store: None,
+                },
             ) {
                 Ok(_) => return Err("invalid architecture metadata unexpectedly loaded".into()),
                 Err(err) => err,
@@ -2748,6 +3569,7 @@ mod tests {
             fpga_cfg: None,
             use_speculative: false,
             mmap_release_after_use: false,
+            expert_store: None,
         };
         let q35_multi_err = match Qwen35Loader.load(ModelCheckpoint::Gguf(multi), &default_args) {
             Ok(_) => return Err("Qwen35Loader unexpectedly accepted multi-shard GGUF".into()),
@@ -2790,7 +3612,7 @@ mod tests {
         };
         assert_eq!(
             nope_err,
-            "unsupported GGUF architecture `nope` (known architectures: qwen35, qwen4exp, glm5-next, custom_arch)"
+            "unsupported GGUF architecture `nope` (known architectures: qwen35, qwen4exp, glm5-next, qwen3next, custom_arch)"
         );
 
         let custom_path = dir.path().join("custom_arch.gguf");
@@ -2802,11 +3624,23 @@ mod tests {
                 &[],
             )?;
         }
-        let dispatched_err =
-            match custom_reg.load_path(&custom_path, 1, 16, None, 0, None, false, true, false) {
-                Ok(_) => return Err("synthetic loader unexpectedly returned Ok".into()),
-                Err(err) => err.to_string(),
-            };
+        let dispatched_err = match custom_reg.load_path(
+            &custom_path,
+            EngineLoadOptions {
+                threads: 1,
+                max_seq_len: 16,
+                kv_precision: None,
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
+        ) {
+            Ok(_) => return Err("synthetic loader unexpectedly returned Ok".into()),
+            Err(err) => err.to_string(),
+        };
         assert_eq!(dispatched_err, "synthetic loader invoked");
         Ok(())
     }

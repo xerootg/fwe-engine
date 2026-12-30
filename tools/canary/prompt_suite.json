@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "prompts": [
+    {
+      "id": "quicksort-raw",
+      "endpoint": "/v1/completions",
+      "prompt": "Write a Python quicksort function and explain it.",
+      "max_tokens": 64,
+      "seed": 1
+    },
+    {
+      "id": "log-summary-depth",
+      "endpoint": "/v1/completions",
+      "synthetic_log": {
+        "target_tokens": 1024,
+        "seed": 7
+      },
+      "max_tokens": 32,
+      "seed": 1
+    },
+    {
+      "id": "chat-no-think",
+      "endpoint": "/v1/chat/completions",
+      "messages": [
+        {
+          "role": "user",
+          "content": "List the four seasons in alphabetical order, one per line."
+        }
+      ],
+      "enable_thinking": false,
+      "max_tokens": 32,
+      "seed": 1
+    }
+  ]
+}

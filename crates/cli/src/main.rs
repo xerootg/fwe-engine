@@ -1,8 +1,10 @@
 //! Host CLI binary for `fwe-engine`: spec inspection, GGUF packing, planning, and exactness checks.
 
 mod bank_bench;
+mod bench_support;
 mod call_trace;
 mod chat;
+mod chat_glm;
 mod engine;
 mod expert_store_cmd;
 mod fpga_call_bench;
@@ -10,19 +12,26 @@ mod fpga_moe_bench;
 mod fpga_queue_bench;
 mod gdn_bench;
 mod gguf_model;
+mod glm5_expert_store;
 mod glm5_model;
+mod hc_bench;
+mod json_schema;
 mod probe_node;
 mod q8k_bench;
+mod qwen3next_model;
 mod qwen4_fpga;
 mod qwen4_model;
 mod serve;
+mod store_bench;
+mod tool_grammar;
 mod verify_hip;
 mod verify_hip_rtc;
 mod verify_nvrtc;
 
 use std::env;
 use std::io::{self, Write};
-use std::path::Path;
+use std::num::{NonZeroU32, NonZeroU64};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -31,12 +40,13 @@ use fwe_backend_cuda::{CudaBackend, CudaDeviceProfile};
 use fwe_backend_fpga::{FpgaBackend, FpgaBoardProfile};
 use fwe_core::attention::{AttentionColumn, KvPrecision, gqa_decode_step};
 use fwe_core::backend::{RowSliceBackend, RowSliceJob};
-use fwe_core::config::{AttentionSpec, LinearAttentionSpec, ModelConfig};
+use fwe_core::config::{AttentionSpec, LinearAttentionSpec, ModelConfig, Qwen3NextConfig};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping, GdnLayerState};
 use fwe_core::ggml_quant::{QuantType, dot_row_k_columns};
 use fwe_core::glm5::{Glm5Config, HC_STREAMS};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
 use fwe_core::qwen4::Qwen4Config;
+use fwe_core::splitmix64::SplitMix64;
 use fwe_core::tensor::{
     ColumnBatch, MAX_DECODE_COLUMNS, MatrixShape, RowRange, TensorRole, WeightFormat,
 };
@@ -55,7 +65,7 @@ use fwe_runtime::scheduler::SplitMatMulScheduler;
 use fwe_runtime::speculate::draft_ngram_from_history;
 use fwe_runtime::stage_digest::{FORK_FNV_BASIS, fork_fnv1a64_f32, fork_fnv1a64_update_f32};
 
-use crate::engine::{ModelLoaderRegistry, load_engine};
+use crate::engine::{EngineLoadOptions, ModelLoaderRegistry, load_engine};
 use crate::gguf_model::FpgaSplitConfig;
 
 fn main() -> ExitCode {
@@ -88,12 +98,16 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "pack" => cmd_pack(&args[1..]),
         "pack-model" => cmd_pack_model(&args[1..]),
         "pack-experts" => expert_store_cmd::cmd_pack_experts(&args[1..]),
+        "pack-fpga-experts" => expert_store_cmd::cmd_pack_fpga_experts(&args[1..]),
         "inspect-store" => expert_store_cmd::cmd_inspect_store(&args[1..]),
         "verify-store" => expert_store_cmd::cmd_verify_store(&args[1..]),
+        "verify-fpga-store" => expert_store_cmd::cmd_verify_fpga_store(&args[1..]),
         "bench-bank" => bank_bench::cmd_bench_bank(&args[1..]),
+        "bench-store" => store_bench::cmd_bench_store(&args[1..]),
         "bench-cpu" => cmd_bench_cpu(&args[1..]),
         "bench-cuda" => cmd_bench_cuda(&args[1..]),
         "bench-gdn-mixer" => gdn_bench::cmd_bench_gdn_mixer(&args[1..]),
+        "bench-hc-mix" => hc_bench::cmd_bench_hc_mix(&args[1..]),
         "generate" => cmd_generate(&args[1..]),
         "serve" => serve::cmd_serve(&args[1..]),
         "verify-cuda" => {
@@ -142,12 +156,21 @@ fn print_usage() {
         "  tokenize <path.gguf> (--prompt <text> | --file <path>) [--no-parse-special] [--ids]"
     );
     println!("  pack-experts <in.gguf> <out.k3xs>  Pack every routed expert into a K3XS v1 store");
-    println!("  inspect-store <store.k3xs>         Validate and print a K3XS v1 store's index");
     println!(
-        "  verify-store <store.k3xs> <in.gguf> [--per-layer N]  Check a store against its GGUF"
+        "  pack-fpga-experts <in.gguf> <out.fbxs>  Pack IQ4_XS routed experts into an FBXS 4-row FPGA burst store"
+    );
+    println!("  inspect-store <store.k3xs|fbxs>    Validate and print an expert store's index");
+    println!(
+        "  verify-store <store.k3xs> <in.gguf> [--per-layer N]  Check a K3XS store against its GGUF"
+    );
+    println!(
+        "  verify-fpga-store <store.fbxs> <in.gguf> [--per-layer N]  Check an FBXS burst store against its GGUF"
     );
     println!(
         "  bench-bank <trace> --bank-mib N --policy P --group L:B ...  Replay a routing trace through an expert bank"
+    );
+    println!(
+        "  bench-store <store.k3xs> --bank-mib N --threads T [...]      Read a store through a bank (one JSON line)"
     );
     println!(
         "  plan [--u200] [--cptc]             Compute role-split placement across CPU/GPU/FPGA"
@@ -168,10 +191,11 @@ fn print_usage() {
         "  bench-gdn-mixer [--ks 1,8,16,32] [--iters N] [--warmup N]  Benchmark the fused CUDA GDN mixer on Qwen4-35B-A3B shapes"
     );
     println!(
-        "  generate <path.gguf|bundle-dir> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use]"
+        "  bench-hc-mix [--ks 1,8,16,32] [--iters N] [--warmup N] [--events] [--merged]  Benchmark the fused CUDA HC mix on Qwen4-35B-A3B shapes"
     );
+    println!("  generate <path.gguf|bundle-dir> {GENERATE_ARGS}");
     println!(
-        "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
+        "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [(-cram | --cache-ram) MIB] [--cache-disk DIR [--cache-disk-mib MIB] [--cache-disk-min-free-pct PCT] [--cache-disk-queue N] [--cache-disk-stream-mib MIB]] [--parallel N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
     );
     println!(
         "  --fpga-share: Qwen3.8, share of each dense FFN matrix's rows (default 0.08); Qwen4, share of each routed expert's gate and up rows (default 0.06)"
@@ -223,7 +247,44 @@ fn cmd_inspect_spec() -> Result<(), Box<dyn std::error::Error>> {
     println!();
     let glm5 = Glm5Config::glm5_3_flash()?;
     print_glm5_config("GLM-5.3-Flash (glm5_next)", &glm5);
+    println!();
+    let q3n = Qwen3NextConfig::qwen3_next_80b_a3b()?;
+    print_qwen3next_config("Qwen3-Next-80B-A3B (qwen3next)", &q3n);
     Ok(())
+}
+
+pub(crate) fn print_qwen3next_config(title: &str, cfg: &Qwen3NextConfig) {
+    let t = cfg.trunk();
+    println!("=== {title} ===");
+    println!(
+        "layers: {} ({} GDN linear, {} GQA full), hidden={}, vocab={}, max_ctx={}, eos={}",
+        t.num_layers(),
+        t.linear_attention_layer_count(),
+        t.full_attention_layer_count(),
+        t.hidden_size(),
+        t.vocab_size(),
+        t.max_position_embeddings(),
+        t.eos_token_id(),
+    );
+    println!(
+        "GDN: k_heads={}x{}d, v_heads={}x{}d, conv_k={}; GQA: q_heads={} kv_heads={} head_dim={} rotary={}",
+        t.linear_attention().num_key_heads(),
+        t.linear_attention().key_head_dim(),
+        t.linear_attention().num_value_heads(),
+        t.linear_attention().value_head_dim(),
+        t.linear_attention().conv_kernel_dim(),
+        t.attention().num_attention_heads(),
+        t.attention().num_key_value_heads(),
+        t.attention().head_dim(),
+        t.rope().rotary_dim(),
+    );
+    println!(
+        "MoE: {} experts (top-{} active, ffn={}), gated shared_ffn={}",
+        cfg.num_experts(),
+        cfg.num_experts_per_tok(),
+        cfg.moe_intermediate_size(),
+        cfg.shared_expert_intermediate_size(),
+    );
 }
 
 pub(crate) fn print_glm5_config(title: &str, cfg: &Glm5Config) {
@@ -952,6 +1013,9 @@ pub(crate) struct GenerateReport {
     pub(crate) argmax_ties: u64,
     pub(crate) router_ties: u64,
     pub(crate) indexer_cut_ties: u64,
+    /// What the run did through the expert store's bank, or `None` when the routed experts are
+    /// the GGUF's.
+    pub(crate) expert_store: Option<crate::glm5_expert_store::ExpertStoreStats>,
 }
 
 fn logits_have_argmax_tie(logits: &[f32], best: u32) -> bool {
@@ -1022,9 +1086,20 @@ pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Er
     run_generate(args).map(|_| ())
 }
 
+/// The flags of `fwe generate` from the prompt alternatives onward: the one owner of that
+/// text. `print_usage` prints it as the tail of the `generate` line (whose positional part
+/// also advertises model bundles), and `generate_usage` prints it in the errors that refuse
+/// the subcommand's arguments (where the checkpoint has not been opened yet).
+const GENERATE_ARGS: &str = "(--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]";
+
+/// How `fwe generate` is called, for the errors that refuse its arguments.
+fn generate_usage() -> String {
+    format!("usage: fwe generate <path.gguf> {GENERATE_ARGS}")
+}
+
 pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe generate <path.gguf> (--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use]".into());
+        return Err(generate_usage().into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut prompt: Option<String> = None;
@@ -1035,6 +1110,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let mut kv_precision: Option<KvPrecision> = None;
     let mut gpu_vram_mib: u64 = 0;
     let mut fpga_dev: Option<String> = None;
+    let mut fpga_bdf: Option<String> = None;
     let mut fpga_share: Option<f64> = None;
     let mut fpga_cpu: Option<usize> = None;
     let mut fpga_max_k: Option<usize> = None;
@@ -1049,6 +1125,12 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let mut stage_digests = false;
     let mut profile = false;
     let mut mmap_release_after_use = false;
+    let mut expert_store: Option<String> = None;
+    let mut nvme_p2p: Option<String> = None;
+    let mut nvme_p2p_model: Option<String> = None;
+    let mut expert_bank_mib: Option<NonZeroU64> = None;
+    let mut expert_bank_records: Option<NonZeroU32> = None;
+    let mut expert_bank_lru = false;
     let mut call_trace: Option<String> = None;
 
     let mut i = 1usize;
@@ -1103,6 +1185,10 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             "--fpga-dev" => {
                 i += 1;
                 fpga_dev = Some(args.get(i).ok_or("--fpga-dev requires a value")?.clone());
+            }
+            "--fpga-bdf" => {
+                i += 1;
+                fpga_bdf = Some(args.get(i).ok_or("--fpga-bdf requires a value")?.clone());
             }
             "--fpga-share" => {
                 i += 1;
@@ -1166,6 +1252,49 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             "--mmap-release-after-use" => {
                 mmap_release_after_use = true;
             }
+            "--expert-store" => {
+                i += 1;
+                expert_store = Some(
+                    args.get(i)
+                        .ok_or("--expert-store requires a value")?
+                        .clone(),
+                );
+            }
+            "--nvme-p2p" => {
+                i += 1;
+                nvme_p2p = Some(args.get(i).ok_or("--nvme-p2p requires a value")?.clone());
+            }
+            "--nvme-p2p-model" => {
+                i += 1;
+                nvme_p2p_model = Some(
+                    args.get(i)
+                        .ok_or("--nvme-p2p-model requires a value")?
+                        .clone(),
+                );
+            }
+            "--expert-bank-mib" => {
+                i += 1;
+                expert_bank_mib = Some(
+                    args.get(i)
+                        .ok_or("--expert-bank-mib requires a value")?
+                        .parse()
+                        .map_err(|_| {
+                            "`--expert-bank-mib` takes a number of at least 1".to_owned()
+                        })?,
+                );
+            }
+            "--expert-bank-lru" => expert_bank_lru = true,
+            "--expert-bank-records" => {
+                i += 1;
+                expert_bank_records = Some(
+                    args.get(i)
+                        .ok_or("--expert-bank-records requires a value")?
+                        .parse()
+                        .map_err(|_| {
+                            "`--expert-bank-records` takes a number of at least 1".to_owned()
+                        })?,
+                );
+            }
             "--call-trace" => {
                 i += 1;
                 call_trace = Some(
@@ -1203,8 +1332,53 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             );
         }
     }
+    if fpga_bdf.is_some() && fpga_dev.is_none() {
+        return Err("`--fpga-bdf` requires `--fpga-dev`".into());
+    }
     let fpga_cfg =
-        FpgaSplitConfig::from_cli_args(fpga_dev, fpga_share, fpga_cpu, fpga_max_k, fpga_prefill)?;
+        FpgaSplitConfig::from_cli_args(fpga_dev, fpga_share, fpga_cpu, fpga_max_k, fpga_prefill)?
+            .map(|cfg| cfg.with_pci_bdf(fpga_bdf));
+    if nvme_p2p_model.is_some() && nvme_p2p.is_none() {
+        return Err("`--nvme-p2p-model` requires `--nvme-p2p <bdf>`".into());
+    }
+    if expert_store.is_some() && nvme_p2p.is_some() {
+        return Err(
+            "specify either `--expert-store <path>` or `--nvme-p2p <bdf>`, not both".into(),
+        );
+    }
+    if expert_store.is_none()
+        && nvme_p2p.is_none()
+        && (expert_bank_mib.is_some() || expert_bank_records.is_some() || expert_bank_lru)
+    {
+        return Err(
+            "`--expert-bank-mib` and `--expert-bank-records` size, and `--expert-bank-lru` chooses, the bank of `--expert-store`"
+                .into(),
+        );
+    }
+    // The size of the bank is never implied: an expert store comes with it or is refused here,
+    // before any loader runs.
+    let expert_store_options = match (&expert_store, &nvme_p2p) {
+        (Some(path), None) => Some(
+            crate::glm5_expert_store::ExpertStoreOptions::new(
+                PathBuf::from(path),
+                expert_bank_mib,
+                expert_bank_records,
+                expert_bank_lru,
+            )
+            .map_err(|why| format!("{why}\n{}", generate_usage()))?,
+        ),
+        (None, Some(bdf)) => Some(
+            crate::glm5_expert_store::ExpertStoreOptions::new_nvme_p2p(
+                bdf.clone(),
+                nvme_p2p_model,
+                expert_bank_mib,
+                expert_bank_records,
+                expert_bank_lru,
+            )
+            .map_err(|why| format!("{why}\n{}", generate_usage()))?,
+        ),
+        _ => None,
+    };
     if prompt.is_some() && prompt_ids_raw.is_some() {
         return Err("specify either `--prompt <text>` or `--prompt-ids <id,...>`, not both".into());
     }
@@ -1223,16 +1397,20 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         tokenizer,
         mut engine,
         kv_precision: resolved_kv,
+        compute_placement: _,
     } = load_engine(
         gguf_path,
-        threads,
-        max_seq_len,
-        kv_precision,
-        gpu_vram_bytes,
-        fpga_cfg.as_ref(),
-        use_speculative,
-        !no_cuda_qsa,
-        mmap_release_after_use,
+        EngineLoadOptions {
+            threads,
+            max_seq_len,
+            kv_precision,
+            gpu_vram_bytes,
+            fpga_cfg: fpga_cfg.as_ref(),
+            use_speculative,
+            accel_qsa: !no_cuda_qsa,
+            mmap_release_after_use,
+            expert_store: expert_store_options.as_ref(),
+        },
     )?;
     let load_secs = t_load.elapsed().as_secs_f64();
     if call_trace.is_some() {
@@ -1768,7 +1946,12 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         eprint!("{summary}");
         eprintln!("{written_line}");
     }
+    let expert_store = engine.expert_store_stats();
+    if let Some(stats) = &expert_store {
+        eprintln!("{}", stats.describe());
+    }
     Ok(GenerateReport {
+        expert_store,
         generated_ids: generated,
         stage_digest_lines,
         logits_chain: stage_digests.then_some(logits_chain),
@@ -2028,21 +2211,15 @@ fn cmd_bench_cuda(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let row_bytes = qtype.row_bytes(in_dim)?;
         let mut raw = vec![0x34u8; out_dim * row_bytes];
         // Populate pseudo-random nibbles/bytes (with valid f16 scales or finite f32s) to reflect real weight entropy.
-        let mut x = 0x9e37_79b9u32;
+        let mut rng = SplitMix64::new(0x9e37_79b9);
         if qtype == QuantType::F32 {
             for chunk in raw.as_chunks_mut::<4>().0.iter_mut() {
-                x ^= x << 13;
-                x ^= x >> 17;
-                x ^= x << 5;
-                let v = (((x & 0xffff) as f32) / 32768.0 - 1.0) * 0.25;
+                let v = ((rng.next_u64() >> 48) as f32 / 32768.0 - 1.0) * 0.25;
                 *chunk = v.to_le_bytes();
             }
         } else {
             for b in &mut raw {
-                x ^= x << 13;
-                x ^= x >> 17;
-                x ^= x << 5;
-                *b = (x & 0xff) as u8;
+                *b = (rng.next_u64() >> 56) as u8;
             }
             let scale_le = 0x2c00u16.to_le_bytes();
             for row in raw.chunks_exact_mut(row_bytes) {
@@ -2988,72 +3165,98 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
             let d_s_h = gpu.upload_matrix(QuantType::Q8_0, &d_sep_raw, hc_dim, lr)?;
             let i_s_h = gpu.upload_matrix(QuantType::Q8_0, &i_sep_raw, hc_dim, hc)?;
             let up_h = gpu.upload_matrix(QuantType::Q8_0, &up_raw, lr, hc_dim)?;
+            let norm_w: Vec<f32> = (0..hc_dim)
+                .map(|i| 1.0 + 0.05 * ((i as f32) * 0.13).sin())
+                .collect();
+            let hc_eps = 1e-6_f32;
             let mut max_hc_err = 0.0_f32;
-            for merged in [true, false] {
-                let di_h = if merged {
-                    CudaHcDownInjectHandles::Merged(di_m_h)
-                } else {
-                    CudaHcDownInjectHandles::Separate {
-                        down: d_s_h,
-                        inject: i_s_h,
-                    }
-                };
-                for k in [1usize, 3, 10] {
-                    let x: Vec<f32> = (0..k * hc_dim)
-                        .map(|i| (((k * 29 + i * 5) as f32) * 0.029).cos() * 0.5)
-                        .collect();
-                    let mut gpu_mixed = vec![0.0_f32; k * hc_h];
-                    let mut gpu_alpha = vec![0.0_f32; k * hc];
-                    gpu.execute_qwen4_hc_mix_fused(
-                        di_h,
-                        up_h,
-                        hc,
-                        ColumnBatch::new(k)?,
-                        &x,
-                        &mut gpu_mixed,
-                        &mut gpu_alpha,
-                    )?;
-                    let inv_hc = 1.0_f32 / (hc as f32);
-                    for c in 0..k {
-                        let xc = &x[c * hc_dim..(c + 1) * hc_dim];
-                        let mut down = vec![0.0_f32; lr];
-                        for r in 0..lr {
-                            let v: f32 = if merged {
-                                (0..hc_dim).map(|j| di_dense[r * hc_dim + j] * xc[j]).sum()
-                            } else {
-                                (0..hc_dim)
-                                    .map(|j| d_sep_dense[r * hc_dim + j] * xc[j])
-                                    .sum()
-                            };
-                            down[r] = fwe_core::ops::silu(v * inv_hc);
+            for convention in [
+                fwe_core::ops::RmsNormConvention::Effective,
+                fwe_core::ops::RmsNormConvention::ZeroCentered,
+            ] {
+                for merged in [true, false] {
+                    let di_h = if merged {
+                        CudaHcDownInjectHandles::Merged(di_m_h)
+                    } else {
+                        CudaHcDownInjectHandles::Separate {
+                            down: d_s_h,
+                            inject: i_s_h,
                         }
-                        let mut inj = vec![0.0_f32; hc];
-                        for r in 0..hc {
-                            inj[r] = if merged {
-                                (0..hc_dim)
-                                    .map(|j| di_dense[(lr + r) * hc_dim + j] * xc[j])
-                                    .sum()
-                            } else {
-                                (0..hc_dim)
-                                    .map(|j| i_sep_dense[r * hc_dim + j] * xc[j])
-                                    .sum()
-                            };
-                        }
-                        let mut up_ref = vec![0.0_f32; hc_dim];
-                        for r in 0..hc_dim {
-                            up_ref[r] = (0..lr).map(|j| up_dense[r * lr + j] * down[j]).sum();
-                        }
-                        let mut mixed_ref = vec![0.0_f32; hc_h];
-                        let mut alpha_ref = vec![0.0_f32; hc];
-                        fwe_core::qwen4::hc_apply_gates_and_mean(xc, &up_ref, hc, &mut mixed_ref)?;
-                        fwe_core::qwen4::hc_compute_inject_alpha(&inj, hc, &mut alpha_ref)?;
-                        for r in 0..hc_h {
-                            max_hc_err =
-                                max_hc_err.max((mixed_ref[r] - gpu_mixed[c * hc_h + r]).abs());
-                        }
-                        for r in 0..hc {
-                            max_hc_err =
-                                max_hc_err.max((alpha_ref[r] - gpu_alpha[c * hc + r]).abs());
+                    };
+                    for k in [1usize, 3, 10] {
+                        let x: Vec<f32> = (0..k * hc_dim)
+                            .map(|i| (((k * 29 + i * 5) as f32) * 0.029).cos() * 0.5)
+                            .collect();
+                        let mut gpu_mixed = vec![0.0_f32; k * hc_h];
+                        let mut gpu_alpha = vec![0.0_f32; k * hc];
+                        gpu.execute_qwen4_hc_mix_fused(
+                            di_h,
+                            up_h,
+                            hc,
+                            ColumnBatch::new(k)?,
+                            &x,
+                            &norm_w,
+                            hc_eps,
+                            convention,
+                            &mut gpu_mixed,
+                            &mut gpu_alpha,
+                        )?;
+                        let inv_hc = 1.0_f32 / (hc as f32);
+                        let mut normed_col = vec![0.0_f32; hc_dim];
+                        for c in 0..k {
+                            fwe_core::ops::grouped_rms_norm_with_convention(
+                                &x[c * hc_dim..(c + 1) * hc_dim],
+                                hc,
+                                &norm_w,
+                                convention,
+                                hc_eps,
+                                &mut normed_col,
+                            )?;
+                            let xc = normed_col.as_slice();
+                            let mut down = vec![0.0_f32; lr];
+                            for r in 0..lr {
+                                let v: f32 = if merged {
+                                    (0..hc_dim).map(|j| di_dense[r * hc_dim + j] * xc[j]).sum()
+                                } else {
+                                    (0..hc_dim)
+                                        .map(|j| d_sep_dense[r * hc_dim + j] * xc[j])
+                                        .sum()
+                                };
+                                down[r] = fwe_core::ops::silu(v * inv_hc);
+                            }
+                            let mut inj = vec![0.0_f32; hc];
+                            for r in 0..hc {
+                                inj[r] = if merged {
+                                    (0..hc_dim)
+                                        .map(|j| di_dense[(lr + r) * hc_dim + j] * xc[j])
+                                        .sum()
+                                } else {
+                                    (0..hc_dim)
+                                        .map(|j| i_sep_dense[r * hc_dim + j] * xc[j])
+                                        .sum()
+                                };
+                            }
+                            let mut up_ref = vec![0.0_f32; hc_dim];
+                            for r in 0..hc_dim {
+                                up_ref[r] = (0..lr).map(|j| up_dense[r * lr + j] * down[j]).sum();
+                            }
+                            let mut mixed_ref = vec![0.0_f32; hc_h];
+                            let mut alpha_ref = vec![0.0_f32; hc];
+                            fwe_core::qwen4::hc_apply_gates_and_mean(
+                                xc,
+                                &up_ref,
+                                hc,
+                                &mut mixed_ref,
+                            )?;
+                            fwe_core::qwen4::hc_compute_inject_alpha(&inj, hc, &mut alpha_ref)?;
+                            for r in 0..hc_h {
+                                max_hc_err =
+                                    max_hc_err.max((mixed_ref[r] - gpu_mixed[c * hc_h + r]).abs());
+                            }
+                            for r in 0..hc {
+                                max_hc_err =
+                                    max_hc_err.max((alpha_ref[r] - gpu_alpha[c * hc + r]).abs());
+                            }
                         }
                     }
                 }
@@ -3065,7 +3268,7 @@ fn cmd_verify_cuda_state() -> Result<(), Box<dyn std::error::Error>> {
                 .into());
             }
             println!(
-                "  Fused Qwen4 HC Mix+Gates+Alpha (Merged+Separate, K=1/3/10): PASS (max_abs_err={max_hc_err:.3e})"
+                "  Fused Qwen4 HC Mix+Gates+Alpha (Merged+Separate, Effective+ZeroCentered, K=1/3/10): PASS (max_abs_err={max_hc_err:.3e})"
             );
         }
     }
@@ -3487,6 +3690,9 @@ mod tests {
     }
 
     impl Qwen35Weights for HybridIq4XsWeights {
+        fn has_accel_state(&self) -> bool {
+            false
+        }
         fn norm_convention(&self) -> RmsNormConvention {
             RmsNormConvention::Effective
         }

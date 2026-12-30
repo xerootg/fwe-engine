@@ -24,10 +24,12 @@ fwe-backend-cuda.workspace = true
 fwe-backend-fpga.workspace = true
 fwe-backend-hip.workspace = true
 fwe-core.workspace = true
+fwe-expert-store.workspace = true
 fwe-formats.workspace = true
 fwe-runtime.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+blake3.workspace = true
 
 [dev-dependencies]
 fwe-glm5-fixture.workspace = true

@@ -3,5 +3,9 @@ target
 .github
 bench
 docs
-tools
+tools/*
+!tools/canary
+tools/canary/*
+!tools/canary/canary-fwe.sh
+!tools/canary/gate.py
 *.md

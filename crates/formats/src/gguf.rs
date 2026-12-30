@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fwe_core::backend::{BackendError, DeviceAllocator, DevicePtr, SharedHostRegion};
 use fwe_core::config::{
-    AttentionSpec, ConfigError, LayerKind, LinearAttentionSpec, ModelConfig, MtpSpec, RopeSpec,
+    AttentionSpec, ConfigError, LayerKind, LinearAttentionSpec, ModelConfig, MtpSpec,
+    Qwen3NextConfig, RopeSpec,
 };
 use fwe_core::ggml_quant::{QuantType, dequantize_row};
 use fwe_core::glm5::{Glm5Config, Glm5Error, Glm5FfnSpec, Glm5Mixer, Glm5Spec, HC_STREAMS};
@@ -645,6 +646,31 @@ impl GgufFile {
         rel_byte_offset: u64,
         len: u64,
     ) -> Result<(), GgufError> {
+        self.advise_tensor_slice(tensor_name, rel_byte_offset, len, PageAdvice::WillNeed)
+    }
+
+    /// Tells the kernel that the pages of `[rel_byte_offset .. rel_byte_offset + len)` of
+    /// `tensor_name`, which a read brought into the page cache, are not needed again
+    /// (`posix_fadvise(POSIX_FADV_DONTNEED)`), so a check that read a few records leaves them
+    /// out of the cache. Validated like a read; the hint is advisory and never fails the caller.
+    /// Pages that lie inside the range are dropped whole; a page the range only partly covers
+    /// stays.
+    pub fn advise_tensor_slice_dontneed(
+        &self,
+        tensor_name: &str,
+        rel_byte_offset: u64,
+        len: u64,
+    ) -> Result<(), GgufError> {
+        self.advise_tensor_slice(tensor_name, rel_byte_offset, len, PageAdvice::NotNeeded)
+    }
+
+    fn advise_tensor_slice(
+        &self,
+        tensor_name: &str,
+        rel_byte_offset: u64,
+        len: u64,
+        advice: PageAdvice,
+    ) -> Result<(), GgufError> {
         let abs_offset = self.tensor_slice_abs_offset(tensor_name, rel_byte_offset, len)?;
         if len == 0 {
             return Ok(());
@@ -652,23 +678,83 @@ impl GgufFile {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
+            let advice = match advice {
+                PageAdvice::WillNeed => libc::POSIX_FADV_WILLNEED,
+                PageAdvice::NotNeeded => libc::POSIX_FADV_DONTNEED,
+            };
             let offset = libc::off_t::try_from(abs_offset).map_err(|_| GgufError::SizeOverflow)?;
             let len = libc::off_t::try_from(len).map_err(|_| GgufError::SizeOverflow)?;
             // SAFETY: `posix_fadvise` only reads its scalar arguments; the descriptor belongs to
             // the open `File` borrowed through `self` for the duration of the call. The return
             // value is deliberately ignored: the hint must never fail the read that follows.
             unsafe {
+                libc::posix_fadvise(self.file.as_raw_fd(), offset, len, advice);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (abs_offset, advice);
+        }
+        Ok(())
+    }
+
+    /// Tells the kernel how the file is about to be read (`posix_fadvise` over the whole file):
+    /// [`ReadPattern::Random`] turns readahead off, so a few small sampling reads bring in only
+    /// the pages they touch; [`ReadPattern::Normal`] restores the default readahead for the
+    /// loads that follow. Advisory only, issued on Linux; never fails the caller.
+    pub fn advise_read_pattern(&self, pattern: ReadPattern) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: `posix_fadvise` only reads its scalar arguments; the descriptor belongs to
+            // the open `File` borrowed through `self` for the duration of the call. The return
+            // value is deliberately ignored: the hint is advisory.
+            unsafe {
+                libc::posix_fadvise(self.file.as_raw_fd(), 0, 0, pattern.fadvise_flag());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pattern;
+        }
+    }
+
+    /// Tells the kernel that every page touching `[rel_byte_offset .. rel_byte_offset + len)` of
+    /// `tensor_name` is not needed again (`posix_fadvise(POSIX_FADV_DONTNEED)`). Unlike
+    /// [`Self::advise_tensor_slice_dontneed`], which drops only the pages a range covers whole,
+    /// the range is widened outward to `page_bytes` boundaries (clamped to the file), so a read
+    /// smaller than a page leaves nothing behind. The window is validated like a read; the hint
+    /// is advisory and never fails the caller. `page_bytes` must be a power of two.
+    pub fn advise_tensor_pages_dontneed(
+        &self,
+        tensor_name: &str,
+        rel_byte_offset: u64,
+        len: u64,
+        page_bytes: u64,
+    ) -> Result<(), GgufError> {
+        let abs_offset = self.tensor_slice_abs_offset(tensor_name, rel_byte_offset, len)?;
+        if len == 0 {
+            return Ok(());
+        }
+        let (start, end) = page_span(abs_offset, len, page_bytes, self.file_len)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let offset = libc::off_t::try_from(start).map_err(|_| GgufError::SizeOverflow)?;
+            let span = libc::off_t::try_from(end - start).map_err(|_| GgufError::SizeOverflow)?;
+            // SAFETY: as in `advise_read_pattern`.
+            unsafe {
                 libc::posix_fadvise(
                     self.file.as_raw_fd(),
                     offset,
-                    len,
-                    libc::POSIX_FADV_WILLNEED,
+                    span,
+                    libc::POSIX_FADV_DONTNEED,
                 );
             }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = abs_offset;
+            let _ = (start, end);
         }
         Ok(())
     }
@@ -967,6 +1053,11 @@ impl GgufFile {
         extract_qwen35_config_from(&self.metadata, |name| self.tensor(name))
     }
 
+    /// Extracts a validated Qwen3-Next MoE (`qwen3next`) `Qwen3NextConfig` from this GGUF.
+    pub fn extract_qwen3next_config(&self) -> Result<Qwen3NextConfig, GgufError> {
+        extract_qwen3next_config_from(&self.metadata, |name| self.tensor(name))
+    }
+
     /// Extracts a validated Qwen4 MoE (`qwen4exp`) `Qwen4Config` from this single-file GGUF.
     pub fn extract_qwen4_config(&self) -> Result<Qwen4Config, GgufError> {
         extract_qwen4_config_from(&self.metadata, |name| self.tensor(name))
@@ -1022,6 +1113,53 @@ struct GgufShardMap {
     file: File,
     #[cfg(not(unix))]
     bytes: Box<[u8]>,
+}
+
+/// How a file is about to be read, for [`GgufFile::advise_read_pattern`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadPattern {
+    /// A few scattered reads: no readahead.
+    Random,
+    /// The kernel's default readahead.
+    Normal,
+}
+
+impl ReadPattern {
+    #[cfg(target_os = "linux")]
+    fn fadvise_flag(self) -> libc::c_int {
+        match self {
+            Self::Random => libc::POSIX_FADV_RANDOM,
+            Self::Normal => libc::POSIX_FADV_NORMAL,
+        }
+    }
+}
+
+/// The byte range `[start, end)` of whole `page_bytes` pages enclosing
+/// `[offset, offset + len)`, clamped to `file_len`. `page_bytes` must be a power of two.
+pub fn page_span(
+    offset: u64,
+    len: u64,
+    page_bytes: u64,
+    file_len: u64,
+) -> Result<(u64, u64), GgufError> {
+    if !page_bytes.is_power_of_two() {
+        return Err(GgufError::SizeOverflow);
+    }
+    let end = offset.checked_add(len).ok_or(GgufError::SizeOverflow)?;
+    let start = offset & !(page_bytes - 1);
+    let end = end
+        .checked_add(page_bytes - 1)
+        .map(|v| v & !(page_bytes - 1))
+        .ok_or(GgufError::SizeOverflow)?
+        .min(file_len.max(end));
+    Ok((start, end))
+}
+
+/// What the kernel is told about the pages of a tensor byte range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageAdvice {
+    WillNeed,
+    NotNeeded,
 }
 
 // SAFETY: `GgufShardMap` represents an immutable `PROT_READ, MAP_PRIVATE` file mapping with no
@@ -1688,6 +1826,38 @@ impl ShardedGgufFile {
             .advise_tensor_slice_willneed(tensor_name, rel_byte_offset, len)
     }
 
+    /// Read-pattern advice for every shard (`GgufFile::advise_read_pattern`).
+    pub fn advise_read_pattern(&self, pattern: ReadPattern) {
+        for shard in &self.shards {
+            shard.advise_read_pattern(pattern);
+        }
+    }
+
+    /// Page-widened drop advice for a tensor byte range, routed to the shard owning
+    /// `tensor_name` (`GgufFile::advise_tensor_pages_dontneed`).
+    pub fn advise_tensor_pages_dontneed(
+        &self,
+        tensor_name: &str,
+        rel_byte_offset: u64,
+        len: u64,
+        page_bytes: u64,
+    ) -> Result<(), GgufError> {
+        self.owning_shard(tensor_name)?
+            .advise_tensor_pages_dontneed(tensor_name, rel_byte_offset, len, page_bytes)
+    }
+
+    /// Tells the kernel the pages of a tensor byte range that a read brought into the page
+    /// cache are not needed again (`GgufFile::advise_tensor_slice_dontneed`).
+    pub fn advise_tensor_slice_dontneed(
+        &self,
+        tensor_name: &str,
+        rel_byte_offset: u64,
+        len: u64,
+    ) -> Result<(), GgufError> {
+        self.owning_shard(tensor_name)?
+            .advise_tensor_slice_dontneed(tensor_name, rel_byte_offset, len)
+    }
+
     fn owning_shard(&self, tensor_name: &str) -> Result<&GgufFile, GgufError> {
         let &(shard_idx, _) = self
             .tensor_map
@@ -1735,6 +1905,11 @@ impl ShardedGgufFile {
     /// Extracts a validated Qwen3.8 (`qwen35`) `ModelConfig` across all shards.
     pub fn extract_qwen35_config(&self) -> Result<ModelConfig, GgufError> {
         extract_qwen35_config_from(self.metadata(), |name| self.tensor(name))
+    }
+
+    /// Extracts a validated Qwen3-Next MoE (`qwen3next`) `Qwen3NextConfig` across all shards.
+    pub fn extract_qwen3next_config(&self) -> Result<Qwen3NextConfig, GgufError> {
+        extract_qwen3next_config_from(self.metadata(), |name| self.tensor(name))
     }
 
     /// Extracts a validated Qwen4 MoE (`qwen4exp`) `Qwen4Config` across all shards.
@@ -2174,6 +2349,173 @@ fn extract_qwen35_config_from<'a>(
         linear_attention,
         rope,
         mtp,
+    )?)
+}
+
+fn extract_qwen3next_config_from<'a>(
+    metadata: &HashMap<String, GgufValue>,
+    lookup_tensor: impl Fn(&str) -> Option<&'a GgufTensorInfo>,
+) -> Result<Qwen3NextConfig, GgufError> {
+    let arch = read_architecture_meta(metadata)?;
+    if arch != "qwen3next" {
+        return Err(GgufError::UnsupportedArchitecture(arch.to_owned()));
+    }
+
+    let block_count = meta_req_usize(metadata, "qwen3next.block_count")?;
+    if block_count > MAX_MODEL_LAYERS {
+        return Err(GgufError::LimitExceeded {
+            field: "qwen3next.block_count",
+            actual: block_count as u64,
+            limit: MAX_MODEL_LAYERS as u64,
+        });
+    }
+    let mtp_layers = meta_opt_usize(metadata, "qwen3next.nextn_predict_layers")?.unwrap_or(0);
+    if mtp_layers >= block_count {
+        return Err(GgufError::InvalidMetadataValue(
+            "qwen3next.nextn_predict_layers >= qwen3next.block_count",
+        ));
+    }
+    let trunk_layers = block_count - mtp_layers;
+
+    let hidden_size = meta_req_usize(metadata, "qwen3next.embedding_length")?;
+    let ff_fallback = meta_opt_usize(metadata, "qwen3next.feed_forward_length")?.unwrap_or(0);
+    let num_experts = meta_req_usize(metadata, "qwen3next.expert_count")?;
+    let num_experts_per_tok = meta_req_usize(metadata, "qwen3next.expert_used_count")?;
+    if num_experts == 0 || num_experts_per_tok == 0 || num_experts_per_tok > num_experts {
+        return Err(GgufError::InvalidMetadataValue(
+            "qwen3next.expert_used_count",
+        ));
+    }
+    let moe_intermediate_size =
+        match meta_opt_usize(metadata, "qwen3next.expert_feed_forward_length")? {
+            Some(v) if v > 0 => v,
+            _ => {
+                if ff_fallback == 0 || !ff_fallback.is_multiple_of(num_experts_per_tok) {
+                    return Err(GgufError::MissingMetadata(
+                        "qwen3next.expert_feed_forward_length",
+                    ));
+                }
+                ff_fallback / num_experts_per_tok
+            }
+        };
+    let shared_expert_intermediate_size =
+        match meta_opt_usize(metadata, "qwen3next.expert_shared_feed_forward_length")? {
+            Some(v) if v > 0 => v,
+            _ => moe_intermediate_size,
+        };
+
+    let max_pos = meta_req_usize(metadata, "qwen3next.context_length")?;
+    let q_heads = meta_req_usize(metadata, "qwen3next.attention.head_count")?;
+    let kv_heads = meta_req_usize(metadata, "qwen3next.attention.head_count_kv")?;
+    let head_dim = meta_req_usize(metadata, "qwen3next.attention.key_length")?;
+    if let Some(val_dim) = meta_opt_usize(metadata, "qwen3next.attention.value_length")?
+        && val_dim != head_dim
+    {
+        return Err(GgufError::InvalidMetadataValue(
+            "qwen3next.attention.value_length != qwen3next.attention.key_length",
+        ));
+    }
+    let rms_norm_eps = meta_req_f64(metadata, "qwen3next.attention.layer_norm_rms_epsilon")? as f32;
+
+    let rope_theta = meta_req_f64(metadata, "qwen3next.rope.freq_base")?;
+    let rotary_dim = meta_req_usize(metadata, "qwen3next.rope.dimension_count")?;
+    if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) || rotary_dim > head_dim {
+        return Err(GgufError::InvalidMetadataValue(
+            "qwen3next.rope.dimension_count",
+        ));
+    }
+
+    let conv_kernel = meta_req_usize(metadata, "qwen3next.ssm.conv_kernel")?;
+    let state_size = meta_req_usize(metadata, "qwen3next.ssm.state_size")?;
+    let group_count = meta_req_usize(metadata, "qwen3next.ssm.group_count")?;
+    let dt_rank = meta_req_usize(metadata, "qwen3next.ssm.time_step_rank")?;
+    let value_head_dim = match meta_opt_usize(metadata, "qwen3next.ssm.inner_size")? {
+        Some(inner_size) => {
+            if dt_rank == 0 || inner_size == 0 || !inner_size.is_multiple_of(dt_rank) {
+                return Err(GgufError::InvalidMetadataValue("qwen3next.ssm.inner_size"));
+            }
+            inner_size / dt_rank
+        }
+        None => state_size,
+    };
+
+    let full_attn_interval =
+        meta_opt_usize(metadata, "qwen3next.full_attention_interval")?.unwrap_or(4);
+    if full_attn_interval == 0 {
+        return Err(GgufError::InvalidMetadataValue(
+            "qwen3next.full_attention_interval must be > 0",
+        ));
+    }
+
+    let mut layer_kinds = Vec::with_capacity(trunk_layers);
+    for i in 0..trunk_layers {
+        if (i + 1).is_multiple_of(full_attn_interval) {
+            layer_kinds.push(LayerKind::FullAttention);
+        } else {
+            layer_kinds.push(LayerKind::LinearAttention);
+        }
+    }
+
+    let vocab_u64 = match meta_opt_u64(metadata, "qwen3next.vocab_size")? {
+        Some(v) if v > 0 => v,
+        Some(_) => return Err(GgufError::InvalidMetadataValue("qwen3next.vocab_size")),
+        None => lookup_tensor("output.weight")
+            .and_then(|t| t.dims().get(1).copied())
+            .or_else(|| lookup_tensor("token_embd.weight").and_then(|t| t.dims().get(1).copied()))
+            .or_else(|| {
+                metadata
+                    .get("tokenizer.ggml.tokens")
+                    .and_then(GgufValue::array_len)
+                    .filter(|&n| n > 0)
+            })
+            .ok_or(GgufError::MissingMetadata("vocab_size"))?,
+    };
+    let vocab_size =
+        usize::try_from(vocab_u64).map_err(|_| GgufError::InvalidMetadataValue("vocab_size"))?;
+
+    let eos_u64 = meta_opt_u64(metadata, "tokenizer.ggml.eos_token_id")?.unwrap_or(0);
+    let eos_u32 = u32::try_from(eos_u64)
+        .map_err(|_| GgufError::InvalidMetadataValue("tokenizer.ggml.eos_token_id"))?;
+
+    let tie_word_embeddings = lookup_tensor("output.weight").is_none();
+
+    let attention = AttentionSpec::new(q_heads, kv_heads, head_dim, true)?;
+    let linear_attention = LinearAttentionSpec::new(
+        conv_kernel,
+        group_count,
+        state_size,
+        dt_rank,
+        value_head_dim,
+    )?;
+    let rope = RopeSpec::new(
+        rope_theta,
+        rotary_dim,
+        head_dim,
+        false,
+        [rotary_dim / 2, 0, 0],
+    )?;
+    let mtp = MtpSpec::new(mtp_layers, false);
+    let trunk = ModelConfig::new(
+        hidden_size,
+        shared_expert_intermediate_size.max(moe_intermediate_size),
+        vocab_size,
+        max_pos,
+        rms_norm_eps,
+        tie_word_embeddings,
+        eos_u32,
+        layer_kinds,
+        attention,
+        linear_attention,
+        rope,
+        mtp,
+    )?;
+
+    Ok(Qwen3NextConfig::new(
+        trunk,
+        num_experts,
+        num_experts_per_tok,
+        moe_intermediate_size,
+        shared_expert_intermediate_size,
     )?)
 }
 
@@ -4276,6 +4618,24 @@ mod tests {
         reg_second.unregister(&mut alloc)?;
         assert_eq!(alloc.live_registered.len(), 0);
         assert_eq!(alloc.alloc_device_calls, 0);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod page_span_tests {
+    use super::page_span;
+
+    #[test]
+    fn page_span_widens_to_whole_pages_and_clamps_to_the_file() -> Result<(), super::GgufError> {
+        // A 4 KiB window inside one 64 KiB page covers that whole page.
+        assert_eq!(page_span(4097, 4096, 65_536, 1 << 20)?, (0, 65_536));
+        // A window straddling a page boundary covers both pages.
+        assert_eq!(page_span(70_000, 4096, 4096, 1 << 20)?, (69_632, 77_824));
+        // The last page stops at the end of the file.
+        assert_eq!(page_span(0, 10, 65_536, 100)?, (0, 100));
+        // A page size that is not a power of two is refused.
+        assert!(page_span(0, 10, 3000, 100).is_err());
         Ok(())
     }
 }

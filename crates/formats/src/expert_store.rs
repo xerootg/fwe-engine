@@ -23,7 +23,9 @@
 //!
 //! [`StoreLayout::plan`] derives the layout from a GGUF; [`write_store`] packs it;
 //! [`ExpertStore::open`] parses and validates a store; [`verify_store`] proves a store equals
-//! the GGUF it claims to hold.
+//! the GGUF it claims to hold. [`StoreLayout::read_from`] validates any open store file,
+//! [`StoreLayout::from_head`] a head read under the caller's own rules (a direct-I/O descriptor
+//! reads whole blocks only), and [`StoreLayout::record`] says where one record sits.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -34,8 +36,10 @@ use std::path::Path;
 
 use crate::gguf::{GgmlType, GgufError, ShardedGgufFile};
 
-/// Store file magic.
+/// Store file magic (`K3XS` row-major GGML expert store).
 pub const STORE_MAGIC: [u8; 4] = *b"K3XS";
+/// FPGA 4-row-interleaved burst `IQ4_XS` expert store file magic (`FBXS`).
+pub const FPGA_BURST_STORE_MAGIC: [u8; 4] = *b"FBXS";
 /// The one store version this crate reads and writes.
 pub const STORE_VERSION: u32 = 1;
 /// Record and section alignment.
@@ -154,7 +158,7 @@ impl StoreLayer {
         }
     }
 
-    fn tensor_name(&self, matrix: ExpertMatrix) -> String {
+    pub fn tensor_name(&self, matrix: ExpertMatrix) -> String {
         format!(
             "blk.{}.ffn_{}_exps.weight",
             self.layer,
@@ -377,12 +381,121 @@ impl StoreLayout {
         self.total_bytes
     }
 
+    /// Reads and validates the head of the open store `file` against its length (or partition
+    /// capacity when `file` is a block device). `file` must allow a read of any length at any
+    /// offset, so not a direct-I/O descriptor.
+    pub fn read_from(file: &File) -> Result<Self, StoreError> {
+        Self::read_from_with_magic(file, STORE_MAGIC)
+    }
+
+    /// Reads and validates the head of `file` against `expected_magic` (`K3XS` or `FBXS`).
+    pub fn read_from_with_magic(file: &File, expected_magic: [u8; 4]) -> Result<Self, StoreError> {
+        let (file_len, is_block_device) = store_file_capacity(file).map_err(StoreError::Io)?;
+        let mut header = [0u8; STORE_HEADER_BYTES];
+        read_exact_at(file, &mut header, 0)?;
+        let mut head = vec![0u8; Self::head_len_with_magic(&header, expected_magic)?];
+        read_exact_at(file, &mut head, 0)?;
+        Self::from_head_with_magic(&head, expected_magic, file_len, is_block_device)
+    }
+
+    /// Length of a store's head, from its first [`STORE_HEADER_BYTES`] bytes: the offset the
+    /// records start at. Bounded by the layer limit, so a reader can allocate for it.
+    pub fn head_len(header: &[u8]) -> Result<usize, StoreError> {
+        Self::head_len_with_magic(header, STORE_MAGIC)
+    }
+
+    /// Length of a store's head expecting `expected_magic` (`K3XS` or `FBXS`).
+    pub fn head_len_with_magic(
+        header: &[u8],
+        expected_magic: [u8; 4],
+    ) -> Result<usize, StoreError> {
+        let header = header
+            .get(..STORE_HEADER_BYTES)
+            .ok_or(StoreError::BadHeader("head is shorter than the header"))?;
+        usize::try_from(parse_header_with_magic(header, expected_magic)?.records_offset)
+            .map_err(|_| StoreError::SizeOverflow)
+    }
+
+    /// Validates the head of a store against a regular file of `file_len` bytes: `head` holds the
+    /// bytes from `0` up to the records offset, exactly. The header and the index are parsed
+    /// and checked against the length; everything else in the head must be the zeros the
+    /// packer writes, so a head that passes is byte-identical to a fresh pack of its layout.
+    pub fn from_head(head: &[u8], file_len: u64) -> Result<Self, StoreError> {
+        Self::from_head_for_capacity(head, file_len, false)
+    }
+
+    /// Validates `head` against `capacity_bytes`, allowing trailing partition space when
+    /// `allow_trailing_capacity` is `true` (e.g. a raw GPT block partition holding a K3XS store).
+    pub fn from_head_for_capacity(
+        head: &[u8],
+        capacity_bytes: u64,
+        allow_trailing_capacity: bool,
+    ) -> Result<Self, StoreError> {
+        Self::from_head_with_magic(head, STORE_MAGIC, capacity_bytes, allow_trailing_capacity)
+    }
+
+    /// Validates `head` expecting `expected_magic` (`K3XS` or `FBXS`) against `capacity_bytes`.
+    pub fn from_head_with_magic(
+        head: &[u8],
+        expected_magic: [u8; 4],
+        capacity_bytes: u64,
+        allow_trailing_capacity: bool,
+    ) -> Result<Self, StoreError> {
+        let head_len = Self::head_len_with_magic(head, expected_magic)?;
+        if head.len() != head_len {
+            return Err(StoreError::BadHeader(
+                "head is not the header, the index and their padding",
+            ));
+        }
+        let header = &head[..STORE_HEADER_BYTES];
+        let n_layers = parse_header_with_magic(header, expected_magic)?.n_layers;
+        let index = &head
+            [INDEX_OFFSET as usize..INDEX_OFFSET as usize + n_layers as usize * STORE_ENTRY_BYTES];
+        let layout = Self::decode_with_magic(
+            header,
+            expected_magic,
+            index,
+            capacity_bytes,
+            allow_trailing_capacity,
+        )?;
+        if layout.encode_head_with_magic(expected_magic)? != head {
+            return Err(StoreError::BadHeader(
+                "padding before the index or the records is not zero",
+            ));
+        }
+        Ok(layout)
+    }
+
+    /// Where expert `expert`'s whole record (payload and padding) of MoE layer `layer` sits in
+    /// the store file.
+    pub fn record(&self, layer: u32, expert: u32) -> Result<StoreRecord, StoreError> {
+        let bad = || StoreError::BadRequest { layer, expert };
+        let layer = self.layer(layer).ok_or_else(bad)?;
+        if expert >= self.n_expert {
+            return Err(bad());
+        }
+        let offset = layer
+            .record_size
+            .checked_mul(u64::from(expert))
+            .and_then(|b| b.checked_add(layer.base_offset))
+            .ok_or(StoreError::SizeOverflow)?;
+        Ok(StoreRecord {
+            offset,
+            bytes: layer.record_size,
+        })
+    }
+
     /// Header and index, zero-padded to the records offset.
     fn encode_head(&self) -> Result<Vec<u8>, StoreError> {
+        self.encode_head_with_magic(STORE_MAGIC)
+    }
+
+    /// Header and index with `magic` (`K3XS` or `FBXS`), zero-padded to the records offset.
+    pub fn encode_head_with_magic(&self, magic: [u8; 4]) -> Result<Vec<u8>, StoreError> {
         let len = usize::try_from(self.records_offset).map_err(|_| StoreError::SizeOverflow)?;
         let mut head = vec![0u8; len];
         let n_layers = u32::try_from(self.layers.len()).map_err(|_| StoreError::SizeOverflow)?;
-        head[0..4].copy_from_slice(&STORE_MAGIC);
+        head[0..4].copy_from_slice(&magic);
         head[4..8].copy_from_slice(&STORE_VERSION.to_le_bytes());
         head[8..12].copy_from_slice(&n_layers.to_le_bytes());
         head[12..16].copy_from_slice(&self.n_expert.to_le_bytes());
@@ -398,20 +511,20 @@ impl StoreLayout {
     }
 
     /// Parses and validates a header plus index read from a store of `file_len` bytes.
-    fn decode(header: &[u8], index: &[u8], file_len: u64) -> Result<Self, StoreError> {
-        let h = parse_header(header)?;
+    fn decode_with_magic(
+        header: &[u8],
+        expected_magic: [u8; 4],
+        index: &[u8],
+        file_len: u64,
+        allow_trailing_capacity: bool,
+    ) -> Result<Self, StoreError> {
+        let h = parse_header_with_magic(header, expected_magic)?;
         let mut layers = Vec::with_capacity(h.n_layers as usize);
         for entry in index.as_chunks::<STORE_ENTRY_BYTES>().0 {
             layers.push(StoreLayer::decode(entry)?);
         }
         if layers.len() != h.n_layers as usize {
             return Err(StoreError::BadHeader("index shorter than the layer count"));
-        }
-        let index_end = INDEX_OFFSET + u64::from(h.n_layers) * STORE_ENTRY_BYTES as u64;
-        if h.records_offset != round_up(index_end)? {
-            return Err(StoreError::BadHeader(
-                "records do not start after the index",
-            ));
         }
         let mut cursor = h.records_offset;
         let mut previous: Option<u32> = None;
@@ -439,7 +552,12 @@ impl StoreLayout {
                 .and_then(|b| b.checked_add(cursor))
                 .ok_or(StoreError::SizeOverflow)?;
         }
-        if cursor != file_len {
+        let size_bad = if allow_trailing_capacity {
+            cursor > file_len
+        } else {
+            cursor != file_len
+        };
+        if size_bad {
             return Err(StoreError::BadHeader(
                 "file length does not match the index",
             ));
@@ -453,15 +571,36 @@ impl StoreLayout {
     }
 }
 
+/// Returns `(byte_capacity, is_block_device)` for an open store file or raw block partition.
+pub fn store_file_capacity(file: &File) -> Result<(u64, bool), std::io::Error> {
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::io::{Seek, SeekFrom};
+        use std::os::unix::fs::FileTypeExt;
+        if meta.file_type().is_block_device() {
+            let mut f = file;
+            let cap = f.seek(SeekFrom::End(0))?;
+            f.seek(SeekFrom::Start(0))?;
+            return Ok((cap, true));
+        }
+    }
+    Ok((meta.len(), false))
+}
+
 struct Header {
     n_layers: u32,
     n_expert: u32,
     records_offset: u64,
 }
 
-fn parse_header(header: &[u8]) -> Result<Header, StoreError> {
-    if header.len() != STORE_HEADER_BYTES || header[0..4] != STORE_MAGIC {
-        return Err(StoreError::BadHeader("not a K3XS expert store"));
+fn parse_header_with_magic(header: &[u8], expected_magic: [u8; 4]) -> Result<Header, StoreError> {
+    if header.len() != STORE_HEADER_BYTES || header[0..4] != expected_magic {
+        return Err(StoreError::BadHeader(if expected_magic == STORE_MAGIC {
+            "not a K3XS expert store"
+        } else {
+            "not an FBXS FPGA burst expert store"
+        }));
     }
     let u32_at = |at: usize| {
         u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
@@ -490,6 +629,14 @@ fn parse_header(header: &[u8]) -> Result<Header, StoreError> {
     let n_expert = u32_at(12);
     if n_layers == 0 || n_layers > MAX_STORE_LAYERS || n_expert == 0 {
         return Err(StoreError::BadHeader("layer or expert count out of range"));
+    }
+    // The records follow the index. Checked here, where the layer count is already bounded,
+    // because the records offset is also the length a reader allocates for the head.
+    let index_end = INDEX_OFFSET + u64::from(n_layers) * STORE_ENTRY_BYTES as u64;
+    if u64_at(32) != round_up(index_end)? {
+        return Err(StoreError::BadHeader(
+            "records do not start after the index",
+        ));
     }
     Ok(Header {
         n_layers,
@@ -520,23 +667,61 @@ pub fn write_store(
     out.flush().map_err(StoreError::Io)
 }
 
-/// Packs the experts of `gguf` into a new store file at `path` and syncs it to disk. Refuses
-/// to replace an existing file, and removes the partial file when packing fails.
+/// Packs the experts of `gguf` into a new store file (or blank raw block partition) at `path`
+/// and syncs it to disk. Refuses to replace an existing regular file or an already-populated
+/// `K3XS` block partition, and removes a partial regular file when packing fails.
 pub fn write_store_file(
     gguf: &ShardedGgufFile,
     layout: &StoreLayout,
     path: &Path,
 ) -> Result<(), StoreError> {
-    let file = File::create_new(path).map_err(StoreError::Io)?;
+    #[cfg(unix)]
+    let is_block = {
+        use std::os::unix::fs::FileTypeExt;
+        std::fs::metadata(path)
+            .map(|m| m.file_type().is_block_device())
+            .unwrap_or(false)
+    };
+    #[cfg(not(unix))]
+    let is_block = false;
+
+    let file = if is_block {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(StoreError::Io)?;
+        let (cap, _) = store_file_capacity(&f).map_err(StoreError::Io)?;
+        if cap < layout.total_bytes() {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                format!(
+                    "block device capacity ({cap} B) is smaller than store ({} B)",
+                    layout.total_bytes()
+                ),
+            )));
+        }
+        let mut magic = [0u8; 4];
+        read_exact_at(&f, &mut magic, 0)?;
+        if magic == STORE_MAGIC || magic == FPGA_BURST_STORE_MAGIC {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "block partition already begins with expert store magic",
+            )));
+        }
+        f
+    } else {
+        File::create_new(path).map_err(StoreError::Io)?
+    };
     let packed = (|| {
-        let mut out = std::io::BufWriter::new(file);
+        let mut out = std::io::BufWriter::with_capacity(8 * 1024 * 1024, file);
         write_store(gguf, layout, &mut out)?;
         let file = out
             .into_inner()
             .map_err(|e| StoreError::Io(e.into_error()))?;
         file.sync_all().map_err(StoreError::Io)
     })();
-    if packed.is_err() {
+    if packed.is_err() && !is_block {
         // Best effort: the packing error is the one worth reporting.
         let _ = std::fs::remove_file(path);
     }
@@ -570,6 +755,27 @@ fn read_gguf_record(
     Ok(())
 }
 
+/// One expert's whole record in a store file: payload and padding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreRecord {
+    offset: u64,
+    bytes: u64,
+}
+
+impl StoreRecord {
+    /// Byte offset of the record in the store file.
+    #[must_use]
+    pub const fn offset(self) -> u64 {
+        self.offset
+    }
+
+    /// Length of the record: the layer's record size.
+    #[must_use]
+    pub const fn bytes(self) -> u64 {
+        self.bytes
+    }
+}
+
 /// An open, validated K3XS v1 store.
 #[derive(Debug)]
 pub struct ExpertStore {
@@ -581,24 +787,7 @@ impl ExpertStore {
     /// Opens `path` and validates its header and index against the file length.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         let file = File::open(path).map_err(StoreError::Io)?;
-        let file_len = file.metadata().map_err(StoreError::Io)?.len();
-        let mut header = [0u8; STORE_HEADER_BYTES];
-        read_exact_at(&file, &mut header, 0)?;
-        let h = parse_header(&header)?;
-        let mut index = vec![0u8; h.n_layers as usize * STORE_ENTRY_BYTES];
-        read_exact_at(&file, &mut index, INDEX_OFFSET)?;
-        let layout = StoreLayout::decode(&header, &index, file_len)?;
-        // Header and index parsed; what is left of the head (the gap before the index and the
-        // gap before the records) must be the zeros the packer writes, so a store that opens
-        // is byte-identical to a fresh pack of its layout.
-        let canonical = layout.encode_head()?;
-        let mut head = vec![0u8; canonical.len()];
-        read_exact_at(&file, &mut head, 0)?;
-        if head != canonical {
-            return Err(StoreError::BadHeader(
-                "padding before the index or the records is not zero",
-            ));
-        }
+        let layout = StoreLayout::read_from(&file)?;
         Ok(Self { file, layout })
     }
 
@@ -610,19 +799,11 @@ impl ExpertStore {
     /// Reads expert `expert`'s whole record (payload and padding) of MoE layer `layer` into
     /// `dst`, which must be exactly the layer's record size.
     pub fn read_record(&self, layer: u32, expert: u32, dst: &mut [u8]) -> Result<(), StoreError> {
-        let bad = StoreError::BadRequest { layer, expert };
-        let Some(layer) = self.layout.layer(layer) else {
-            return Err(bad);
-        };
-        if expert >= self.layout.n_expert || dst.len() as u64 != layer.record_size {
-            return Err(bad);
+        let record = self.layout.record(layer, expert)?;
+        if dst.len() as u64 != record.bytes {
+            return Err(StoreError::BadRequest { layer, expert });
         }
-        let offset = layer
-            .record_size
-            .checked_mul(u64::from(expert))
-            .and_then(|b| b.checked_add(layer.base_offset))
-            .ok_or(StoreError::SizeOverflow)?;
-        read_exact_at(&self.file, dst, offset)
+        read_exact_at(&self.file, dst, record.offset)
     }
 }
 
@@ -648,11 +829,15 @@ pub enum ExpertSample {
     All,
     /// `n` experts per layer spread evenly from expert 0 to the last expert.
     PerLayer(NonZeroU32),
+    /// One expert of every MoE layer, `layer * 2654435761 mod experts per layer`: spread over
+    /// the experts, and the same on every run.
+    OnePerLayer,
 }
 
 impl ExpertSample {
-    fn experts(self, n_expert: u32) -> Vec<u32> {
+    fn experts(self, layer: u32, n_expert: u32) -> Vec<u32> {
         match self {
+            Self::OnePerLayer => vec![layer.wrapping_mul(2654435761) % n_expert],
             Self::All => (0..n_expert).collect(),
             Self::PerLayer(n) if n.get() >= n_expert => (0..n_expert).collect(),
             Self::PerLayer(n) if n.get() == 1 => vec![0],
@@ -692,35 +877,73 @@ pub fn verify_store(
     };
     let mut want = Vec::new();
     let mut got = Vec::new();
-    for layer in &expected.layers {
+    for (layer, expert) in sampled(&expected, sample) {
         let size = usize::try_from(layer.record_size).map_err(|_| StoreError::SizeOverflow)?;
-        for expert in sample.experts(expected.n_expert) {
-            want.clear();
-            want.resize(size, 0);
-            got.resize(size, 0);
-            read_gguf_record(gguf, layer, u64::from(expert), &mut want)?;
-            store.read_record(layer.layer, expert, &mut got)?;
-            if let Some(at) = want.iter().zip(&got).position(|(a, b)| a != b) {
-                let at = at as u64;
-                let place = ExpertMatrix::ALL
-                    .into_iter()
-                    .find(|&m| layer.part_range(m).is_some_and(|r| r.contains(&at)))
-                    .map_or_else(|| "padding".to_owned(), |m| m.to_string());
-                return Err(StoreError::RecordMismatch {
-                    layer: layer.layer,
-                    expert,
-                    place,
-                    byte: at,
-                });
-            }
-            report.records += 1;
-            report.bytes += layer.record_size;
+        want.clear();
+        want.resize(size, 0);
+        got.resize(size, 0);
+        read_gguf_record(gguf, layer, u64::from(expert), &mut want)?;
+        store.read_record(layer.layer, expert, &mut got)?;
+        if let Some(at) = want.iter().zip(&got).position(|(a, b)| a != b) {
+            let at = u64::try_from(at).map_err(|_| StoreError::SizeOverflow)?;
+            let place = ExpertMatrix::ALL
+                .into_iter()
+                .find(|&m| layer.part_range(m).is_some_and(|r| r.contains(&at)))
+                .map_or_else(|| "padding".to_owned(), |m| m.to_string());
+            return Err(StoreError::RecordMismatch {
+                layer: layer.layer,
+                expert,
+                place,
+                byte: at,
+            });
         }
+        report.records += 1;
+        report.bytes += layer.record_size;
     }
     Ok(report)
 }
 
-fn first_layout_difference(expected: &StoreLayout, actual: &StoreLayout) -> Result<(), StoreError> {
+/// The records of `layout` that `sample` names, each with its layer.
+pub fn sampled<'a>(
+    layout: &'a StoreLayout,
+    sample: ExpertSample,
+) -> impl Iterator<Item = (&'a StoreLayer, u32)> + 'a {
+    layout.layers().iter().flat_map(move |layer| {
+        sample
+            .experts(layer.layer, layout.n_expert)
+            .into_iter()
+            .map(move |expert| (layer, expert))
+    })
+}
+
+/// After a check read the records `sample` names of `gguf` ([`verify_store`]), tells the kernel
+/// that the pages they came from are not needed again, so they leave the page cache: a run that
+/// reads its experts from the store keeps none of the GGUF's expert pages in memory.
+pub fn release_gguf_pages(
+    store: &ExpertStore,
+    gguf: &ShardedGgufFile,
+    sample: ExpertSample,
+) -> Result<(), StoreError> {
+    for (layer, expert) in sampled(store.layout(), sample) {
+        for matrix in ExpertMatrix::ALL {
+            let Some(part) = layer.part(matrix) else {
+                continue;
+            };
+            let at = part
+                .bytes
+                .checked_mul(u64::from(expert))
+                .ok_or(StoreError::SizeOverflow)?;
+            gguf.advise_tensor_slice_dontneed(&layer.tensor_name(matrix), at, part.bytes)
+                .map_err(StoreError::Gguf)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn first_layout_difference(
+    expected: &StoreLayout,
+    actual: &StoreLayout,
+) -> Result<(), StoreError> {
     let differ = |what: String| Err(StoreError::LayoutMismatch(what));
     if expected.n_expert != actual.n_expert {
         return differ(format!(

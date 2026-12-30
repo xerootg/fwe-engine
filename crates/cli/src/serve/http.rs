@@ -1,5 +1,6 @@
 //! Bounded HTTP/1.1 request parsing, authentication and response writing.
 
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -9,6 +10,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use super::READ_TIMEOUT;
+use super::sched::{ClassPriority, ClientClasses};
 use super::slot::TimingsOut;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -25,6 +27,16 @@ pub(super) struct HttpRequest {
 }
 
 impl HttpRequest {
+    #[cfg(test)]
+    pub(super) fn from_test_headers(headers: Vec<(String, String)>) -> Self {
+        Self {
+            method: "GET".to_owned(),
+            path: "/props".to_owned(),
+            headers,
+            body: Vec::new(),
+        }
+    }
+
     pub(super) fn method(&self) -> &str {
         &self.method
     }
@@ -415,20 +427,122 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'stat
     Ok(out)
 }
 
-pub(super) fn is_authorized(req: &HttpRequest, expected_key: Option<&str>) -> bool {
-    let Some(expected) = expected_key else {
-        return true;
-    };
-    if let Some(auth) = req.header("authorization")
-        && let Some((scheme, token)) = auth.split_once(' ')
-        && scheme.eq_ignore_ascii_case("bearer")
-    {
-        return constant_time_eq(token.trim().as_bytes(), expected.as_bytes());
+/// Multi-key authentication and client-class priority policy for `fwe serve`.
+///
+/// When no keys and no client classes are configured, authentication is off and every request
+/// runs at priority `0`. Otherwise every configured API key — plus every key declared in
+/// [`ClientClasses`] — is accepted, compared in constant time across the full key list without
+/// early exit so neither key lengths nor table positions leak through timing, and mapped to its
+/// [`ClassPriority`] (`0` for accepted keys not listed in [`ClientClasses`]).
+#[derive(Clone, Default)]
+pub(super) struct AuthPolicy {
+    entries: Vec<(Box<[u8]>, ClassPriority)>,
+    classes: ClientClasses,
+}
+
+impl fmt::Debug for AuthPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthPolicy")
+            .field("key_count", &self.entries.len())
+            .field("classes_enabled", &self.classes.enabled())
+            .field("classes_top", &self.classes.top())
+            .finish()
     }
-    if let Some(key) = req.header("x-api-key") {
-        return constant_time_eq(key.trim().as_bytes(), expected.as_bytes());
+}
+
+impl AuthPolicy {
+    /// Unauthenticated policy: every request is admitted at priority `0`.
+    #[cfg(test)]
+    pub(super) fn open() -> Self {
+        Self::default()
     }
-    false
+
+    /// Single-key policy without client classes (infallible test helper for valid static keys).
+    #[cfg(test)]
+    pub(super) fn from_test_key(key: &str) -> Self {
+        Self {
+            entries: vec![(key.as_bytes().to_vec().into_boxed_slice(), 0)],
+            classes: ClientClasses::default(),
+        }
+    }
+
+    /// Builds a validated policy from explicit API keys and optional [`ClientClasses`].
+    ///
+    /// Every key in `classes` is merged into the accepted key set automatically (matching the
+    /// reference server's `LLAMA_CLIENT_CLASSES` loader), deduplicated in deterministic order.
+    pub(super) fn new(keys: Vec<String>, classes: ClientClasses) -> Result<Self, String> {
+        let mut entries: Vec<(Box<[u8]>, ClassPriority)> = Vec::new();
+        let mut push_unique = |raw: &str| -> Result<(), String> {
+            if raw.is_empty() {
+                return Err("API key must not be empty".to_owned());
+            }
+            if raw.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+                return Err("API key must not contain control characters".to_owned());
+            }
+            let bytes = raw.as_bytes();
+            if entries
+                .iter()
+                .any(|(existing, _)| existing.as_ref() == bytes)
+            {
+                return Ok(());
+            }
+            let prio = classes.priority(Some(raw));
+            entries.push((bytes.to_vec().into_boxed_slice(), prio));
+            Ok(())
+        };
+        for key in &keys {
+            push_unique(key)?;
+        }
+        for key in classes.keys() {
+            push_unique(key)?;
+        }
+        Ok(Self { entries, classes })
+    }
+
+    pub(super) fn is_enabled(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
+    pub(super) fn key_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn classes(&self) -> &ClientClasses {
+        &self.classes
+    }
+
+    /// Authenticates `req` and returns its [`ClassPriority`], or `Err(())` when unauthorized.
+    pub(super) fn authenticate(&self, req: &HttpRequest) -> Result<ClassPriority, ()> {
+        if self.entries.is_empty() {
+            return Ok(0);
+        }
+        if let Some(auth) = req.header("authorization")
+            && let Some((scheme, token)) = auth.split_once(' ')
+            && scheme.eq_ignore_ascii_case("bearer")
+        {
+            return self.match_candidate(token.trim().as_bytes());
+        }
+        if let Some(key) = req.header("x-api-key") {
+            return self.match_candidate(key.trim().as_bytes());
+        }
+        Err(())
+    }
+
+    fn match_candidate(&self, candidate: &[u8]) -> Result<ClassPriority, ()> {
+        let mut any_match = 0usize;
+        let mut matched_prio = 0i32;
+        for (expected, prio) in &self.entries {
+            let eq = usize::from(constant_time_eq(candidate, expected));
+            let mask = (0usize.wrapping_sub(eq)) as i32;
+            any_match |= eq;
+            matched_prio |= (*prio) & mask;
+        }
+        if core::hint::black_box(any_match) != 0 {
+            Ok(matched_prio)
+        } else {
+            Err(())
+        }
+    }
 }
 
 /// Constant-time secret comparison whose loop trip count depends solely on `expected.len()`.
@@ -557,7 +671,7 @@ pub(super) fn write_empty_cors(
         "HTTP/1.1 {status} {reason}\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key\r\n\
+         Access-Control-Allow-Headers: Content-Type, Authorization, X-API-Key, Anthropic-Version, Anthropic-Beta\r\n\
          Content-Length: 0\r\n\
          Connection: close\r\n\r\n"
     );
@@ -582,22 +696,39 @@ fn write_plain_response(
 }
 
 pub(super) fn write_bytes_response(
-    stream: &mut TcpStream,
+    stream: &mut impl Write,
     status: u16,
     reason: &str,
     content_type: &str,
     body: &[u8],
     head_only: bool,
 ) -> io::Result<()> {
-    let header = format!(
+    write_bytes_response_with_headers(stream, status, reason, content_type, body, head_only, &[])
+}
+
+/// [`write_bytes_response`] with extra response headers (name, value) after the standard ones.
+pub(super) fn write_bytes_response_with_headers(
+    stream: &mut impl Write,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    head_only: bool,
+    extra_headers: &[(&str, String)],
+) -> io::Result<()> {
+    let mut header = format!(
         "HTTP/1.1 {status} {reason}\r\n\
          Content-Type: {content_type}\r\n\
          X-Content-Type-Options: nosniff\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\r\n",
-        body.len()
+         Access-Control-Allow-Origin: *\r\n"
     );
+    for (name, value) in extra_headers {
+        header.push_str(&format!("{name}: {value}\r\n"));
+    }
+    header.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
     stream.write_all(header.as_bytes())?;
     if !head_only {
         stream.write_all(body)?;
@@ -605,15 +736,24 @@ pub(super) fn write_bytes_response(
     stream.flush()
 }
 
-pub(super) fn write_json_response(
-    stream: &mut TcpStream,
+pub(super) fn write_serializable_json_response<T: serde::Serialize>(
+    stream: &mut impl Write,
     status: u16,
     reason: &str,
-    body: &Value,
+    body: &T,
 ) -> io::Result<()> {
     let payload =
         serde_json::to_vec(body).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     write_bytes_response(stream, status, reason, "application/json", &payload, false)
+}
+
+pub(super) fn write_json_response(
+    stream: &mut impl Write,
+    status: u16,
+    reason: &str,
+    body: &Value,
+) -> io::Result<()> {
+    write_serializable_json_response(stream, status, reason, body)
 }
 
 pub(super) fn write_sse_headers(stream: &mut TcpStream) -> io::Result<()> {
@@ -662,6 +802,21 @@ pub(super) fn write_sse_json(stream: &mut TcpStream, payload: &Value) -> io::Res
     stream.flush()
 }
 
+pub(super) fn write_anthropic_sse_event(
+    stream: &mut TcpStream,
+    event: &str,
+    payload: &Value,
+) -> io::Result<()> {
+    let line = serde_json::to_string(payload)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    stream.write_all(b"event: ")?;
+    stream.write_all(event.as_bytes())?;
+    stream.write_all(b"\ndata: ")?;
+    stream.write_all(line.as_bytes())?;
+    stream.write_all(b"\n\n")?;
+    stream.flush()
+}
+
 pub(super) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -674,21 +829,67 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
-    fn constant_time_eq_and_case_insensitive_bearer_auth_behave_strictly() {
+    fn constant_time_eq_and_multi_key_class_auth_behave_strictly()
+    -> Result<(), Box<dyn std::error::Error>> {
         assert!(constant_time_eq(b"secret123", b"secret123"));
         assert!(!constant_time_eq(b"secret123", b"secret124"));
         assert!(!constant_time_eq(b"secret123", b"secret12"));
         assert!(!constant_time_eq(b"", b"secret123"));
 
-        let req = HttpRequest {
+        let classes = ClientClasses::parse("class-top-key 10 top\nclass-neg-key -3 low\n")?;
+        let policy = AuthPolicy::new(vec!["shared-key".to_owned()], classes)?;
+        assert!(policy.is_enabled());
+        assert_eq!(policy.key_count(), 3);
+        let dbg = format!("{policy:?}");
+        assert!(!dbg.contains("shared-key"), "{dbg}");
+        assert!(!dbg.contains("class-top-key"), "{dbg}");
+
+        let bearer_req = |token: &str| HttpRequest {
             method: "POST".into(),
             path: "/v1/chat/completions".into(),
-            headers: vec![("authorization".into(), "BEARER top-secret".into())],
+            headers: vec![("authorization".into(), format!("BEARER {token}"))],
             body: Vec::new(),
         };
-        assert!(is_authorized(&req, None));
-        assert!(is_authorized(&req, Some("top-secret")));
-        assert!(!is_authorized(&req, Some("wrong")));
+        let x_api_req = |token: &str| HttpRequest {
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            headers: vec![("x-api-key".into(), token.to_owned())],
+            body: Vec::new(),
+        };
+
+        assert_eq!(
+            AuthPolicy::open().authenticate(&bearer_req("anything")),
+            Ok(0)
+        );
+        assert_eq!(policy.authenticate(&bearer_req("shared-key")), Ok(0));
+        assert_eq!(policy.authenticate(&bearer_req("class-top-key")), Ok(10));
+        assert_eq!(policy.authenticate(&x_api_req("class-neg-key")), Ok(-3));
+        assert_eq!(policy.authenticate(&bearer_req("wrong")), Err(()));
+        // Strict prefixes and extra-suffix extensions of configured keys must be rejected.
+        assert_eq!(policy.authenticate(&bearer_req("shared-ke")), Err(()));
+        assert_eq!(
+            policy.authenticate(&bearer_req("shared-key-extra")),
+            Err(())
+        );
+        assert_eq!(policy.authenticate(&bearer_req("class-top-ke")), Err(()));
+        assert_eq!(policy.authenticate(&bearer_req("class-top-key!")), Err(()));
+        assert_eq!(policy.authenticate(&x_api_req("class-neg-ke")), Err(()));
+        assert_eq!(
+            policy.authenticate(&x_api_req("class-neg-key-extra")),
+            Err(())
+        );
+
+        // An invalid `Authorization: Bearer` header must not fall back to `X-Api-Key`.
+        let conflicting = HttpRequest {
+            method: "POST".into(),
+            path: "/v1/messages".into(),
+            headers: vec![
+                ("authorization".into(), "Bearer wrong".into()),
+                ("x-api-key".into(), "class-top-key".into()),
+            ],
+            body: Vec::new(),
+        };
+        assert_eq!(policy.authenticate(&conflicting), Err(()));
 
         let no_auth = HttpRequest {
             method: "GET".into(),
@@ -696,7 +897,10 @@ mod tests {
             headers: Vec::new(),
             body: Vec::new(),
         };
-        assert!(!is_authorized(&no_auth, Some("top-secret")));
+        assert_eq!(policy.authenticate(&no_auth), Err(()));
+        assert!(AuthPolicy::new(vec!["".to_owned()], ClientClasses::default()).is_err());
+        assert!(AuthPolicy::new(vec!["bad\nkey".to_owned()], ClientClasses::default()).is_err());
+        Ok(())
     }
 
     #[test]

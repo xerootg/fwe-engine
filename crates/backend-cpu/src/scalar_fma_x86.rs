@@ -315,18 +315,18 @@ fn hc_combine_in_place_fma(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fwe_core::splitmix64::SplitMix64;
 
-    /// Deterministic xorshift stream of finite floats in roughly `[-scale, scale]`.
-    struct Rng(u32);
+    /// Deterministic SplitMix64 stream of finite floats in roughly `[-scale, scale]`.
+    struct Rng(SplitMix64);
 
     impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(SplitMix64::new(seed))
+        }
+
         fn next_u32(&mut self) -> u32 {
-            let mut x = self.0;
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            self.0 = x;
-            x
+            (self.0.next_u64() >> 32) as u32
         }
 
         fn next_f32(&mut self, scale: f32) -> f32 {
@@ -358,7 +358,7 @@ mod tests {
     #[test]
     fn half_rows_match_reference_bit_for_bit() -> Result<(), QuantError> {
         let in_dim = 1_003usize;
-        let mut rng = Rng(0x2545_f491);
+        let mut rng = Rng::new(0x2545_f491);
         for half in [HalfType::Bf16, HalfType::F16] {
             for n_rows in [1usize, 2, 3, 4, 5, 9] {
                 let rows = half_rows(&mut rng, half, n_rows, in_dim);
@@ -402,7 +402,7 @@ mod tests {
     #[test]
     fn half_rows_reject_non_finite_and_bad_shapes() {
         let in_dim = 16usize;
-        let mut rng = Rng(7);
+        let mut rng = Rng::new(7);
         let rows = half_rows(&mut rng, HalfType::Bf16, 4, in_dim);
         let mut acts = vec![0.5_f32; in_dim];
         let mut out = vec![0.0_f32; 4];
@@ -470,7 +470,7 @@ mod tests {
     fn hc_combine_matches_reference_bit_for_bit() -> Result<(), Qwen4Error> {
         let h = 2_048usize;
         let hc = 4usize;
-        let mut rng = Rng(0x9e37_79b9);
+        let mut rng = Rng::new(0x9e37_79b9);
         for _ in 0..4 {
             let alpha: Vec<f32> = (0..hc).map(|_| rng.next_f32(2.0).abs()).collect();
             let sub: Vec<f32> = (0..h).map(|_| rng.next_f32(3.0)).collect();

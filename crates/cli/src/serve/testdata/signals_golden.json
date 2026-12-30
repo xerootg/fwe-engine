@@ -1,0 +1,41 @@
+{
+  "draining": false,
+  "instance": "5eed5eed5eed5eed",
+  "model": {
+    "id": "qwen3.8-27b",
+    "order_id": "ggml-cpu-neon@028082ef8",
+    "weights": "0123456789abcdef0123456789abcdef"
+  },
+  "queue_depth": 0,
+  "rates": {
+    "decode_tok_s": [],
+    "prefill_tok_s": null
+  },
+  "schema_version": 5,
+  "slots": [
+    {
+      "cached_tokens": 140,
+      "epoch": 1,
+      "id": 0,
+      "n_ctx": 32768,
+      "prefix": {
+        "hashes": [
+          "4c66600e3340adc9",
+          "d7d7e5bd120c1814",
+          "476c633996e36da8",
+          "e1222556081b1b2c",
+          "81b17cd5188eae80"
+        ],
+        "tokens": [
+          22,
+          53,
+          90,
+          114,
+          140
+        ]
+      },
+      "reuse": "full_resident_prefix",
+      "state": "idle"
+    }
+  ]
+}
