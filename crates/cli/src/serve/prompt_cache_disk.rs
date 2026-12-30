@@ -31,8 +31,11 @@ const MAX_CHECKPOINTS: usize = 65_536;
 const DIGEST_LEN: u64 = 32;
 /// Write buffering for the multi-hundred-MiB state blobs.
 const WRITE_BUF_BYTES: usize = 1 << 20;
-/// Upper bound on accepted on-disk sequence numbers (`2^63 - 1`), keeping `2^63` headroom
-/// values above any indexed file so `seq_next` can never wrap or stall future writes.
+/// Upper bound on on-disk sequence numbers accepted at startup (`2^62`), reserving at
+/// least `2^62 - 1` runtime allocations below [`MAX_ENTRY_SEQ`] after every restart.
+const MAX_INDEXED_SEQ: u64 = 1_u64 << 62;
+/// Upper bound on runtime-allocated sequence numbers (`2^63 - 1`), refusing further
+/// allocations once reached rather than wrapping or colliding filenames.
 const MAX_ENTRY_SEQ: u64 = (1_u64 << 63) - 1;
 
 /// Configuration of the disk tier: the locked directory, its byte cap, the filesystem
@@ -402,9 +405,9 @@ impl DiskShared {
         found.sort_by_key(|meta| meta.seq);
         let mut core = lock_core(self);
         for meta in found {
-            if meta.seq > MAX_ENTRY_SEQ {
+            if meta.seq > MAX_INDEXED_SEQ {
                 eprintln!(
-                    "prompt cache disk: deleting {} (sequence above ceiling)",
+                    "prompt cache disk: deleting {} (sequence above startup ceiling)",
                     meta.path.display()
                 );
                 let _ = fs::remove_file(&meta.path);

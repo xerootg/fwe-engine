@@ -140,10 +140,32 @@ fn index_deletes_invalid_files_and_keeps_unrelated_ones() -> Result<(), Box<dyn 
             .chain(4_u32.to_le_bytes())
             .collect::<Vec<u8>>(),
     )?;
-    // Valid-header files above the `MAX_ENTRY_SEQ` (`2^63 - 1`) sequence ceiling — both
-    // `u64::MAX` (`pc-ffffffffffffffff.bin`) and `u64::MAX - 1` (`pc-fffffffffffffffe.bin`)
-    // — must be deleted on startup so they can neither overflow `seq_next` nor exhaust
-    // future writes across restarts.
+    // Valid-header files above the `MAX_INDEXED_SEQ` (`2^62`) startup ceiling — including
+    // `MAX_INDEXED_SEQ + 1`, `MAX_ENTRY_SEQ` (`2^63 - 1`), `u64::MAX - 1`, and `u64::MAX`
+    // — must be deleted on startup so they neither overflow `seq_next` nor leave fewer
+    // than `2^62 - 1` allocatable sequence numbers after a restart.
+    let over_index_seq_path = {
+        let mut writer = EntryFileWriter::create(
+            dir.path(),
+            MAX_INDEXED_SEQ + 1,
+            "model-key",
+            &[15, 16],
+            8,
+            &[],
+        )?;
+        writer.write_blob(&[0_u8; 8])?;
+        writer.finish_body()?;
+        writer.publish()?;
+        entry_name(dir.path(), MAX_INDEXED_SEQ + 1, ".bin")
+    };
+    let alloc_ceil_seq_path = {
+        let mut writer =
+            EntryFileWriter::create(dir.path(), MAX_ENTRY_SEQ, "model-key", &[17, 18], 8, &[])?;
+        writer.write_blob(&[0_u8; 8])?;
+        writer.finish_body()?;
+        writer.publish()?;
+        entry_name(dir.path(), MAX_ENTRY_SEQ, ".bin")
+    };
     let max_seq_path = {
         let mut writer =
             EntryFileWriter::create(dir.path(), u64::MAX, "model-key", &[11, 12], 8, &[])?;
@@ -194,12 +216,20 @@ fn index_deletes_invalid_files_and_keeps_unrelated_ones() -> Result<(), Box<dyn 
     );
     assert!(!foreign.exists(), "the foreign-format file is deleted");
     assert!(
+        !over_index_seq_path.exists(),
+        "the MAX_INDEXED_SEQ + 1 sequence file is deleted"
+    );
+    assert!(
+        !alloc_ceil_seq_path.exists(),
+        "the MAX_ENTRY_SEQ sequence file is deleted on startup so writes still have headroom"
+    );
+    assert!(
         !max_seq_path.exists(),
         "the u64::MAX sequence file is deleted"
     );
     assert!(
         !penult_seq_path.exists(),
-        "the u64::MAX - 1 sequence file is deleted so writes never stall"
+        "the u64::MAX - 1 sequence file is deleted"
     );
     assert!(!other.exists(), "the other-key file is deleted");
     assert!(!truncated.exists(), "the truncated file is deleted");
@@ -224,6 +254,37 @@ fn index_deletes_invalid_files_and_keeps_unrelated_ones() -> Result<(), Box<dyn 
         disk.len(),
         2,
         "exhausted sequence space refuses new writes rather than wrapping"
+    );
+
+    // An entry at exactly `MAX_INDEXED_SEQ` (`2^62`) IS accepted at startup and leaves
+    // runtime headroom (`seq_next == MAX_INDEXED_SEQ + 1 <= MAX_ENTRY_SEQ`) for new writes.
+    let edge_dir = tempfile::tempdir()?;
+    {
+        let mut writer = EntryFileWriter::create(
+            edge_dir.path(),
+            MAX_INDEXED_SEQ,
+            "model-key",
+            &[51, 52],
+            8,
+            &[],
+        )?;
+        writer.write_blob(&[0_u8; 8])?;
+        writer.finish_body()?;
+        writer.publish()?;
+    }
+    let edge_disk = PromptCacheDisk::open(config(edge_dir.path(), "model-key"))?.ok_or("locked")?;
+    assert_eq!(
+        edge_disk.len(),
+        1,
+        "MAX_INDEXED_SEQ itself indexes cleanly on startup"
+    );
+    assert_eq!(edge_disk.seq_next(), MAX_INDEXED_SEQ + 1);
+    edge_disk.spill(payload(&[61, 62], 16, &[]));
+    edge_disk.drain();
+    assert_eq!(
+        edge_disk.len(),
+        2,
+        "new writes succeed above MAX_INDEXED_SEQ"
     );
     Ok(())
 }

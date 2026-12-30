@@ -15005,6 +15005,39 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
             ),
             "build_engine_disk_cache_key must forward gpu_vram_bytes"
         );
+        assert_ne!(
+            cpu_key,
+            super::build_engine_disk_cache_key(
+                &*cpu_loaded.engine,
+                &super::EngineDiskCacheKeyArgs {
+                    accel_qsa: false,
+                    ..base_args
+                },
+            ),
+            "build_engine_disk_cache_key must forward accel_qsa"
+        );
+        assert_ne!(
+            cpu_key,
+            super::build_engine_disk_cache_key(
+                &*cpu_loaded.engine,
+                &super::EngineDiskCacheKeyArgs {
+                    use_mtp: true,
+                    ..base_args
+                },
+            ),
+            "build_engine_disk_cache_key must forward use_mtp"
+        );
+        assert_ne!(
+            cpu_key,
+            super::build_engine_disk_cache_key(
+                &*cpu_loaded.engine,
+                &super::EngineDiskCacheKeyArgs {
+                    fpga_cfg: Some(&fpga_cfg),
+                    ..base_args
+                },
+            ),
+            "build_engine_disk_cache_key must forward fpga_cfg"
+        );
     }
 
     // 2. Three disk entries A ⊂ B ⊂ C where BOTH top candidates C and B have corrupted

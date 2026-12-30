@@ -178,19 +178,34 @@ mod tests {
             assert_eq!(lock_mode, 0o600, "lock file created with 0600 mode");
         }
         // POSIX `flock` operates per open file description, so a second `open()` of the
-        // same lock file contends even inside this process.
-        let second = DirLock::try_acquire(&cache_dir)?;
-        assert!(
-            second.is_none(),
-            "a held lock refuses a second acquire in the same process"
-        );
-        drop(lock);
+        // same lock file contends even inside this process — and a contended acquire MUST
+        // NOT alter directory or lock-file permissions held by the active lock owner.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o755))?;
             std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644))?;
         }
+        let second = DirLock::try_acquire(&cache_dir)?;
+        assert!(
+            second.is_none(),
+            "a held lock refuses a second acquire in the same process"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&cache_dir)?.permissions().mode() & 0o777;
+            let lock_mode = std::fs::metadata(&lock_path)?.permissions().mode() & 0o777;
+            assert_eq!(
+                dir_mode, 0o755,
+                "contended acquire must not chmod a directory held by another lock owner"
+            );
+            assert_eq!(
+                lock_mode, 0o644,
+                "contended acquire must not chmod a lock file held by another lock owner"
+            );
+        }
+        drop(lock);
         let third =
             DirLock::try_acquire(&cache_dir)?.ok_or("dropping the lock frees the directory")?;
         #[cfg(unix)]

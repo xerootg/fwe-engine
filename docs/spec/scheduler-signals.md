@@ -601,11 +601,11 @@ behind the RAM cache:
   streaming states at or above `--cache-disk-stream-mib` (default `1024`) directly
   from the live slot without holding a full-state copy in RAM.
 - Startup indexing removes unfinished `.tmp` files and any `pc-*.bin` whose header,
-  sequence number (above `2^63 - 1`), or model-compatibility key (architecture,
-  weights digest, canonical `ReferenceOrder` or full configured and realized
-  placement/SIMD fingerprint when untracked, KV precision, and MTP configuration)
-  fails verification, then trims oldest-first to the byte cap. Writes enforce both
-  `--cache-disk-mib` (default `0`, uncapped) and the filesystem free-space floor
+  sequence number (above `2^62`, reserving `2^62 - 1` runtime allocations below the
+  `2^63 - 1` allocation ceiling), or model-compatibility key (architecture, weights
+  digest, canonical `ReferenceOrder` or full configured and realized placement/SIMD
+  fingerprint when untracked, KV precision, and MTP configuration) fails verification,
+  then trims oldest-first to the byte cap. Writes enforce both `--cache-disk-mib` (default `0`, uncapped) and the filesystem free-space floor
   (`--cache-disk-min-free-pct`, default `20`), with a bounded background writer queue
   (`--cache-disk-queue`, default `8`, `0` = synchronous); negative or malformed
   environment values fail startup before model load. Entries written to disk persist
