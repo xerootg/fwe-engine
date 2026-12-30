@@ -523,45 +523,40 @@ impl SlotEngine for FakeEngine {
                 slot_n_ctx: conv.n_ctx,
             });
         }
-        // The reuse decision runs on the conversation itself (the checkpoint path restores
-        // and truncates state, not just measures it).
+        // The reuse decision runs on the conversation itself (matching `ModelSlot::reuse_prefix`
+        // in both modes: whole-resident reuse always leaves at least one prompt token to evaluate,
+        // otherwise restores the newest checkpointed prefix, otherwise resets).
         let reuse = {
             let conv = &mut self.conversations[seq];
             let prompt = &request.prompt_tokens;
-            if conv.checkpoints.max_checkpoints() > 0 {
-                // The model-backed slot's reuse rules: the whole-resident prefix needs at
-                // least one prompt token left to evaluate; otherwise restore the newest
-                // checkpointed prefix; otherwise start over.
-                if !conv.committed.is_empty()
-                    && conv.committed.len() < prompt.len()
-                    && prompt.starts_with(&conv.committed)
+            if !conv.committed.is_empty()
+                && conv.committed.len() < prompt.len()
+                && prompt.starts_with(&conv.committed)
+            {
+                let n = conv.committed.len();
+                conv.checkpoints.truncate_to(n);
+                if conv.checkpoints.max_checkpoints() > 0
+                    && conv.checkpoints.last_token_count() != Some(n)
                 {
-                    let n = conv.committed.len();
-                    conv.checkpoints.truncate_to(n);
-                    if conv.checkpoints.last_token_count() != Some(n) {
-                        conv.checkpoints.insert(
-                            n,
-                            &conv.committed,
-                            conv.last_admitted,
-                            self.checkpoint_min_step,
-                            (),
-                        );
-                    }
-                    n
-                } else if let Some(entry) = conv.checkpoints.best_for_prompt(prompt) {
-                    let n = entry.token_count();
-                    conv.committed.clear();
-                    conv.committed.extend_from_slice(entry.tokens());
-                    conv.checkpoints.truncate_to(n);
-                    n
-                } else {
-                    conv.committed.clear();
-                    conv.checkpoints.clear();
-                    0
+                    conv.checkpoints.insert(
+                        n,
+                        &conv.committed,
+                        conv.last_admitted,
+                        self.checkpoint_min_step,
+                        (),
+                    );
                 }
-            } else if !conv.committed.is_empty() && prompt.starts_with(&conv.committed) {
-                conv.committed.len()
+                n
+            } else if let Some(entry) = conv.checkpoints.best_for_prompt(prompt) {
+                let n = entry.token_count();
+                let restored = entry.tokens().to_vec();
+                conv.committed.clear();
+                conv.committed.extend_from_slice(&restored);
+                conv.checkpoints.truncate_to(n);
+                n
             } else {
+                conv.committed.clear();
+                conv.checkpoints.clear();
                 0
             }
         };
@@ -893,7 +888,6 @@ impl SlotEngine for FakeEngine {
                         .push(conv.committed.clone());
                     if drop_cache {
                         conv.committed.clear();
-                        conv.checkpoints.clear();
                         conv.last_priority = 0;
                     }
                     return Ok(StepStatus::Finished);
@@ -966,7 +960,6 @@ impl SlotEngine for FakeEngine {
                     .push(conv.committed.clone());
                 if drop_cache {
                     conv.committed.clear();
-                    conv.checkpoints.clear();
                     conv.last_priority = 0;
                 }
                 Ok(StepStatus::Finished)

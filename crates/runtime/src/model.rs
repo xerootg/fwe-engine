@@ -1997,6 +1997,15 @@ impl ModelRunner for Qwen35Runner {
         if self.seq.cache().cache_id() != checkpoint.cache_id {
             return Err(ModelError::Cache(CacheError::InvalidSnapshot));
         }
+        let hidden = self.scratch.dims.hidden;
+        if let Some(saved) = &checkpoint.last_trunk_hidden
+            && saved.len() != hidden
+        {
+            return Err(ModelError::DimensionMismatch {
+                expected: hidden,
+                actual: saved.len(),
+            });
+        }
         self.seq.cache_mut().restore_checkpoint_state(
             checkpoint.trunk_position,
             &checkpoint.gdn_layers,
@@ -2007,14 +2016,7 @@ impl ModelRunner for Qwen35Runner {
         self.projected_logit_cols = 0;
         self.accel_gdn_snap_pass_seq = None;
         self.seq.draft_mut().clear();
-        let hidden = self.scratch.dims.hidden;
         if let Some(saved) = &checkpoint.last_trunk_hidden {
-            if saved.len() != hidden {
-                return Err(ModelError::DimensionMismatch {
-                    expected: hidden,
-                    actual: saved.len(),
-                });
-            }
             self.seq.trunk_mut().buffer_mut()[..hidden].copy_from_slice(saved);
             self.seq
                 .trunk_mut()
@@ -4216,6 +4218,63 @@ mod checkpoint_tests {
             ignored.last_trunk_hidden.is_none(),
             "a column not naming position N - 1 is ignored"
         );
+        let other = Qwen35Runner::new_boxed(cfg.clone(), 32, KvPrecision::F32)?;
+        let mut other_runner = other;
+        let _ = other_runner.forward_columns(&mut weights, &[3])?;
+        assert!(matches!(
+            other_runner.restore_checkpoint(&mut weights, &checkpoint),
+            Err(ModelError::Cache(CacheError::InvalidSnapshot))
+        ));
+
+        // Rewinding trunk via `restore_trunk` below a checkpoint and rewriting those slots
+        // invalidates the checkpoint (`CheckpointStale`).
+        let mut snap = runner.allocate_trunk_snapshot()?;
+        let _ = runner.forward_columns(&mut weights, &[4, 5])?; // trunk = 3
+        runner.forward_verify_batch(&mut weights, &[6, 7, 8], &mut snap)?; // snap = 4, trunk = 6
+        let ckpt_at_6 = runner.capture_checkpoint(&weights, None)?;
+        runner.restore_trunk(&mut weights, &snap)?; // trunk rewound 6 -> 4
+        let _ = runner.forward_columns(&mut weights, &[9, 10])?; // trunk rewritten 4 -> 6
+        assert!(matches!(
+            runner.restore_checkpoint(&mut weights, &ckpt_at_6),
+            Err(ModelError::Cache(CacheError::CheckpointStale))
+        ));
+
+        // Rewinding MTP via `rollback_mtp_to` or `restore_trunk` without moving `trunk` and
+        // re-advancing MTP invalidates a checkpoint captured over the discarded MTP rows.
+        runner.reset(&mut weights)?;
+        let _ = runner.forward_prefill_chunk(&mut weights, &[1, 2, 3, 4], true)?;
+        for j in 0..3usize {
+            runner.sync_mtp_kv_from_trunk_col(&mut weights, (j + 2) as u32, j, j as u32)?;
+        }
+        let ckpt_mtp3 = runner.capture_checkpoint(&weights, Some(3))?;
+        runner.rollback_mtp_to(&mut weights, 1)?;
+        runner.sync_mtp_kv_from_trunk_col(&mut weights, 11, 1, 1)?;
+        runner.sync_mtp_kv_from_trunk_col(&mut weights, 12, 2, 2)?;
+        assert_eq!(runner.trunk_position(), 4);
+        assert_eq!(runner.mtp_position(), Some(3));
+        assert!(matches!(
+            runner.restore_checkpoint(&mut weights, &ckpt_mtp3),
+            Err(ModelError::Cache(CacheError::CheckpointStale))
+        ));
+
+        // Same MTP-only invalidation when `restore_trunk` rewinds MTP from 3 back to 2 at
+        // unchanged `trunk_position == 3`.
+        runner.reset(&mut weights)?;
+        let _ = runner.forward_prefill_chunk(&mut weights, &[1, 2, 3], true)?;
+        runner.sync_mtp_kv_from_trunk_col(&mut weights, 2, 0, 0)?;
+        runner.sync_mtp_kv_from_trunk_col(&mut weights, 3, 1, 1)?; // mtp = 2
+        runner.seq.cache().capture_trunk_snapshot(&mut snap)?; // snap: trunk = 3, mtp = 2
+        runner.sync_mtp_kv_from_trunk_col(&mut weights, 4, 2, 2)?; // mtp = 3 (generation unchanged)
+        let ckpt_mtp4 = runner.capture_checkpoint(&weights, Some(2))?;
+        runner.restore_trunk(&mut weights, &snap)?; // trunk stays 3, mtp rewinds 3 -> 2
+        if let Some(mtp) = runner.seq.cache_mut().mtp_kv_mut() {
+            mtp.append_token(&[0.25_f32; 32], &[0.5_f32; 32])?;
+        }
+        runner.seq.cache_mut().record_mtp_advance(); // mtp = 3 (new epoch, trunk still 3)
+        assert!(matches!(
+            runner.restore_checkpoint(&mut weights, &ckpt_mtp4),
+            Err(ModelError::Cache(CacheError::CheckpointStale))
+        ));
         Ok(())
     }
 }

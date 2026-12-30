@@ -599,13 +599,6 @@ pub(crate) struct DsaCheckpointIndexer {
     tail_count: usize,
 }
 
-/// [`ModelRunner::Checkpoint`] of a `Glm5Runner` conversation at one exact sequence length.
-///
-/// DSA layers' MLA latent rows stay in the slot's [`Glm5Cache`] and are rewound to the
-/// checkpoint's boundary on restore; the KDA layers' recurrent state and conv windows and the
-/// DSA layers' compact indexer state are copied, together with the cache identity, write-epoch
-/// stamps, tie counters, and the optional `(post-norm hidden, hc_mean)` pair of position
-/// `N - 1`.
 /// The copied post-`output_norm` hidden and `hc_mean` pair of position `N - 1`.
 #[derive(Debug)]
 pub(crate) struct SavedGlm5Hidden {
@@ -626,6 +619,13 @@ struct Glm5CheckpointState<'a> {
     hc_mean: Option<&'a [f32]>,
 }
 
+/// [`ModelRunner::Checkpoint`] of a `Glm5Runner` conversation at one exact sequence length.
+///
+/// DSA layers' MLA latent rows stay in the slot's [`Glm5Cache`] and are rewound to the
+/// checkpoint's boundary on restore; the KDA layers' recurrent state and conv windows and the
+/// DSA layers' compact indexer state are copied, together with the cache identity, write-epoch
+/// stamps, tie counters, and the optional `(post-norm hidden, hc_mean)` pair of position
+/// `N - 1`.
 #[derive(Debug)]
 pub struct Glm5Checkpoint {
     cache_id: u64,
@@ -1004,6 +1004,7 @@ impl Glm5Cache {
         let d_idx = idx_spec.head_dim();
 
         // Commit atomically across all layers.
+        self.poisoned = true;
         let mut kda_i = 0usize;
         let mut dsa_i = 0usize;
         for slot in &mut self.layers {
@@ -1225,6 +1226,10 @@ impl Glm5Cache {
             }
         }
 
+        if let Some(m) = mtp_seq_len {
+            let _ = self.rewind_mtp_in_place(m)?;
+        }
+        self.poisoned = true;
         let mut kda_i = 0usize;
         let mut dsa_i = 0usize;
         for slot in &mut self.layers {
@@ -1241,9 +1246,6 @@ impl Glm5Cache {
                     dsa_i += 1;
                 }
             }
-        }
-        if let Some(m) = mtp_seq_len {
-            let _ = self.rewind_mtp_in_place(m)?;
         }
         match hc_mean {
             Some(mean) => {
@@ -2974,6 +2976,12 @@ impl ModelRunner for Glm5Runner {
         if self.seq.cache().cache_id != checkpoint.cache_id {
             return Err(Glm5RunnerError::InvalidSnapshot);
         }
+        let hidden = self.config.hidden();
+        if let Some(saved) = &checkpoint.saved_hidden
+            && (saved.hidden.len() != hidden || saved.hc_mean.len() != hidden)
+        {
+            return Err(Glm5RunnerError::InvalidSnapshot);
+        }
         self.seq
             .cache_mut()
             .restore_checkpoint_state(Glm5CheckpointState {
@@ -2991,11 +2999,7 @@ impl ModelRunner for Glm5Runner {
                     .map(|saved| &*saved.hc_mean),
             })?;
         self.seq.draft_mut().clear();
-        let hidden = self.config.hidden();
         if let Some(saved) = &checkpoint.saved_hidden {
-            if saved.hidden.len() != hidden {
-                return Err(Glm5RunnerError::InvalidSnapshot);
-            }
             self.seq.trunk_mut().buffer_mut()[..hidden].copy_from_slice(&saved.hidden);
             self.seq.trunk_mut().set_valid(checkpoint.seq_len - 1, 1);
         } else {
@@ -3152,7 +3156,7 @@ mod tests {
         config: Glm5Config,
         threads: NonZeroUsize,
         ops: TestMatrixOps,
-        accel_state: bool,
+        pub(super) accel_state: bool,
         fail_on_reset_accel: bool,
         reset_accel_calls: usize,
         fail_on_embed_token: Option<u32>,
@@ -4474,11 +4478,59 @@ mod checkpoint_tests {
             Err(Glm5RunnerError::CheckpointEmpty)
         ));
         let _ = runner.forward_columns(&mut weights, &[3])?;
+        weights.accel_state = true;
+        assert!(!runner.supports_checkpoints(&weights));
+        assert!(matches!(
+            runner.capture_checkpoint(&weights, None),
+            Err(Glm5RunnerError::CheckpointUnsupported)
+        ));
+        weights.accel_state = false;
         let checkpoint = runner.capture_checkpoint(&weights, None)?;
         assert!(checkpoint.saved_hidden.is_none(), "no column named");
-        let _ = runner.forward_columns(&mut weights, &[4, 5])?;
+        weights.accel_state = true;
+        assert!(matches!(
+            runner.restore_checkpoint(&mut weights, &checkpoint),
+            Err(Glm5RunnerError::CheckpointUnsupported)
+        ));
+        weights.accel_state = false;
+
+        // `router_ties`, `indexer_cut_ties`, and `last_hc_mean` round-trip across capture/restore,
+        // and both `restore_checkpoint` and `restore_trunk` invalidate checkpoints above a rewritten
+        // rewind point.
+        runner.seq.cache_mut().router_ties = 17;
+        runner.seq.cache_mut().indexer_cut_ties = 9;
+        let expected_hc_mean = runner.cache().last_hc_mean.clone();
+        assert!(runner.cache().has_last_hc_mean);
+        let ckpt_with_hidden = runner.capture_checkpoint(&weights, Some(0))?;
+        let _ = runner.forward_columns(&mut weights, &[4, 5])?; // seq_len = 3
+        runner.seq.cache_mut().router_ties = 99;
+        runner.seq.cache_mut().indexer_cut_ties = 88;
+        let ckpt_at_3 = runner.capture_checkpoint(&weights, None)?;
+        runner.restore_checkpoint(&mut weights, &ckpt_with_hidden)?;
+        assert_eq!(runner.trunk_position(), 1);
+        assert_eq!(runner.selection_ties(), (17, 9));
+        assert!(runner.cache().has_last_hc_mean);
+        assert_eq!(runner.cache().last_hc_mean, expected_hc_mean);
+
+        // Rewriting past position 1 invalidates `ckpt_at_3`; rewinding via `restore_trunk` and
+        // rewriting also invalidates a checkpoint captured above the `restore_trunk` target.
+        let _ = runner.forward_columns(&mut weights, &[21, 22])?; // seq_len = 3 (new epoch)
+        assert_eq!(
+            runner.restore_checkpoint(&mut weights, &ckpt_at_3),
+            Err(Glm5RunnerError::CheckpointStale)
+        );
+        let mut snap = runner.allocate_trunk_snapshot()?;
+        runner.forward_verify_batch(&mut weights, &[23, 24, 25], &mut snap)?; // snap = 4, seq = 6
+        let ckpt_at_6 = runner.capture_checkpoint(&weights, None)?;
+        runner.restore_trunk(&mut weights, &snap)?; // rewind 6 -> 4
+        let _ = runner.forward_columns(&mut weights, &[26, 27])?; // rewrite 4 -> 6
+        assert_eq!(
+            runner.restore_checkpoint(&mut weights, &ckpt_at_6),
+            Err(Glm5RunnerError::CheckpointStale)
+        );
         runner.restore_checkpoint(&mut weights, &checkpoint)?;
         assert_eq!(runner.trunk_position(), 1);
+        assert!(!runner.cache().has_last_hc_mean);
 
         // `restore_prefix_snapshot` overwrites `0..snapshot.seq_len` from external state: it must
         // invalidate checkpoints captured before the overwrite (even at `N <= snapshot.seq_len`)

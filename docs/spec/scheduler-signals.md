@@ -88,7 +88,7 @@ endpoint is open. The response is `application/json`.
 | `slots[].state` | string | One value per slot: `idle` (no request), `prefill` (reading a prompt), `decode` (generating, including its final steps). |
 | `slots[].n_ctx` | integer | The slot's context window in tokens. |
 | `slots[].cached_tokens` | integer | The prompt tokens a request reuses from this slot when the slot's whole chain is a prefix of the request's chain (`§Matching`). It is 0 whenever `prefix` is null. |
-| `slots[].reuse` | string | What the slot's `prefix` claims. `full_resident_prefix`: the engine reuses a slot's resident cache only whole, so `cached_tokens` may be counted only when the slot's whole chain is a prefix of the request's chain. `longest_common_prefix`: reserved for a later version, not emitted by this one. |
+| `slots[].reuse` | string | What the slot's `prefix` claims for router credit. `full_resident_prefix`: a router may credit `cached_tokens` only when the slot's whole chain is a prefix of the request's chain and the rendered prompt extends past the resident sequence by at least one token (a prompt whose entire token sequence equals the resident sequence reuses at most an earlier sequence checkpoint or zero so at least one prompt token is evaluated; checkpointed partial-prefix reuse under `--ctx-checkpoints` is a server-local bonus that a router under this version does not credit). `longest_common_prefix`: reserved for a later version, not emitted by this one. |
 | `slots[].prefix` | object or null | The message-boundary identity of the slot's verified resident cache, or null (`§When a slot has no chain`). |
 | `slots[].prefix.hashes` | array of strings | One 16-lower-case-hex-character chain hash per [chain element](#chain-elements). |
 | `slots[].prefix.tokens` | array of integers | `tokens[e]` is a lower bound on the prompt tokens through element `e` (`§Token counts`). |
@@ -321,18 +321,24 @@ object it builds equals the non-streamed message.
 The router computes the incoming request's chain, then for each slot checks whether
 the slot's **whole** `hashes` sequence is a prefix of the request's. With
 `reuse: "full_resident_prefix"`, a matching slot's `cached_tokens` is the prompt
-token count the request reuses from the slot's cache; a slot whose chain does not
-fully prefix the request's chain counts as holding nothing reusable, even when some
-leading hashes agree. A partial match is never credited: the slot's resident cache
-continues past the agreed elements into text the request does not contain, and this
-version's engine can only reuse a resident cache whole.
+token count the request reuses from the slot's resident cache whenever the rendered
+prompt extends past the resident sequence by at least one token (a chat follow-up
+always appends at least the new turn or generation prompt; an identical non-extending
+prompt reuses at most an earlier sequence checkpoint so at least one prompt token is
+evaluated); a slot whose chain does not fully prefix the request's chain counts as
+holding nothing reusable for routing credit, even when some leading hashes agree or
+an in-slot sequence checkpoint (`--ctx-checkpoints`) will salvage a prefix locally.
+A partial chain match is never credited: the slot's resident cache continues past the
+agreed elements into text the request does not contain, and the router has no token
+boundaries for internal sequence checkpoints.
 
 The router credits a request with the largest `cached_tokens` among matching slots,
 and 0 when none matches. A router may credit a request with a slot's `cached_tokens`
 only when it sends the request pinned (`§Slot pinning`) to that slot at the `epoch`
 and `instance` of the body it matched against. The server then either admits the
-request to that slot, which reuses exactly `cached_tokens`, or refuses it with 409,
-and it reuses nothing. A request sent unpinned earns no credit. It applies only to
+request to that slot — reusing `cached_tokens` whenever at least one prompt token
+remains to evaluate past the resident prefix — or refuses it with 409, and it reuses
+nothing. A request sent unpinned earns no credit. It applies only to
 requests the server accepts: a request the server rejects (a repeated typed field, an
 unknown effort, a prompt longer than the context window, any other 400) reuses
 nothing, and a router that sends it anyway has spent the credit on an error.
@@ -427,7 +433,7 @@ When an unpinned request is eligible to take a slot:
    whole-resident match over a checkpoint match (restoring a checkpoint rolls the
    resident cache back, so a live whole prefix of the same length is preferred),
    then by avoiding slots holding a top-class resident conversation
-   (`keeps_for_top`), then largest fitting `n_ctx`, then lowest slot `id`.
+   (`keeps_for_top`), then smallest fitting `n_ctx`, then lowest slot `id`.
    Undersized idle slots are left untouched so their published `epoch` and
    resident cache stay fixed.
 2. When no fitting idle slot matches, the server picks among fitting

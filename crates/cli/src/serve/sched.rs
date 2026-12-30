@@ -444,7 +444,7 @@ fn check_pin(slots: &[SlotInfo<'_>], pin: SlotPin, prompt_len: usize) -> SlotCho
 }
 
 /// Ordering tuple for [`select_unpinned_whole_prefix`]:
-/// `(reusable_tokens, whole_resident, not_reserved_for_top, larger_n_ctx, lower_slot_id)`.
+/// `(reusable_tokens, whole_resident, not_reserved_for_top, smaller_n_ctx, lower_slot_id)`.
 type WholePrefixRank = (usize, bool, bool, Reverse<usize>, Reverse<usize>);
 
 /// Selects which idle slot runs an unpinned request under `full_resident_prefix` reuse
@@ -456,7 +456,7 @@ type WholePrefixRank = (usize, bool, bool, Reverse<usize>, Reverse<usize>);
 /// (checkpoint reuse: the engine restores the checkpointed prefix and prefills only the rest,
 /// so at least one prompt token must remain to evaluate). The longest reusable prefix wins,
 /// breaking equal-token ties in favor of a whole-resident match (so a longer cache in another
-/// slot is not rolled back unnecessarily), then non-reserved-class slots, larger fitting
+/// slot is not rolled back unnecessarily), then non-reserved-class slots, smaller fitting
 /// `n_ctx`, and lower slot id. An undersized idle slot's resident cache is left untouched so
 /// its idle epoch invariant holds; [`free_slots`] picks the smallest fitting idle slot
 /// instead. `n_predict` carries the client's explicit token limit (`None` when omitted,

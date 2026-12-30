@@ -2711,5 +2711,161 @@ fn unpinned_placement_prefers_checkpoints_over_empty_and_whole_prefix_over_check
         Some(1),
         "no checkpoint or resident match falls through to the smallest fitting free slot"
     );
+
+    // Equal-length matches break ties toward the smaller fitting `n_ctx` (preserving larger
+    // slots for deeper conversations), and `n <= ckpt_lcp` matches at exact equality.
+    let ckpt20 = tokens(20, 1);
+    let exact_ckpt_vs_smaller_empty = [
+        SlotInfo {
+            id: 0,
+            n_ctx: 256,
+            prompt_tokens: &diverged,
+            latest_checkpoint_tokens: &ckpt20,
+            checkpoint_lengths: &[20],
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 128,
+            ..SlotInfo::default()
+        },
+    ];
+    assert_eq!(
+        select_unpinned_whole_prefix(
+            &exact_ckpt_vs_smaller_empty,
+            &tokens(25, 1),
+            Some(16),
+            HEADROOM,
+            &no_classes(),
+            0,
+        ),
+        Some(0),
+        "checkpoint length equal to ckpt_lcp (20 == 20) matches and beats an empty smaller slot"
+    );
+    let tie_n_ctx = [
+        SlotInfo {
+            id: 0,
+            n_ctx: 256,
+            prompt_tokens: &diverged,
+            latest_checkpoint_tokens: &ckpt20,
+            checkpoint_lengths: &[20],
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 128,
+            prompt_tokens: &diverged,
+            latest_checkpoint_tokens: &ckpt20,
+            checkpoint_lengths: &[20],
+            ..SlotInfo::default()
+        },
+    ];
+    assert_eq!(
+        select_unpinned_whole_prefix(
+            &tie_n_ctx,
+            &tokens(25, 1),
+            Some(16),
+            HEADROOM,
+            &no_classes(),
+            0,
+        ),
+        Some(1),
+        "equal checkpoint matches pick the smaller fitting n_ctx"
+    );
+
+    // Strict `max_reuse = prompt.len() - 1` caps BOTH `ckpt_lcp` and `whole_resident`:
+    // 1. Against a 40-token prompt (`max_reuse = 39`), a `[20, 40]` checkpointed slot can only
+    //    reuse `20`, so a sibling slot holding a `30`-token whole-resident prefix wins (`30 > 20`).
+    let resident30 = tokens(30, 1);
+    let cap_ckpt_slots = [
+        SlotInfo {
+            id: 0,
+            n_ctx: 256,
+            prompt_tokens: &diverged,
+            latest_checkpoint_tokens: &checkpointed,
+            checkpoint_lengths: &[20, 40],
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 256,
+            prompt_tokens: &resident30,
+            ..SlotInfo::default()
+        },
+    ];
+    assert_eq!(
+        select_unpinned_whole_prefix(
+            &cap_ckpt_slots,
+            &equal_prompt,
+            Some(16),
+            HEADROOM,
+            &no_classes(),
+            0,
+        ),
+        Some(1),
+        "40-token checkpoint exceeds max_reuse=39 so 30-token whole-resident slot 1 beats 20-token fallback"
+    );
+    // 2. Against that same 40-token prompt, a 40-token whole-resident slot without checkpoints
+    //    cannot reuse all 40 tokens (`0` reusable), so a 20-token checkpointed slot wins.
+    let cap_whole_slots = [
+        SlotInfo {
+            id: 0,
+            n_ctx: 256,
+            prompt_tokens: &checkpointed,
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 256,
+            prompt_tokens: &diverged,
+            latest_checkpoint_tokens: &ckpt20,
+            checkpoint_lengths: &[20],
+            ..SlotInfo::default()
+        },
+    ];
+    assert_eq!(
+        select_unpinned_whole_prefix(
+            &cap_whole_slots,
+            &equal_prompt,
+            Some(16),
+            HEADROOM,
+            &no_classes(),
+            0,
+        ),
+        Some(1),
+        "an identical 40-token whole-resident slot has 0 strict reuse, losing to a 20-token checkpoint"
+    );
+
+    // `holds_cached_tokens` counts checkpoint-only slots (e.g. after `cache_dirty` cleared
+    // `prompt_tokens` while keeping prefill checkpoints): `free_slots` picks a truly empty slot
+    // even when the empty slot was used more recently.
+    let ckpt_only_vs_empty = [
+        SlotInfo {
+            id: 0,
+            n_ctx: 256,
+            t_last_used: 1,
+            latest_checkpoint_tokens: &ckpt20,
+            checkpoint_lengths: &[20],
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 256,
+            t_last_used: 9,
+            ..SlotInfo::default()
+        },
+    ];
+    assert_eq!(
+        select_unpinned_whole_prefix(
+            &ckpt_only_vs_empty,
+            &foreign,
+            Some(16),
+            HEADROOM,
+            &no_classes(),
+            0,
+        ),
+        Some(1),
+        "free_slots must prefer truly empty slot 1 over checkpoint-bearing slot 0"
+    );
     Ok(())
 }

@@ -12475,6 +12475,187 @@ fn fake_engine_checkpoint_ring_mirrors_the_slot_rules() -> TestResult {
         reused[1] > 0,
         "edited turn must reuse slot 0's intermediate checkpoint, got {reused:?}"
     );
+
+    // Dirty-cache finish (`drop_cache_on_finish`) drops whole-resident tokens while keeping
+    // prefill checkpoints intact (matching `ModelSlot`'s `cache_dirty`), and with checkpoints
+    // disabled an identical repeated prompt re-prefills from zero (`reused == 0`).
+    let (mut dirty_engine, dirty_log) = FakeEngine::new(vec!["a", "b"], Duration::ZERO, 1)?;
+    dirty_engine.set_prefill(2, Duration::ZERO);
+    dirty_engine.set_checkpoints(4, 0);
+    dirty_log.drop_cache_on_finish(true);
+    run_fake_turn(&mut dirty_engine, &turn1, 2)?;
+    run_fake_turn(&mut dirty_engine, &turn2, 2)?;
+    assert_eq!(
+        dirty_log.reused(),
+        vec![0, 8],
+        "dirty-cache finish keeps valid prefill checkpoints on FakeEngine just as on ModelSlot"
+    );
+
+    let (mut strict_engine, strict_log) = FakeEngine::new(vec!["a"], Duration::ZERO, 1)?;
+    run_fake_turn(&mut strict_engine, &turn1, 1)?;
+    run_fake_turn(&mut strict_engine, &turn1, 1)?;
+    assert_eq!(
+        strict_log.reused(),
+        vec![0, 0],
+        "an identical prompt equal to committed tokens reuses 0 even when checkpoints are disabled"
+    );
+    Ok(())
+}
+
+#[test]
+fn slot_checkpoint_ring_enforces_prompt_end_capture_cleanup_strict_identical_prompt_and_cold_fallback()
+-> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let cancel = AtomicBool::new(false);
+
+    // 1. Prompt-end capture (`is_last_chunk`) on a single-chunk (< 32-token) prompt: no
+    //    intermediate chunk boundary runs, yet Turn 2 diverging right after the 20-token prompt
+    //    restores the 20-token prompt-end checkpoint.
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+        ctx_checkpoints: 8,
+        checkpoint_min_step: 16,
+    };
+    let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+    let short_prefix: Vec<u32> = (0..20u32).map(|i| 80 + (i % 7)).collect();
+    let (out_short1, _) = run_collect(&mut slot, &short_prefix, 4)?;
+    assert_eq!(out_short1.timings.cache_n, 0);
+    assert_eq!(slot.slot_infos()[0].checkpoint_lengths, &[20]);
+    let mut short_branch = short_prefix.clone();
+    short_branch.extend_from_slice(&[205, 206]);
+    let (out_short2, _) = run_collect(&mut slot, &short_branch, 3)?;
+    assert_eq!(
+        out_short2.timings.cache_n, 20,
+        "single-chunk prompt-end checkpoint must be captured and restored"
+    );
+
+    // 2. Restoring an intermediate checkpoint truncates higher ring entries (`truncate_to(n)`),
+    //    and a non-matching prompt resets and clears the ring (`checkpoints.clear()`).
+    let long_prefix: Vec<u32> = (0..48u32).map(|i| 97 + (i % 6)).collect();
+    let mut t1 = long_prefix.clone();
+    t1.extend_from_slice(&[201, 202]); // 50 tokens -> checkpoints [32, 50]
+    let _ = run_collect(&mut slot, &t1, 3)?;
+    assert_eq!(slot.slot_infos()[0].checkpoint_lengths, &[32, 50]);
+
+    let mut t2 = long_prefix[..32].to_vec();
+    t2.extend_from_slice(&[203, 204]); // 34 tokens -> restores 32, truncates 50, captures 34
+    let (out_t2, _) = run_collect(&mut slot, &t2, 2)?;
+    assert_eq!(out_t2.timings.cache_n, 32);
+    assert_eq!(
+        slot.slot_infos()[0].checkpoint_lengths,
+        &[32, 34],
+        "restoring 32 must truncate stale 50-token checkpoint from the ring"
+    );
+
+    // Sending a prompt that starts with `t1` (`50` tokens + `209`) now only reuses `32` (never
+    // the truncated `50`).
+    let mut t1_extended = t1.clone();
+    t1_extended.push(209);
+    let (out_t1_ext, _) = run_collect(&mut slot, &t1_extended, 2)?;
+    assert_eq!(out_t1_ext.timings.cache_n, 32);
+
+    // Unrelated prompt resets and clears old checkpoints completely.
+    let unrelated = vec![180u32, 181, 182];
+    let (out_unrel, _) = run_collect(&mut slot, &unrelated, 2)?;
+    assert_eq!(out_unrel.timings.cache_n, 0);
+    assert_eq!(
+        slot.slot_infos()[0].checkpoint_lengths,
+        &[3],
+        "reset path must clear previous conversation checkpoints"
+    );
+
+    // 3. Unfinished `retire` drops checkpoints captured during partial prefill.
+    let seq = slot.admit(greedy_request(&t1, 3), None)?.seq;
+    let (st, _) = slot.step_prefill(seq, &cancel, &mut |_| {})?;
+    assert_eq!(st, StepStatus::Running);
+    assert_eq!(slot.slot_infos()[0].checkpoint_lengths, &[32]);
+    assert!(slot.retire(seq).is_err());
+    assert!(
+        slot.slot_infos()[0].checkpoint_lengths.is_empty(),
+        "unfinished retirement must clear checkpoints"
+    );
+
+    // 4. `move_conversation` clears the vacated source slot's checkpoint ring while carrying the
+    //    active conversation's checkpoints to the larger destination slot.
+    let crate::engine::LoadedEngine {
+        tokenizer: move_tok,
+        engine: move_eng,
+        ..
+    } = load_engine(
+        &shard,
+        EngineLoadOptions {
+            threads: 2,
+            max_seq_len: 64,
+            kv_precision: Some(KvPrecision::F32),
+            gpu_vram_bytes: 0,
+            fpga_cfg: None,
+            use_speculative: false,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+        },
+    )?;
+    let move_vocab = move_eng.vocab_size();
+    let mut move_slot = ModelSlot::with_slot_contexts(
+        move_eng,
+        settings,
+        Arc::new(move_tok),
+        move_vocab,
+        Vec::new(),
+        &[32, 64],
+    )?;
+    move_slot.admit_at(0, greedy_request(&short_prefix, 8), 0, 1)?;
+    move_slot.step_prefill(0, &cancel, &mut |_| {})?;
+    assert_eq!(move_slot.slot_infos()[0].checkpoint_lengths, &[20]);
+    let moved = move_slot.move_conversation(0, 1)?;
+    assert_eq!(moved.seq, 1);
+    assert!(
+        move_slot.slot_infos()[0].checkpoint_lengths.is_empty(),
+        "vacated source slot must clear its checkpoint ring"
+    );
+    assert_eq!(
+        move_slot.slot_infos()[1].checkpoint_lengths,
+        &[20],
+        "migrated destination slot keeps the conversation's checkpoint ring"
+    );
+
+    // 5. With `--ctx-checkpoints 0`, re-sending a prompt identical to `committed_tokens`
+    //    re-prefills from zero (`cache_n == 0`) because whole-resident reuse requires at least one
+    //    remaining prompt token (`committed_tokens.len() < prompt.len()`).
+    let no_ckpt_settings = SlotSettings {
+        ctx_checkpoints: 0,
+        ..settings
+    };
+    let mut no_ckpt_slot = qwen4_slot(&shard, no_ckpt_settings, &[], 1)?;
+    let _ = run_collect(&mut no_ckpt_slot, &short_prefix, 3)?;
+    let resident_exact = no_ckpt_slot
+        .committed_tokens(0)
+        .ok_or("missing committed tokens")?
+        .to_vec();
+    let (out_identical, _) = run_collect(&mut no_ckpt_slot, &resident_exact, 2)?;
+    assert_eq!(
+        out_identical.timings.cache_n, 0,
+        "an identical prompt equal to committed_tokens must re-prefill from zero when checkpoints are off"
+    );
+
+    // 6. If a checkpoint restore fails (e.g. engine state was reset behind the ring, making the
+    //    entry stale), `ModelSlot` falls back cleanly to a cold prefill (`cache_n == 0`) matching
+    //    a fresh cold slot rather than failing the request.
+    let mut fallback_slot = qwen4_slot(&shard, settings, &[], 1)?;
+    let _ = run_collect(&mut fallback_slot, &short_prefix, 2)?;
+    assert_eq!(fallback_slot.slot_infos()[0].checkpoint_lengths, &[20]);
+    fallback_slot.reset_bound_engine_for_test(0)?;
+    let (out_fb, text_fb) = run_collect(&mut fallback_slot, &short_branch, 3)?;
+    assert_eq!(
+        out_fb.timings.cache_n, 0,
+        "stale checkpoint restore must fall back to cold prefill instead of failing the request"
+    );
+    let mut cold_ref = qwen4_slot(&shard, no_ckpt_settings, &[], 1)?;
+    let (_, cold_ref_text) = run_collect(&mut cold_ref, &short_branch, 3)?;
+    assert_eq!(text_fb, cold_ref_text);
     Ok(())
 }
 

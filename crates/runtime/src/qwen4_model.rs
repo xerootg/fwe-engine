@@ -4673,6 +4673,12 @@ impl ModelRunner for Qwen4Runner {
         if self.seq.cache().cache_id != checkpoint.cache_id {
             return Err(Qwen4RunnerError::SnapshotCacheMismatch);
         }
+        let hc_dim = self.dims.hc_dim;
+        if let Some(saved) = &checkpoint.last_trunk_hidden
+            && saved.len() != hc_dim
+        {
+            return Err(Qwen4RunnerError::Cache(CacheError::InvalidSnapshot));
+        }
         self.seq.cache_mut().restore_checkpoint_state(
             checkpoint.seq_len,
             &checkpoint.linear_states,
@@ -4684,11 +4690,7 @@ impl ModelRunner for Qwen4Runner {
         self.projected_logit_cols = 0;
         self.accel_gdn_snap_seq = None;
         self.seq.draft_mut().clear();
-        let hc_dim = self.dims.hc_dim;
         if let Some(saved) = &checkpoint.last_trunk_hidden {
-            if saved.len() != hc_dim {
-                return Err(Qwen4RunnerError::Cache(CacheError::InvalidSnapshot));
-            }
             self.seq.trunk_mut().buffer_mut()[..hc_dim].copy_from_slice(saved);
             self.seq.trunk_mut().set_valid(checkpoint.seq_len - 1, 1);
         } else {
@@ -4979,6 +4981,8 @@ mod tests {
         fail_on_lm_head: bool,
         reverse_qsa_columns: bool,
         lm_head_calls: usize,
+        pub(super) accel_state: bool,
+        pub(super) accel_qsa: bool,
     }
 
     impl SyntheticQwen4Weights {
@@ -5006,6 +5010,8 @@ mod tests {
                 fail_on_lm_head: false,
                 reverse_qsa_columns: false,
                 lm_head_calls: 0,
+                accel_state: false,
+                accel_qsa: false,
             }
         }
 
@@ -5024,11 +5030,11 @@ mod tests {
 
     impl Qwen4WeightProvider for SyntheticQwen4Weights {
         fn has_accel_state(&self) -> bool {
-            false
+            self.accel_state
         }
 
         fn qsa_on_accel(&self, _layer: usize, _is_mtp: bool) -> bool {
-            false
+            self.accel_qsa
         }
 
         fn try_host_qsa_indexer_scores(
@@ -8252,6 +8258,66 @@ mod checkpoint_tests {
         let _ = runner.forward_columns(&mut weights, &[4, 5])?;
         runner.restore_checkpoint(&mut weights, &checkpoint)?;
         assert_eq!(runner.trunk_position(), 1);
+
+        // Accelerated state (either `has_accel_state` or `qsa_on_accel`) refuses both capture
+        // and restore.
+        weights.accel_state = true;
+        assert!(!runner.supports_checkpoints(&weights));
+        assert!(matches!(
+            runner.capture_checkpoint(&weights, None),
+            Err(Qwen4RunnerError::CheckpointUnsupported)
+        ));
+        assert!(matches!(
+            runner.restore_checkpoint(&mut weights, &checkpoint),
+            Err(Qwen4RunnerError::CheckpointUnsupported)
+        ));
+        weights.accel_state = false;
+        weights.accel_qsa = true;
+        assert!(!runner.supports_checkpoints(&weights));
+        assert!(matches!(
+            runner.capture_checkpoint(&weights, None),
+            Err(Qwen4RunnerError::CheckpointUnsupported)
+        ));
+        weights.accel_qsa = false;
+
+        // Restoring an earlier checkpoint and rewriting above it marks any higher checkpoint stale.
+        let _ = runner.forward_columns(&mut weights, &[6, 7, 8])?; // seq_len = 4
+        let ckpt4 = runner.capture_checkpoint(&weights, None)?;
+        let _ = runner.forward_columns(&mut weights, &[9, 10])?; // seq_len = 6
+        let ckpt6 = runner.capture_checkpoint(&weights, None)?;
+        runner.restore_checkpoint(&mut weights, &ckpt4)?; // rewind 6 -> 4
+        let _ = runner.forward_columns(&mut weights, &[11, 12])?; // rewrite 4 -> 6
+        assert!(matches!(
+            runner.restore_checkpoint(&mut weights, &ckpt6),
+            Err(Qwen4RunnerError::CheckpointStale)
+        ));
+
+        // Rewinding below a checkpoint via `restore_trunk` and rewriting also marks it stale.
+        let mut snap = runner.allocate_trunk_snapshot()?;
+        runner.forward_verify_batch(&mut weights, &[13, 14, 15], &mut snap)?; // snap = 7, seq = 9
+        let ckpt9 = runner.capture_checkpoint(&weights, None)?;
+        runner.restore_trunk(&mut weights, &snap)?; // rewind 9 -> 7
+        let _ = runner.forward_columns(&mut weights, &[16, 17])?; // rewrite 7 -> 9
+        assert!(matches!(
+            runner.restore_checkpoint(&mut weights, &ckpt9),
+            Err(Qwen4RunnerError::CheckpointStale)
+        ));
+
+        // Rewinding MTP via `rollback_mtp_to` without moving trunk and re-advancing MTP marks a
+        // checkpoint captured over those discarded MTP rows stale.
+        runner.reset(&mut weights)?;
+        let _ = runner.forward_prefill_chunk(&mut weights, &[1, 2, 3, 4], true)?;
+        for j in 0..3usize {
+            runner.sync_mtp_kv_from_trunk_col(&mut weights, (j + 2) as u32, j, j as u32)?;
+        }
+        let ckpt_mtp3 = runner.capture_checkpoint(&weights, Some(3))?;
+        runner.rollback_mtp_to(&mut weights, 1)?;
+        runner.sync_mtp_kv_from_trunk_col(&mut weights, 11, 1, 1)?;
+        runner.sync_mtp_kv_from_trunk_col(&mut weights, 12, 2, 2)?;
+        assert!(matches!(
+            runner.restore_checkpoint(&mut weights, &ckpt_mtp3),
+            Err(Qwen4RunnerError::CheckpointStale)
+        ));
         Ok(())
     }
 }

@@ -49,22 +49,52 @@ fn ring_evicts_oldest_at_capacity_and_keeps_ascending_order() -> TestResult {
 
 #[test]
 fn same_task_entries_survive_spacing_compaction_but_strangers_compact() -> TestResult {
-    // Same-task entries closer than `min_step` are all kept.
+    // Same-task entries crowded far below the incoming count (`10 + 8 < 100`, `10 + 8 > 12`,
+    // `idx != 0`) survive solely via `cur.task_id == task_id`.
     let mut ring = SeqCheckpointRing::<()>::new(8);
-    for n in [8usize, 12, 16, 20] {
+    for n in [8usize, 10, 12, 100] {
         insert_at(&mut ring, n, 7, 8);
     }
-    assert_eq!(ring.lengths(), &[8, 12, 16, 20]);
+    assert_eq!(ring.lengths(), &[8, 10, 12, 100]);
 
-    // A different task's checkpoint compacts the crowded strangers below it to `min_step`
-    // spacing: walking newest to oldest with `next` starting at the incoming count, 12 keeps
-    // (12 + 8 <= 100), 10 drops (crowded under 12), 8 keeps (oldest).
+    // A different task's checkpoint compacts those same crowded strangers to `min_step` spacing:
+    // walking newest to oldest with `next` starting at 100, 12 keeps (`12 + 8 <= 100`), 10 drops
+    // (`10 + 8 > 12` and `10 + 8 < 100`), and 8 keeps (oldest).
     let mut ring = SeqCheckpointRing::<()>::new(8);
     for n in [8usize, 10, 12] {
         insert_at(&mut ring, n, 1, 8);
     }
     insert_at(&mut ring, 100, 2, 8);
     assert_eq!(ring.lengths(), &[8, 12, 100]);
+
+    // Exact near-incoming boundary (`cur.token_count + min_step == token_count`): 12 sits
+    // crowded under 16 (`12 + 8 > 16`) for a stranger task, yet `12 + 8 == 20` keeps 12.
+    let mut near_boundary = SeqCheckpointRing::<()>::new(8);
+    for n in [4usize, 12, 16] {
+        insert_at(&mut near_boundary, n, 1, 8);
+    }
+    insert_at(&mut near_boundary, 20, 2, 8);
+    assert_eq!(near_boundary.lengths(), &[4, 12, 16, 20]);
+
+    // Exact inter-entry spacing boundary (`cur.token_count + min_step == next`): 12 sits well
+    // below incoming 100 (`12 + 8 < 100`) for a stranger task, and `12 + 8 == 20 == next` keeps 12.
+    let mut step_boundary = SeqCheckpointRing::<()>::new(8);
+    for n in [4usize, 12, 20] {
+        insert_at(&mut step_boundary, n, 1, 8);
+    }
+    insert_at(&mut step_boundary, 100, 2, 8);
+    assert_eq!(step_boundary.lengths(), &[4, 12, 20, 100]);
+
+    // Re-inserting at an existing `token_count` supersedes the older entry in place without
+    // duplicating the boundary.
+    let mut supersede = SeqCheckpointRing::<u32>::new(4);
+    supersede.insert(10, &tokens(10), 1, 0, 11);
+    supersede.insert(10, &tokens(10), 2, 0, 22);
+    assert_eq!(supersede.lengths(), &[10]);
+    assert_eq!(
+        supersede.best_for_prompt(&tokens(11)).map(|e| *e.payload()),
+        Some(22)
+    );
     Ok(())
 }
 

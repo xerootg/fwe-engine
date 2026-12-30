@@ -673,6 +673,7 @@ impl HybridLayerCache {
         if gdn_idx != gdn_layers.len() {
             return Err(CacheError::InvalidSnapshot);
         }
+        self.poisoned = true;
         let mut gdn_idx = 0usize;
         for slot in &mut self.layers {
             match slot {
@@ -697,6 +698,7 @@ impl HybridLayerCache {
         }
         self.generation = self.generation.wrapping_add(1);
         self.pass_seq = self.pass_seq.wrapping_add(1);
+        self.poisoned = false;
         Ok(())
     }
 
@@ -795,6 +797,7 @@ impl HybridLayerCache {
         self.trunk_epochs.record_rewind(snap.trunk_position);
         self.generation = self.generation.wrapping_add(1);
         self.pass_seq = self.pass_seq.wrapping_add(1);
+        self.poisoned = false;
         Ok(())
     }
 
@@ -1036,6 +1039,19 @@ impl std::error::Error for CacheError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hybrid_cache_allocates_qwen3_8_27b_safely_on_heap() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let model = ModelConfig::qwen3_8_27b()?;
+        let mut cache = HybridLayerCache::new_boxed(&model, 256, KvPrecision::Q8_0)?;
+        assert_eq!(cache.num_layers(), 64);
+        assert_eq!(cache.trunk_position(), 0);
+        assert_eq!(cache.mtp_seq_len(), Some(0));
+        assert!(!cache.is_poisoned());
+        cache.reset();
+        Ok(())
+    }
 
     #[test]
     fn prefix_epoch_runs_track_rewrites_per_range() -> Result<(), Box<dyn std::error::Error>> {

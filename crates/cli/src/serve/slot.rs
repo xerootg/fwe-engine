@@ -620,6 +620,14 @@ impl ModelSlot {
     pub(super) fn decode_batch_widths(&self) -> &[usize] {
         &self.decode_batch_widths
     }
+
+    /// Resets conversation `seq`'s bound engine state directly in tests (leaving its ring intact)
+    /// to exercise cold-prefill fallback when a checkpoint restore encounters stale epochs.
+    #[cfg(test)]
+    pub(super) fn reset_bound_engine_for_test(&mut self, seq: SeqId) -> Result<(), String> {
+        self.engine.bind_conversation(seq)?;
+        self.engine.reset()
+    }
 }
 
 impl SlotEngine for ModelSlot {
@@ -1428,25 +1436,43 @@ impl StepContext<'_> {
             // Capture the exact end of the reused resident turn before the new turn's tokens
             // are appended, so a later divergent turn can restore here.
             if checkpoints_enabled && conv.checkpoints.last_token_count() != Some(n) {
-                let payload = engine.capture_checkpoint(Some(conv.last_h_col))?;
-                conv.checkpoints.insert(
-                    n,
-                    &conv.committed_tokens,
-                    conv.last_admitted,
-                    self.settings.checkpoint_min_step,
-                    payload,
-                );
+                match engine.capture_checkpoint(Some(conv.last_h_col)) {
+                    Ok(payload) => conv.checkpoints.insert(
+                        n,
+                        &conv.committed_tokens,
+                        conv.last_admitted,
+                        self.settings.checkpoint_min_step,
+                        payload,
+                    ),
+                    Err(err) => {
+                        eprintln!("sequence checkpoint capture at {n} skipped: {err}");
+                    }
+                }
             }
             n
         } else if let Some(entry) = conv.checkpoints.best_for_prompt(prompt) {
             let n = entry.token_count();
-            engine.restore_checkpoint(entry.payload())?;
-            conv.committed_tokens.clear();
-            conv.committed_tokens.extend_from_slice(entry.tokens());
-            conv.last_h_col = 0;
-            conv.last_h_pos = u32::try_from(n - 1).map_err(|_| "position overflow".to_owned())?;
-            conv.checkpoints.truncate_to(n);
-            n
+            match engine.restore_checkpoint(entry.payload()) {
+                Ok(()) => {
+                    let restored_tokens = entry.tokens().to_vec();
+                    conv.committed_tokens.clear();
+                    conv.committed_tokens.extend_from_slice(&restored_tokens);
+                    conv.last_h_col = 0;
+                    conv.last_h_pos =
+                        u32::try_from(n - 1).map_err(|_| "position overflow".to_owned())?;
+                    conv.checkpoints.truncate_to(n);
+                    n
+                }
+                Err(err) => {
+                    eprintln!(
+                        "sequence checkpoint restore at {n} failed, falling back to cold prefill: {err}"
+                    );
+                    engine.reset()?;
+                    conv.committed_tokens.clear();
+                    conv.checkpoints.clear();
+                    0
+                }
+            }
         } else {
             engine.reset()?;
             conv.committed_tokens.clear();
@@ -1528,14 +1554,18 @@ impl StepContext<'_> {
                         .should_capture_intermediate(n, self.settings.checkpoint_min_step)
                 };
                 if capture {
-                    let payload = engine.capture_checkpoint(Some(conv.last_h_col))?;
-                    conv.checkpoints.insert(
-                        n,
-                        &conv.committed_tokens,
-                        conv.last_admitted,
-                        self.settings.checkpoint_min_step,
-                        payload,
-                    );
+                    match engine.capture_checkpoint(Some(conv.last_h_col)) {
+                        Ok(payload) => conv.checkpoints.insert(
+                            n,
+                            &conv.committed_tokens,
+                            conv.last_admitted,
+                            self.settings.checkpoint_min_step,
+                            payload,
+                        ),
+                        Err(err) => {
+                            eprintln!("sequence checkpoint capture at {n} skipped: {err}");
+                        }
+                    }
                 }
             }
             if !is_last_chunk {
