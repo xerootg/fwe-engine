@@ -71,6 +71,11 @@ pub(crate) trait LoadedModel<W: ?Sized> {
     fn set_model_profile_enabled(&mut self, enabled: bool);
     fn reset_model_profile(&mut self);
 
+    /// Realized post-load device and tensor-split fingerprint (CUDA device target, allocated
+    /// VRAM, offloaded KV/GDN/QSA layer counts, and FPGA DDR4/layer split) so on-disk prompt
+    /// caches detect hardware swaps or VRAM-fallback splits even under identical CLI flags.
+    fn realized_placement_fingerprint(&self) -> String;
+
     fn format_load_summary(&self, load_secs: f64, kv_precision: KvPrecision, extra: &str)
     -> String;
     fn format_accel_summary(&self) -> Option<String>;
@@ -387,6 +392,9 @@ pub(crate) trait EngineHandle {
     /// Returns the recorded projection call trace when supported and enabled.
     fn call_trace(&self) -> Option<&CallTrace>;
 
+    /// Realized post-load device and tensor-split fingerprint for on-disk prompt-cache keys.
+    fn realized_placement_fingerprint(&self) -> String;
+
     fn format_load_summary(&self, load_secs: f64, kv_precision: KvPrecision, extra: &str)
     -> String;
     fn format_prefill_profile(&self, prompt_tokens: usize, prefill_secs: f64) -> Option<String>;
@@ -671,6 +679,10 @@ where
 
     fn call_trace(&self) -> Option<&CallTrace> {
         self.model.call_trace()
+    }
+
+    fn realized_placement_fingerprint(&self) -> String {
+        self.model.realized_placement_fingerprint()
     }
 
     fn format_load_summary(
@@ -1239,6 +1251,20 @@ impl LoadedModel<dyn Qwen35Weights> for GgufCpuModel {
         self.reset_profile();
     }
 
+    fn realized_placement_fingerprint(&self) -> String {
+        format!(
+            "avx2={},cuda_target={:?},cuda_vram={},cuda_kv={},cuda_gdn={},fpga_ddr4={},fpga_matrices={},fpga_tiles={:?}",
+            self.avx2_enabled(),
+            self.cuda_target(),
+            self.cuda_vram_allocated_bytes(),
+            self.cuda_kv_layers(),
+            self.cuda_gdn_layers(),
+            self.fpga_ddr4_used_bytes(),
+            self.fpga_split_matrices(),
+            self.fpga_prefill_tiles(),
+        )
+    }
+
     fn format_load_summary(
         &self,
         load_secs: f64,
@@ -1430,6 +1456,31 @@ impl LoadedModel<dyn Qwen4WeightProvider> for Qwen4GgufModel {
 
     fn reset_model_profile(&mut self) {
         self.reset_moe_stats();
+    }
+
+    fn realized_placement_fingerprint(&self) -> String {
+        let fpga = self.fpga_split().map_or_else(
+            || "none".to_owned(),
+            |f| {
+                format!(
+                    "{}:{}:{}:{}",
+                    f.ddr4_used_bytes(),
+                    f.placed_layers(),
+                    f.rows(),
+                    f.max_k(),
+                )
+            },
+        );
+        format!(
+            "avx2={},cuda_target={:?},cuda_vram={},cuda_gdn={},cuda_qsa_kv={}+{},cuda_qsa_idx={},fpga={fpga}",
+            self.avx2_enabled(),
+            self.cuda_target(),
+            self.cuda_vram_allocated_bytes(),
+            self.cuda_gdn_layers(),
+            self.cuda_qsa_kv_layers(),
+            usize::from(self.cuda_mtp_qsa_active()),
+            self.cuda_qsa_idx_layers(),
+        )
     }
 
     fn format_load_summary(
@@ -1887,6 +1938,10 @@ impl LoadedModel<dyn Glm5WeightProvider> for Glm5GgufModel {
         self.reset_profile();
     }
 
+    fn realized_placement_fingerprint(&self) -> String {
+        "cpu".to_owned()
+    }
+
     fn format_load_summary(
         &self,
         load_secs: f64,
@@ -2340,6 +2395,10 @@ pub(crate) mod tests {
 
         fn set_model_profile_enabled(&mut self, _enabled: bool) {}
         fn reset_model_profile(&mut self) {}
+
+        fn realized_placement_fingerprint(&self) -> String {
+            self.0.realized_placement_fingerprint()
+        }
 
         fn format_load_summary(
             &self,

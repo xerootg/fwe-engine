@@ -2075,6 +2075,11 @@ impl GgufCpuModel {
     }
 
     #[must_use]
+    pub fn cuda_target(&self) -> Option<&fwe_backend_cuda::nvrtc::CudaTarget> {
+        self.cuda.as_ref().map(CudaBackend::target)
+    }
+
+    #[must_use]
     pub fn cuda_vram_allocated_bytes(&self) -> u64 {
         self.cuda
             .as_ref()

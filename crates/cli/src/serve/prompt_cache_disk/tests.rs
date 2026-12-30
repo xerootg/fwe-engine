@@ -140,8 +140,10 @@ fn index_deletes_invalid_files_and_keeps_unrelated_ones() -> Result<(), Box<dyn 
             .chain(4_u32.to_le_bytes())
             .collect::<Vec<u8>>(),
     )?;
-    // A valid-header file at sequence `u64::MAX` (`pc-ffffffffffffffff.bin`), which
-    // cannot advance `seq_next` without overflowing `u64` and must be rejected cleanly.
+    // Valid-header files above the `MAX_ENTRY_SEQ` (`2^63 - 1`) sequence ceiling — both
+    // `u64::MAX` (`pc-ffffffffffffffff.bin`) and `u64::MAX - 1` (`pc-fffffffffffffffe.bin`)
+    // — must be deleted on startup so they can neither overflow `seq_next` nor exhaust
+    // future writes across restarts.
     let max_seq_path = {
         let mut writer =
             EntryFileWriter::create(dir.path(), u64::MAX, "model-key", &[11, 12], 8, &[])?;
@@ -149,6 +151,14 @@ fn index_deletes_invalid_files_and_keeps_unrelated_ones() -> Result<(), Box<dyn 
         writer.finish_body()?;
         writer.publish()?;
         entry_name(dir.path(), u64::MAX, ".bin")
+    };
+    let penult_seq_path = {
+        let mut writer =
+            EntryFileWriter::create(dir.path(), u64::MAX - 1, "model-key", &[13, 14], 8, &[])?;
+        writer.write_blob(&[0_u8; 8])?;
+        writer.finish_body()?;
+        writer.publish()?;
+        entry_name(dir.path(), u64::MAX - 1, ".bin")
     };
     // A file written with another cache key (by hand, so no other cache may open here).
     let other = {
@@ -180,12 +190,16 @@ fn index_deletes_invalid_files_and_keeps_unrelated_ones() -> Result<(), Box<dyn 
     assert_eq!(
         disk.seq_next(),
         2,
-        "overflowed u64::MAX file did not wrap seq_next"
+        "above-ceiling sequence files did not advance or stall seq_next"
     );
     assert!(!foreign.exists(), "the foreign-format file is deleted");
     assert!(
         !max_seq_path.exists(),
         "the u64::MAX sequence file is deleted"
+    );
+    assert!(
+        !penult_seq_path.exists(),
+        "the u64::MAX - 1 sequence file is deleted so writes never stall"
     );
     assert!(!other.exists(), "the other-key file is deleted");
     assert!(!truncated.exists(), "the truncated file is deleted");
@@ -197,7 +211,20 @@ fn index_deletes_invalid_files_and_keeps_unrelated_ones() -> Result<(), Box<dyn 
         dir.path().join("notes.txt").is_file(),
         "unrelated files stay"
     );
-    let _ = disk;
+    // Subsequent writes succeed normally after above-ceiling files were cleaned, and
+    // pushing `seq_next` past `MAX_ENTRY_SEQ` drops writes cleanly instead of wrapping.
+    disk.spill(payload(&[21, 22], 16, &[]));
+    disk.drain();
+    assert_eq!(disk.len(), 2);
+    disk.set_seq_next_for_test(MAX_ENTRY_SEQ + 1);
+    disk.spill(payload(&[31, 32], 16, &[]));
+    disk.drain();
+    assert!(disk.begin_stream(&[41, 42], 16, &[])?.is_none());
+    assert_eq!(
+        disk.len(),
+        2,
+        "exhausted sequence space refuses new writes rather than wrapping"
+    );
     Ok(())
 }
 
@@ -1099,7 +1126,7 @@ fn checkpoint_cap_strict_prefix_floor_boundaries_and_writer_queue_bounds_hold()
                         *n += 1;
                         *n
                     };
-                    if nth <= 3 {
+                    if nth <= 18 {
                         let _ = entered_tx.send(());
                         let _ = release_rx
                             .lock()
@@ -1116,20 +1143,24 @@ fn checkpoint_cap_strict_prefix_floor_boundaries_and_writer_queue_bounds_hold()
         .ok_or("locked")?,
     );
 
-    // (a) In-flight write `[1, 2]` superseded by `erase_prefixes(&[1, 2, 3])` while paused:
-    q_disk.spill(payload(&[1, 2], 32, &[]));
-    entered_rx.recv_timeout(Duration::from_secs(5))?;
-    q_disk.erase_prefixes(&[1, 2, 3]);
-    release_tx.send(())?;
-    q_disk.drain();
-    assert_eq!(
-        q_disk.len(),
-        0,
-        "in-flight background write superseded by erase_prefixes must be unlinked and dropped"
-    );
+    // (a) In-flight writes (`nth == 1..=16`) superseded by `erase_prefixes` while paused:
+    //     `remove_seq` runs before `in_flight.clear()` wakes `drain()`, so `len() == 0`
+    //     holds immediately after `drain()` on every iteration.
+    for round in 0..16_u32 {
+        q_disk.spill(payload(&[100 + round, 2], 32, &[]));
+        entered_rx.recv_timeout(Duration::from_secs(5))?;
+        q_disk.erase_prefixes(&[100 + round, 2, 3]);
+        release_tx.send(())?;
+        q_disk.drain();
+        assert_eq!(
+            q_disk.len(),
+            0,
+            "round {round}: in-flight background write superseded by erase_prefixes must be unlinked before drain() returns"
+        );
+    }
     assert!(disk_files(q_dir.path(), ".bin")?.is_empty());
 
-    // (b) `queue_max = 1`: while `[10]` is paused in-flight (`nth == 2`), `[20]` fills the
+    // (b) `queue_max = 1`: while `[10]` is paused in-flight (`nth == 17`), `[20]` fills the
     //     1-slot queue immediately, and `[30]` blocks until `[10]` is released.
     q_disk.spill(payload(&[10], 32, &[]));
     entered_rx.recv_timeout(Duration::from_secs(5))?;
@@ -1148,7 +1179,7 @@ fn checkpoint_cap_strict_prefix_floor_boundaries_and_writer_queue_bounds_hold()
         !third_returned.load(Ordering::Acquire),
         "third spill must block while queue_max == 1 is full"
     );
-    // Release `[10]` (`nth == 2`) and `[20]` (`nth == 3`); `[30]` (`nth == 4`) runs unpaused.
+    // Release `[10]` (`nth == 17`) and `[20]` (`nth == 18`); `[30]` (`nth == 19`) runs unpaused.
     release_tx.send(())?;
     entered_rx.recv_timeout(Duration::from_secs(5))?;
     release_tx.send(())?;

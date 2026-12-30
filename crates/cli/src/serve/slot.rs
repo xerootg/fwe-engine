@@ -1128,8 +1128,9 @@ fn restore_claimed_disk_entry(
                 engine.read_checkpoint(reader)
             })?;
             // Restored disk checkpoints predate the current admission (`last_admitted >= 1`),
-            // so `task_id = 0` and `min_step = 0` keep every serialized checkpoint intact on
-            // load while letting future turns compact them as prior-turn checkpoints.
+            // so `task_id = 0` marks them as prior-turn checkpoints that a subsequent turn's
+            // new captures can compact; serialized counts are already strictly ascending under
+            // one shared `task_id`, so `min_step = 0` keeps every entry up to `ring_cap`.
             ring.insert(k, &entry_tokens[..k], 0, 0, payload);
         }
         claimed.finish()?;

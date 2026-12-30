@@ -20,9 +20,10 @@ pub struct DirLock {
 
 impl DirLock {
     /// Takes the exclusive lock on `dir`, creating the directory (`0700` on Unix) and its
-    /// lock file (`0600` on Unix) when missing. Returns `Ok(None)` when another process
-    /// (or another open file in this process) already holds the lock, and `Err` for any
-    /// other I/O error.
+    /// lock file (`0600` on Unix) when missing, and tightening permissions on pre-existing
+    /// directories and `.lock` files once the lock is held. Returns `Ok(None)` when another
+    /// process (or another open file in this process) already holds the lock, and `Err` for
+    /// any other I/O error.
     pub fn try_acquire(dir: &Path) -> io::Result<Option<Self>> {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
@@ -43,6 +44,7 @@ impl DirLock {
         let file = options.open(&path)?;
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
             use std::os::unix::io::AsRawFd;
             // SAFETY: `flock` only reads its scalar arguments; the descriptor belongs to
             // the `File` moved into the returned lock for the lock's whole lifetime.
@@ -54,6 +56,8 @@ impl DirLock {
                     _ => Err(err),
                 };
             }
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         }
         #[cfg(not(unix))]
         {
@@ -181,8 +185,25 @@ mod tests {
             "a held lock refuses a second acquire in the same process"
         );
         drop(lock);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644))?;
+        }
         let third =
             DirLock::try_acquire(&cache_dir)?.ok_or("dropping the lock frees the directory")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&cache_dir)?.permissions().mode() & 0o777;
+            let lock_mode = std::fs::metadata(&lock_path)?.permissions().mode() & 0o777;
+            assert_eq!(
+                dir_mode, 0o700,
+                "pre-existing cache directory tightened to 0700"
+            );
+            assert_eq!(lock_mode, 0o600, "pre-existing lock file tightened to 0600");
+        }
         drop(third);
         Ok(())
     }

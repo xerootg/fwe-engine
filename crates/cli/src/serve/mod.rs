@@ -1423,23 +1423,19 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         },
     )?;
     let order_id = serve_order_id(compute_placement);
-    let arch_label = engine.arch_label();
-    let fpga_fingerprint = fpga_cfg
-        .as_ref()
-        .map(FpgaSplitConfig::placement_fingerprint);
-    let cache_key = disk_cache_compatibility_key(&DiskCacheKeyInputs {
-        arch_label,
-        model_weights: &model_weights,
-        order_id: order_id.as_deref(),
-        placement: compute_placement,
-        cpu_arch: std::env::consts::ARCH,
-        cpu_kernel: fwe_backend_cpu::active_cpu_kernel_label(),
-        gpu_vram_bytes,
-        accel_qsa: !no_cuda_qsa,
-        fpga_fingerprint: fpga_fingerprint.as_deref(),
-        resolved_kv,
-        use_mtp,
-    });
+    let cache_key = build_engine_disk_cache_key(
+        &*engine,
+        &EngineDiskCacheKeyArgs {
+            model_weights: &model_weights,
+            order_id: order_id.as_deref(),
+            placement: compute_placement,
+            gpu_vram_bytes,
+            accel_qsa: !no_cuda_qsa,
+            fpga_cfg: fpga_cfg.as_ref(),
+            resolved_kv,
+            use_mtp,
+        },
+    );
     let load_secs = t_load.elapsed().as_secs_f64();
 
     if use_mtp && !engine.has_mtp() {
@@ -1551,15 +1547,53 @@ pub(super) struct DiskCacheKeyInputs<'a> {
     pub(super) gpu_vram_bytes: u64,
     pub(super) accel_qsa: bool,
     pub(super) fpga_fingerprint: Option<&'a str>,
+    pub(super) realized_placement: &'a str,
     pub(super) resolved_kv: KvPrecision,
     pub(super) use_mtp: bool,
 }
 
+/// Loaded-engine placement arguments bound into [`build_engine_disk_cache_key`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct EngineDiskCacheKeyArgs<'a> {
+    pub(super) model_weights: &'a str,
+    pub(super) order_id: Option<&'a str>,
+    pub(super) placement: ComputePlacement,
+    pub(super) gpu_vram_bytes: u64,
+    pub(super) accel_qsa: bool,
+    pub(super) fpga_cfg: Option<&'a FpgaSplitConfig>,
+    pub(super) resolved_kv: KvPrecision,
+    pub(super) use_mtp: bool,
+}
+
+/// Builds the on-disk prompt-cache compatibility key from a loaded [`EngineHandle`] and its
+/// resolved placement flags.
+pub(super) fn build_engine_disk_cache_key(
+    engine: &dyn crate::engine::EngineHandle,
+    args: &EngineDiskCacheKeyArgs<'_>,
+) -> String {
+    let fpga_fingerprint = args.fpga_cfg.map(FpgaSplitConfig::placement_fingerprint);
+    let realized_placement = engine.realized_placement_fingerprint();
+    disk_cache_compatibility_key(&DiskCacheKeyInputs {
+        arch_label: engine.arch_label(),
+        model_weights: args.model_weights,
+        order_id: args.order_id,
+        placement: args.placement,
+        cpu_arch: std::env::consts::ARCH,
+        cpu_kernel: fwe_backend_cpu::active_cpu_kernel_label(),
+        gpu_vram_bytes: args.gpu_vram_bytes,
+        accel_qsa: args.accel_qsa,
+        fpga_fingerprint: fpga_fingerprint.as_deref(),
+        realized_placement: &realized_placement,
+        resolved_kv: args.resolved_kv,
+        use_mtp: args.use_mtp,
+    })
+}
+
 /// Builds the on-disk prompt-cache compatibility key binding every persisted `FWED` file to
 /// the exact model architecture, weights digest, arithmetic order (the canonical
-/// [`ReferenceOrder`] when single-backend tracked, or a full placement and CPU-kernel
-/// fingerprint when untracked so cross-placement restores are refused), KV precision, and
-/// MTP draft-weight activation.
+/// [`ReferenceOrder`] when single-backend tracked, or a full configured + realized
+/// placement and CPU-kernel fingerprint when untracked so cross-placement restores are
+/// refused), KV precision, and MTP draft-weight activation.
 pub(super) fn disk_cache_compatibility_key(inputs: &DiskCacheKeyInputs<'_>) -> String {
     let DiskCacheKeyInputs {
         arch_label,
@@ -1571,13 +1605,14 @@ pub(super) fn disk_cache_compatibility_key(inputs: &DiskCacheKeyInputs<'_>) -> S
         gpu_vram_bytes,
         accel_qsa,
         fpga_fingerprint,
+        realized_placement,
         resolved_kv,
         use_mtp,
     } = *inputs;
     let order_field = match order_id {
         Some(id) => id.to_owned(),
         None => format!(
-            "untracked(cpu={cpu_arch}/{cpu_kernel},placement={placement:?},gpu_vram={gpu_vram_bytes},accel_qsa={accel_qsa},fpga={})",
+            "untracked(cpu={cpu_arch}/{cpu_kernel},placement={placement:?},gpu_vram={gpu_vram_bytes},accel_qsa={accel_qsa},fpga={},realized=[{realized_placement}])",
             fpga_fingerprint.unwrap_or("none"),
         ),
     };

@@ -4294,6 +4294,9 @@ impl EngineHandle for FailsDecodeAfter {
     fn call_trace(&self) -> Option<&crate::call_trace::CallTrace> {
         self.inner.call_trace()
     }
+    fn realized_placement_fingerprint(&self) -> String {
+        self.inner.realized_placement_fingerprint()
+    }
     fn format_load_summary(
         &self,
         load_secs: f64,
@@ -14823,6 +14826,7 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
         gpu_vram_bytes: 0,
         accel_qsa: true,
         fpga_fingerprint: None,
+        realized_placement: "avx2=false,cuda_target=None,cuda_vram=0",
         resolved_kv: KvPrecision::F16,
         use_mtp: false,
     };
@@ -14904,6 +14908,10 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
             fpga_fingerprint: Some("25:8:true"),
             ..base_untracked
         },
+        super::DiskCacheKeyInputs {
+            realized_placement: "avx2=true,cuda_target=Some(89),cuda_vram=1048576",
+            ..base_untracked
+        },
     ] {
         assert_ne!(
             k_untracked,
@@ -14933,6 +14941,71 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
     assert_ne!(fp_a, fp_d);
 
     let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+
+    // Also verify `build_engine_disk_cache_key` directly against real loaded engines so
+    // realized post-load placement (such as an active FPGA split) and all `cmd_serve`
+    // inputs are wired into the key.
+    {
+        let cpu_loaded = load_engine(
+            &shard,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 64,
+                kv_precision: Some(KvPrecision::F16),
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
+        )?;
+        let fpga_cfg = crate::gguf_model::FpgaSplitConfig::simulated(0.5)?;
+        let fpga_loaded = load_engine(
+            &shard,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: 64,
+                kv_precision: Some(KvPrecision::F16),
+                gpu_vram_bytes: 0,
+                fpga_cfg: Some(&fpga_cfg),
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+            },
+        )?;
+        let base_args = super::EngineDiskCacheKeyArgs {
+            model_weights: "weights-1",
+            order_id: None,
+            placement: cpu_loaded.compute_placement,
+            gpu_vram_bytes: 0,
+            accel_qsa: true,
+            fpga_cfg: None,
+            resolved_kv: cpu_loaded.kv_precision,
+            use_mtp: false,
+        };
+        let cpu_key = super::build_engine_disk_cache_key(&*cpu_loaded.engine, &base_args);
+        // Even with identical pre-load arguments, the realized placement fingerprint on
+        // `fpga_loaded.engine` differs from `cpu_loaded.engine`.
+        let realized_diff_key =
+            super::build_engine_disk_cache_key(&*fpga_loaded.engine, &base_args);
+        assert_ne!(
+            cpu_key, realized_diff_key,
+            "realized engine placement must distinguish FPGA-split weights even with identical flags"
+        );
+        assert_ne!(
+            cpu_key,
+            super::build_engine_disk_cache_key(
+                &*cpu_loaded.engine,
+                &super::EngineDiskCacheKeyArgs {
+                    gpu_vram_bytes: 1024 * 1024,
+                    ..base_args
+                },
+            ),
+            "build_engine_disk_cache_key must forward gpu_vram_bytes"
+        );
+    }
 
     // 2. Three disk entries A ⊂ B ⊂ C where BOTH top candidates C and B have corrupted
     //    state blobs (with valid headers): restore MUST keep falling back past both C and
@@ -15100,12 +15173,13 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
         };
 
         let wide_step_settings = SlotSettings {
-            checkpoint_min_step: 10,
+            checkpoint_min_step: 8,
             ..record_settings
         };
 
-        // (b) `min_step = 0` on load: reopening with `checkpoint_min_step = 10` and asking
-        //     directly for `[..14, 190, 191]` still loads and reuses checkpoint `14`!
+        // (b) Serialized checkpoints load intact even under a larger `checkpoint_min_step`:
+        //     reopening with `checkpoint_min_step = 8` and asking directly for
+        //     `[..14, 190, 191]` still loads and reuses checkpoint `14`.
         let dir_load = tempfile::tempdir()?;
         seed_dense(dir_load.path())?;
         {
@@ -15116,23 +15190,27 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
             let (_, cache_n) = run_cached(&mut slot, &branch14, 2)?;
             assert_eq!(
                 cache_n, 14,
-                "serialized checkpoint 14 must load intact even when checkpoint_min_step increased to 10"
+                "serialized checkpoint 14 must load intact even when checkpoint_min_step increased to 8"
             );
         }
 
-        // (c) `task_id = 0` on load: reopening with `checkpoint_min_step = 10`, continuing
-        //     the full conversation by 12+ tokens (to `>= 35`), and THEN branching at
-        //     `[..14, 190, 191]` compacts prior-turn checkpoint `14` down to `t1_len` (`9`)!
+        // (c) `task_id = 0` on load: reopening with `checkpoint_min_step = 8`, continuing
+        //     to 27 tokens with `max_tokens = 1` (`committed.len() == 27 == last_token_count()`,
+        //     so Turn 2's admission neither captures an extra pre-park boundary nor enters
+        //     the `f_keep < 0.5` park block since `14 / 27 > 0.5`), compacts prior-turn
+        //     checkpoint `14` down to `t1_len` (`9`) during the 27-token prefill! If
+        //     restored checkpoints instead received `conv.last_admitted`, checkpoint `14`
+        //     would survive as a same-task checkpoint and `branch14` would reuse `14`.
         let dir_compact = tempfile::tempdir()?;
         seed_dense(dir_compact.path())?;
         {
             let mut slot = qwen4_slot(&shard, wide_step_settings, &[], 1)?;
             slot.set_disk_prompt_cache(open_disk_cache(dir_compact.path(), 0, 0, 0, 0.0)?);
             let mut ext = full_committed.clone();
-            while ext.len() < 36 {
+            while ext.len() < 27 {
                 ext.push(120 + ext.len() as u32);
             }
-            let (_, ext_cache_n) = run_cached(&mut slot, &ext, 2)?;
+            let (_, ext_cache_n) = run_cached(&mut slot, &ext, 1)?;
             assert_eq!(ext_cache_n, full_committed.len());
             let mut branch14 = c14_prefix;
             branch14.extend_from_slice(&[190, 191]);
@@ -15140,7 +15218,7 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
             assert!(t1_len < 14, "t1_len ({t1_len}) must precede checkpoint 14");
             assert_eq!(
                 post_compact_cache_n, t1_len,
-                "restored disk checkpoints carry task_id = 0 so a new turn compacts intermediate checkpoint 14"
+                "restored disk checkpoints must carry task_id = 0 so the continuing admission compacts checkpoint 14"
             );
         }
     }

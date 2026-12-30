@@ -31,6 +31,9 @@ const MAX_CHECKPOINTS: usize = 65_536;
 const DIGEST_LEN: u64 = 32;
 /// Write buffering for the multi-hundred-MiB state blobs.
 const WRITE_BUF_BYTES: usize = 1 << 20;
+/// Upper bound on accepted on-disk sequence numbers (`2^63 - 1`), keeping `2^63` headroom
+/// values above any indexed file so `seq_next` can never wrap or stall future writes.
+const MAX_ENTRY_SEQ: u64 = (1_u64 << 63) - 1;
 
 /// Configuration of the disk tier: the locked directory, its byte cap, the filesystem
 /// free-space floor, the background writer's queue depth, the state size streamed direct
@@ -91,8 +94,6 @@ impl DiskEntryMeta {
     fn reusable_for_prompt(&self, prompt: &[u32], max_checkpoints: usize) -> usize {
         if self.tokens.len() < prompt.len() && prompt.starts_with(&self.tokens) {
             self.tokens.len()
-        } else if max_checkpoints == 0 {
-            0
         } else {
             let keep_from = self
                 .checkpoint_lengths
@@ -234,13 +235,15 @@ impl DiskShared {
         true
     }
 
-    /// Allocates the next sequence number (`None` if the 64-bit sequence counter is
-    /// exhausted, refusing reuse rather than wrapping or colliding filenames).
+    /// Allocates the next sequence number (`None` once [`MAX_ENTRY_SEQ`] is passed, refusing
+    /// reuse rather than wrapping or colliding filenames).
     fn next_seq(&self) -> Option<u64> {
         let mut core = lock_core(self);
-        let next = core.seq_next.checked_add(1)?;
+        if core.seq_next > MAX_ENTRY_SEQ {
+            return None;
+        }
         let seq = core.seq_next;
-        core.seq_next = next;
+        core.seq_next = seq + 1;
         Some(seq)
     }
 
@@ -399,16 +402,16 @@ impl DiskShared {
         found.sort_by_key(|meta| meta.seq);
         let mut core = lock_core(self);
         for meta in found {
-            let Some(next_seq) = meta.seq.checked_add(1) else {
+            if meta.seq > MAX_ENTRY_SEQ {
                 eprintln!(
-                    "prompt cache disk: deleting {} (sequence overflow)",
+                    "prompt cache disk: deleting {} (sequence above ceiling)",
                     meta.path.display()
                 );
                 let _ = fs::remove_file(&meta.path);
                 n_bad += 1;
                 continue;
-            };
-            core.seq_next = core.seq_next.max(next_seq);
+            }
+            core.seq_next = core.seq_next.max(meta.seq + 1);
             core.total_bytes = core.total_bytes.saturating_add(meta.size_bytes);
             core.entries.push_back(meta);
         }
@@ -567,12 +570,14 @@ fn read_header(file: &mut File, key: &str, file_len: u64) -> Result<VerifiedHead
     if n_tokens == 0 || n_tokens > MAX_TOKENS || state_size == 0 || n_ckpts > MAX_CHECKPOINTS {
         return Err(());
     }
-    let min_possible_len = (4_u64 + 4 + 4)
-        .checked_add(key_len as u64)
-        .and_then(|len| len.checked_add(8 + 8 + 4))
-        .and_then(|len| len.checked_add((n_ckpts as u64).checked_mul(16)?))
-        .and_then(|len| len.checked_add(DIGEST_LEN + DIGEST_LEN + 4))
-        .ok_or(())?;
+    let min_possible_len = fwed_layout_size(
+        key_len,
+        n_tokens,
+        state_size,
+        std::iter::repeat_n(1_u64, n_ckpts),
+        n_ckpts,
+    )
+    .ok_or(())?;
     if file_len < min_possible_len {
         return Err(());
     }
@@ -1390,6 +1395,12 @@ impl PromptCacheDisk {
         lock_core(&self.shared).seq_next
     }
 
+    /// Sets `seq_next` directly (test hook for sequence-ceiling exhaustion).
+    #[cfg(test)]
+    pub(super) fn set_seq_next_for_test(&self, seq: u64) {
+        lock_core(&self.shared).seq_next = seq;
+    }
+
     /// Overrides the free-space source (test hook for deterministic eviction cases; the
     /// cache must be synchronous, `queue_max == 0`, so no writer thread shares it).
     #[cfg(test)]
@@ -1465,8 +1476,7 @@ impl Drop for WriterThreadGuard<'_> {
     }
 }
 
-/// Clears `in_flight` on scope exit, returning whether [`PromptCacheDisk::erase_prefixes`]
-/// superseded the item while it was writing.
+/// Clears `in_flight` on scope exit and wakes waiting [`PromptCacheDisk::drain`] callers.
 struct InFlightWriteGuard<'a> {
     queue: &'a QueueShared,
     cleared: bool,
@@ -1480,14 +1490,13 @@ impl<'a> InFlightWriteGuard<'a> {
         }
     }
 
-    fn finish(mut self) -> bool {
+    fn clear(mut self) {
         self.cleared = true;
         let mut guard = lock_queue(self.queue);
-        let canceled = std::mem::replace(&mut guard.cancel_in_flight, false);
         guard.in_flight = None;
+        guard.cancel_in_flight = false;
         drop(guard);
         self.queue.cv.notify_all();
-        canceled
     }
 }
 
@@ -1533,10 +1542,13 @@ fn writer_loop(shared: Arc<DiskShared>, queue: Arc<QueueShared>) {
             shared.insert_entry(meta);
             seq
         });
-        let canceled = in_flight.finish();
-        if canceled && let Some(seq) = inserted_seq {
+        // Remove any entry canceled during `stage_and_publish` BEFORE clearing `in_flight`,
+        // so `drain()` never observes a superseded entry still in the index.
+        let canceled_now = lock_queue(&queue).cancel_in_flight;
+        if canceled_now && let Some(seq) = inserted_seq {
             shared.remove_seq(seq);
         }
+        in_flight.clear();
     }
 }
 

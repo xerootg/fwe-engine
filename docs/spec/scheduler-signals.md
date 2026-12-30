@@ -594,21 +594,23 @@ and `LLAMA_PROMPT_CACHE_DISK*` environment fallbacks) adds a persistent disk tie
 behind the RAM cache:
 
 - Entries evicted from a bounded RAM cache spill into one `pc-<16hex>.bin` file per
-  conversation (`0600` files inside a `0700` directory) under an exclusively locked
-  cache directory (`<dir>/.lock`); entries that exceed `--cache-ram` (or all entries
-  when `--cache-ram 0`) park straight to disk, streaming states at or above
-  `--cache-disk-stream-mib` (default `1024`) directly from the live slot without
-  holding a full-state copy in RAM.
+  conversation (`0600` files inside a `0700` directory, tightening permissions on
+  pre-existing directories and `.lock` files once the lock is held) under an
+  exclusively locked cache directory (`<dir>/.lock`); entries that exceed
+  `--cache-ram` (or all entries when `--cache-ram 0`) park straight to disk,
+  streaming states at or above `--cache-disk-stream-mib` (default `1024`) directly
+  from the live slot without holding a full-state copy in RAM.
 - Startup indexing removes unfinished `.tmp` files and any `pc-*.bin` whose header,
-  sequence number, or model-compatibility key (architecture, weights digest,
-  canonical `ReferenceOrder` or full placement/SIMD fingerprint when untracked, KV
-  precision, and MTP configuration) fails verification, then trims oldest-first to
-  the byte cap. Writes enforce both `--cache-disk-mib` (default `0`, uncapped) and
-  the filesystem free-space floor (`--cache-disk-min-free-pct`, default `20`), with a
-  bounded background writer queue (`--cache-disk-queue`, default `8`, `0` =
-  synchronous); negative or malformed environment values fail startup before model
-  load. Entries written to disk persist across server restarts (conversations still
-  resident in slots or in the RAM tier remain in-memory only).
+  sequence number (above `2^63 - 1`), or model-compatibility key (architecture,
+  weights digest, canonical `ReferenceOrder` or full configured and realized
+  placement/SIMD fingerprint when untracked, KV precision, and MTP configuration)
+  fails verification, then trims oldest-first to the byte cap. Writes enforce both
+  `--cache-disk-mib` (default `0`, uncapped) and the filesystem free-space floor
+  (`--cache-disk-min-free-pct`, default `20`), with a bounded background writer queue
+  (`--cache-disk-queue`, default `8`, `0` = synchronous); negative or malformed
+  environment values fail startup before model load. Entries written to disk persist
+  across server restarts (conversations still resident in slots or in the RAM tier
+  remain in-memory only).
 
 Both tiers are invisible to this document: `schema_version` stays `5` and every slot
 keeps reporting `reuse: "full_resident_prefix"` about its own resident state only —
