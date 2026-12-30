@@ -578,7 +578,7 @@ was dropped, or the worker thread panicked — at the moment it exits, and also 
 send to the worker finds it gone. A server in that state accepts no new work — a completion request returns `503 Service Unavailable` — and
 the signals endpoint keeps reporting until the process exits.
 
-## RAM prompt cache (`--cache-ram`)
+## Prompt cache (`--cache-ram` and `--cache-disk`)
 
 `fwe serve --cache-ram <MiB>` (short form `-cram`, environment fallback
 `FWE_CACHE_RAM`, default `8192`) parks whole conversations in RAM when a slot must
@@ -586,12 +586,30 @@ serve different work: the conversation's serialized engine state and its sequenc
 checkpoints move out of the slot into a byte-bounded, oldest-first cache, and a later
 request whose prompt continues a parked conversation (or matches one of its
 checkpoints) restores that state instead of paying a cold prefill. `0` disables the
-cache and `-1` removes the byte bound.
+RAM tier and `-1` removes the byte bound.
 
-The cache is invisible to this document: `schema_version` stays `5` and every slot
+`fwe serve --cache-disk <DIR>` (with `--cache-disk-mib`, `--cache-disk-min-free-pct`,
+`--cache-disk-queue`, and `--cache-disk-stream-mib`, plus `FWE_PROMPT_CACHE_DISK*`
+and `LLAMA_PROMPT_CACHE_DISK*` environment fallbacks) adds a persistent disk tier
+behind the RAM cache:
+
+- Entries evicted from a bounded RAM cache spill into one `pc-<16hex>.bin` file per
+  conversation under an exclusively locked cache directory (`<dir>/.lock`); entries
+  that exceed `--cache-ram` (or all entries when `--cache-ram 0`) park straight to
+  disk, streaming states at or above `--cache-disk-stream-mib` (default `1024`)
+  directly from the live slot without holding a full-state copy in RAM.
+- Startup indexing removes unfinished `.tmp` files and any `pc-*.bin` whose header or
+  model-compatibility key (architecture, weights digest, arithmetic order, KV
+  precision, and MTP configuration) fails verification, then trims oldest-first to
+  the byte cap. Writes enforce both `--cache-disk-mib` (`0` = uncapped) and the
+  filesystem free-space floor (`--cache-disk-min-free-pct`, default `20`). On worker
+  exit, resident RAM entries flush to disk with sequence numbers preserving their
+  oldest-to-newest age order across restarts.
+
+Both tiers are invisible to this document: `schema_version` stays `5` and every slot
 keeps reporting `reuse: "full_resident_prefix"` about its own resident state only —
-parked entries are never advertised. The invariants it adds are scheduler rules, not
-signal changes:
+parked RAM and disk entries are never advertised. The invariants they add are
+scheduler rules, not signal changes:
 
 - **Idle slots never mutate while idle.** Outgoing state is parked only on a slot
   whose request was just admitted (its `epoch` already bumped) or on the destination
@@ -601,16 +619,17 @@ signal changes:
   the slot's resident tokens (`f_keep < 0.5`, including `0` on an unrelated prompt) or
   when a parked entry replaces the slot's state (unless that winning entry already
   starts with the slot's resident tokens, in which case saving the shorter prefix would
-  be redundant). Taking the winning entry before parking frees its bytes first, so a
-  one-entry cache can swap two conversations without evicting the one being saved.
-- **Both pinned and unpinned admissions consult the cache**: a request admitted to a
-  slot whose resident state offers fewer reusable tokens than a fitting parked entry
-  (`entry_tokens <= slot.n_ctx`, `f_keep >= 0.25`, `f_keep >= slot_f_keep`, and
-  `reusable > slot_reusable`, with an empty or unusable slot at `slot_f_keep = -1.0`)
-  restores that parked conversation into the slot, including across slot boundaries
-  (the parked checkpoints rebind onto the destination slot's cache identity before a
-  divergent turn restores them).
+  be redundant). Taking a RAM winner or claiming and unlinking a disk winner before
+  parking frees its budget first, so a one-entry cache can swap two conversations
+  without evicting the one being saved or restored.
+- **Both pinned and unpinned admissions consult both tiers**: the RAM tier scans
+  oldest-first, then the disk tier competes against the RAM winner under the same
+  rule (`entry_tokens <= slot.n_ctx`, `f_keep >= 0.25`, `f_keep >= best_f_keep`, and
+  `reusable > best_reusable`, with an empty or unusable slot at `slot_f_keep = -1.0`).
+  Restores work across slot boundaries and across server restarts (parked checkpoints
+  rebind or deserialize onto the destination slot's cache identity before a divergent
+  turn restores them).
 
-A parked entry whose bytes fail validation on restore (corruption, geometry change)
-restores nothing: the slot resets and the request completes via cold prefill, exactly
-as a checkpoint restore failure does today.
+A parked RAM or disk entry whose bytes fail validation on restore (corruption, digest
+mismatch, geometry change) deletes any bad disk file, resets the slot, retries the
+lookup once if another cached entry matches, and otherwise completes via cold prefill.

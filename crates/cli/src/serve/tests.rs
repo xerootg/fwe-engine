@@ -4416,14 +4416,12 @@ impl EngineHandle for FailsDecodeAfter {
     ) -> Result<crate::engine::EngineCheckpoint, String> {
         self.inner.rebind_checkpoint(checkpoint)
     }
-    #[cfg(test)]
     fn checkpoint_serialized_bytes(
         &self,
         checkpoint: &crate::engine::EngineCheckpoint,
     ) -> Result<usize, String> {
         self.inner.checkpoint_serialized_bytes(checkpoint)
     }
-    #[cfg(test)]
     fn write_checkpoint(
         &self,
         checkpoint: &crate::engine::EngineCheckpoint,
@@ -4431,7 +4429,6 @@ impl EngineHandle for FailsDecodeAfter {
     ) -> Result<usize, String> {
         self.inner.write_checkpoint(checkpoint, dst)
     }
-    #[cfg(test)]
     fn read_checkpoint(
         &self,
         src: &mut dyn std::io::Read,
@@ -13769,6 +13766,1019 @@ fn outgrow_move_parks_the_overwritten_conversation_into_the_ram_cache() -> TestR
     assert!(
         *reused.last().ok_or("the restored turn")? > 0,
         "the displaced conversation restores from the RAM cache: {reused:?}"
+    );
+    Ok(())
+}
+
+// --- Disk prompt cache (`--cache-disk`): conversations parked in files. --------------
+
+use super::prompt_cache_disk::{DiskCacheConfig, DiskCacheSettings, PromptCacheDisk};
+
+/// The disk tier a test slot parks into: one locked tempdir, uncapped, synchronous
+/// (`queue_max == 0`) unless the test asks for the background writer.
+fn open_disk_cache(
+    dir: &std::path::Path,
+    queue_max: usize,
+    stream_min_bytes: u64,
+    limit_bytes: u64,
+    min_free_pct: f64,
+) -> Result<PromptCacheDisk, Box<dyn std::error::Error>> {
+    PromptCacheDisk::open(DiskCacheConfig {
+        settings: DiskCacheSettings {
+            dir: dir.to_path_buf(),
+            limit_bytes,
+            min_free_pct,
+            queue_max,
+            stream_min_bytes,
+        },
+        key: "qwen4-disk-test".to_owned(),
+    })?
+    .ok_or_else(|| "the test directory lock was held".into())
+}
+
+fn disk_cache_files(
+    dir: &std::path::Path,
+    ext: &str,
+) -> Result<Vec<std::path::PathBuf>, std::io::Error> {
+    let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let name = path.file_name()?.to_str()?.to_owned();
+            (name.starts_with("pc-") && name.ends_with(ext)).then_some(path)
+        })
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+/// A one-slot server parks conversation A in the disk tier when unrelated B is admitted,
+/// and A's next turn streams A's state back from the file: it reads only the new turn's
+/// tokens, matches the cold run bit-for-bit, deletes the restored file, and parks B the
+/// same way. Both the direct-stream threshold (`0`) and the RAM-spill threshold (`1024`)
+/// exercise the same swap, plain and under MTP.
+#[test]
+fn disk_prompt_cache_streams_and_restores_across_unrelated_turns() -> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    for use_mtp in [false, true] {
+        for stream_min_bytes in [0_u64, 1024 * 1024] {
+            let cache_dir = tempfile::tempdir()?;
+            let settings = SlotSettings {
+                max_seq_len: 64,
+                use_mtp,
+                spec_ngram: if use_mtp { 2 } else { 0 },
+                spec_draft_max: use_mtp.then_some(2),
+                ctx_checkpoints: 0,
+                checkpoint_min_step: 0,
+                cache_ram: PromptCacheLimit::Disabled,
+            };
+            let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+            slot.set_disk_prompt_cache(open_disk_cache(
+                cache_dir.path(),
+                0,
+                stream_min_bytes,
+                0,
+                0.0,
+            )?);
+
+            let a_prompt: Vec<u32> = (10..22u32).collect();
+            let (a1_generated, a1_cache_n) = run_cached(&mut slot, &a_prompt, 4)?;
+            assert_eq!(a1_cache_n, 0, "turn 1 is cold");
+            assert!(a1_generated > 0);
+            let a_committed = slot.committed_tokens(0).ok_or("A resident")?.to_vec();
+            assert!(disk_cache_files(cache_dir.path(), ".bin")?.is_empty());
+            assert_eq!(slot.disk_entry_count_for_test(), 0);
+
+            // Conversation B turn 1: unrelated, so A parks into the disk tier.
+            let b_prompt: Vec<u32> = (200..212u32).collect();
+            let (b1_generated, b1_cache_n) = run_cached(&mut slot, &b_prompt, 4)?;
+            assert_eq!(b1_cache_n, 0);
+            assert!(b1_generated > 0);
+            let b_committed = slot.committed_tokens(0).ok_or("B resident")?.to_vec();
+            assert_eq!(
+                disk_cache_files(cache_dir.path(), ".bin")?.len(),
+                1,
+                "A is on disk"
+            );
+            assert!(disk_cache_files(cache_dir.path(), ".tmp")?.is_empty());
+
+            // A turn 2 restores A's state from the file and evaluates only the suffix.
+            let mut a2_prompt = a_committed.clone();
+            a2_prompt.extend_from_slice(&[90, 91, 92]);
+            let (a2_generated, a2_cache_n) = run_cached(&mut slot, &a2_prompt, 4)?;
+            assert_eq!(
+                a2_cache_n,
+                a_committed.len(),
+                "use_mtp={use_mtp}: turn 2 reuses A's whole parked state"
+            );
+            let cold_settings = SlotSettings {
+                cache_ram: PromptCacheLimit::Disabled,
+                ..settings
+            };
+            let mut cold = qwen4_slot(&shard, cold_settings, &[], 1)?;
+            let cold_run = run_cached(&mut cold, &a2_prompt, 4)?;
+            assert_eq!(
+                a2_generated, cold_run.0,
+                "use_mtp={use_mtp}: the restored run is bit-exact"
+            );
+            assert_eq!(
+                slot.committed_tokens(0).ok_or("A turn 2 resident")?,
+                cold.committed_tokens(0).ok_or("cold resident")?,
+                "use_mtp={use_mtp}: restored and cold residents agree token for token"
+            );
+            // The restored file was deleted and B now parks in its place.
+            assert_eq!(disk_cache_files(cache_dir.path(), ".bin")?.len(), 1);
+            assert_eq!(slot.disk_entry_count_for_test(), 1);
+
+            // B turn 2 restores B the same way.
+            let mut b2_prompt = b_committed.clone();
+            b2_prompt.extend_from_slice(&[93, 94]);
+            let (_, b2_cache_n) = run_cached(&mut slot, &b2_prompt, 3)?;
+            assert_eq!(
+                b2_cache_n,
+                b_committed.len(),
+                "use_mtp={use_mtp}: B restores from the disk tier"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A parked conversation survives a complete restart: a fresh engine and slot on the same
+/// directory indexes the file, restores A's whole state on its next turn bit-exactly, and
+/// — on a further restart — a divergent branch restores A's serialized checkpoint from
+/// disk, reusing exactly the checkpointed prefix.
+#[test]
+fn disk_prompt_cache_persists_across_restarts_with_checkpoints() -> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let cache_dir = tempfile::tempdir()?;
+    let a_prompt: Vec<u32> = (30..46u32).collect();
+    let b_prompt: Vec<u32> = (200..212u32).collect();
+
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+        ctx_checkpoints: 8,
+        checkpoint_min_step: 1,
+        cache_ram: PromptCacheLimit::Disabled,
+    };
+    let build_slot =
+        |cache_dir: &std::path::Path| -> Result<ModelSlot, Box<dyn std::error::Error>> {
+            let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+            slot.set_disk_prompt_cache(open_disk_cache(cache_dir, 0, 0, 0, 0.0)?);
+            Ok(slot)
+        };
+
+    // Restart 0: A runs (with checkpoints), unrelated B parks it into the disk tier.
+    let mut slot = build_slot(cache_dir.path())?;
+    let _ = run_cached(&mut slot, &a_prompt, 4)?;
+    let a_committed = slot.committed_tokens(0).ok_or("A resident")?.to_vec();
+    let _ = run_cached(&mut slot, &b_prompt, 2)?;
+    assert_eq!(slot.disk_entry_count_for_test(), 1);
+    drop(slot);
+
+    // Restart 1: the file indexes, and A's whole state restores bit-exactly.
+    let mut slot = build_slot(cache_dir.path())?;
+    assert_eq!(slot.disk_entry_count_for_test(), 1);
+    assert!(slot.disk_seq_next_for_test() > 1);
+    let mut a2_prompt = a_committed.clone();
+    a2_prompt.extend_from_slice(&[90, 91]);
+    let (_, a2_cache_n) = run_cached(&mut slot, &a2_prompt, 3)?;
+    assert_eq!(
+        a2_cache_n,
+        a_committed.len(),
+        "the restart restores A's whole parked state"
+    );
+    let cold_settings = SlotSettings {
+        cache_ram: PromptCacheLimit::Disabled,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
+        ..settings
+    };
+    let mut cold = qwen4_slot(&shard, cold_settings, &[], 1)?;
+    let _ = run_cached(&mut cold, &a2_prompt, 3)?;
+    assert_eq!(
+        slot.committed_tokens(0).ok_or("A turn 2 resident")?,
+        cold.committed_tokens(0).ok_or("cold resident")?,
+        "the cross-restart restore is bit-exact"
+    );
+    assert_eq!(slot.disk_entry_count_for_test(), 0, "the file was consumed");
+    drop(slot);
+
+    // Restart 2: park A again (its checkpoints ride along), then drop.
+    let mut slot = build_slot(cache_dir.path())?;
+    let _ = run_cached(&mut slot, &a_prompt, 4)?;
+    let a_committed = slot.committed_tokens(0).ok_or("A resident")?.to_vec();
+    let _ = run_cached(&mut slot, &b_prompt, 2)?;
+    drop(slot);
+
+    // Restart 3: a divergent branch of A restores the checkpointed prefix from disk.
+    let mut slot = build_slot(cache_dir.path())?;
+    let k = a_prompt.len();
+    let mut branch = a_committed[..k].to_vec();
+    branch.extend_from_slice(&[70, 71, 72]);
+    let (branch_generated, branch_cache_n) = run_cached(&mut slot, &branch, 3)?;
+    assert_eq!(
+        branch_cache_n, k,
+        "the branch restores exactly A's checkpointed prefix"
+    );
+    let mut branch_cold = qwen4_slot(&shard, cold_settings, &[], 1)?;
+    let (branch_cold_generated, _) = run_cached(&mut branch_cold, &branch, 3)?;
+    assert_eq!(branch_generated, branch_cold_generated);
+    assert_eq!(
+        slot.committed_tokens(0).ok_or("branch resident")?,
+        branch_cold.committed_tokens(0).ok_or("cold resident")?,
+        "the cross-restart checkpoint restore is bit-exact"
+    );
+    Ok(())
+}
+
+/// A bounded RAM cache spills its oldest evictions onto the background disk writer, a
+/// conversation restores from the disk tier after leaving RAM, and the shutdown flush
+/// writes the resident RAM entries newest-first with sequence numbers that keep the
+/// oldest-to-newest age order on the next `index()`.
+#[test]
+fn disk_prompt_cache_spills_from_ram_through_the_background_writer() -> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let cache_dir = tempfile::tempdir()?;
+
+    // Size the RAM cache to hold exactly two parked entries.
+    let probe_settings = SlotSettings {
+        cache_ram: PromptCacheLimit::Unlimited,
+        ..SlotSettings {
+            max_seq_len: 64,
+            use_mtp: false,
+            spec_ngram: 0,
+            spec_draft_max: None,
+            ctx_checkpoints: 0,
+            checkpoint_min_step: 0,
+            cache_ram: PromptCacheLimit::Disabled,
+        }
+    };
+    let single_bytes = {
+        let mut probe = qwen4_slot(&shard, probe_settings, &[], 1)?;
+        let _ = run_cached(&mut probe, &(10..22u32).collect::<Vec<u32>>(), 3)?;
+        let _ = run_cached(&mut probe, &(200..212u32).collect::<Vec<u32>>(), 3)?;
+        probe.parked_entry_bytes_for_test(0).ok_or("probe entry")?
+    };
+    let ram_cap = 2 * single_bytes + 16;
+    assert!(
+        ram_cap < 3 * single_bytes,
+        "the cap must hold exactly two entries"
+    );
+
+    let settings = SlotSettings {
+        cache_ram: PromptCacheLimit::Bounded(NonZeroUsize::new(ram_cap).ok_or("ram cap")?),
+        ..probe_settings
+    };
+    let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+    slot.set_disk_prompt_cache(open_disk_cache(cache_dir.path(), 2, 0, 0, 0.0)?);
+
+    let _ = run_cached(&mut slot, &(10..22u32).collect::<Vec<u32>>(), 3)?;
+    let a_committed = slot.committed_tokens(0).ok_or("A resident")?.to_vec();
+    let _ = run_cached(&mut slot, &(30..42u32).collect::<Vec<u32>>(), 3)?;
+    let _ = run_cached(&mut slot, &(50..62u32).collect::<Vec<u32>>(), 3)?;
+    let c_committed = slot.committed_tokens(0).ok_or("C resident")?.to_vec();
+    assert_eq!(slot.parked_entry_count_for_test(), 2, "A and B park in RAM");
+    assert_eq!(slot.disk_entry_count_for_test(), 0);
+
+    // D displaces C, evicting A (the oldest) out of the RAM cache onto the writer queue.
+    let _ = run_cached(&mut slot, &(70..82u32).collect::<Vec<u32>>(), 3)?;
+    slot.drain_disk_prompt_cache_for_test();
+    assert_eq!(slot.disk_entry_count_for_test(), 1, "A spilled to disk");
+    assert_eq!(slot.parked_entry_count_for_test(), 2, "B and C stay in RAM");
+
+    // A turn 2 claims A's file (deleting it) and restores A from the disk tier even
+    // though it left RAM; the displaced D parks, evicting B onto the writer in the same
+    // admission.
+    let mut a2_prompt = a_committed.clone();
+    a2_prompt.extend_from_slice(&[90, 91]);
+    let (_, a2_cache_n) = run_cached(&mut slot, &a2_prompt, 3)?;
+    assert_eq!(
+        a2_cache_n,
+        a_committed.len(),
+        "A restores from the disk tier after leaving RAM"
+    );
+    slot.drain_disk_prompt_cache_for_test();
+    assert_eq!(slot.disk_entry_count_for_test(), 1, "B spilled in the swap");
+
+    // The shutdown flush writes the resident RAM entries (C and D) newest-first, so the
+    // older entry keeps the lower sequence number on the next index.
+    slot.drain_disk_prompt_cache_for_test();
+    let first_seq = slot.disk_seq_next_for_test();
+    slot.flush_prompt_cache_to_disk();
+    assert_eq!(slot.disk_entry_count_for_test(), 3);
+    assert_eq!(
+        slot.parked_entry_count_for_test(),
+        0,
+        "the flush drains RAM"
+    );
+    drop(slot);
+
+    // A fresh cache on the same directory indexes every entry oldest-first, and the
+    // oldest flushed entry kept the lowest sequence number.
+    let disk = open_disk_cache(cache_dir.path(), 0, 0, 0, 0.0)?;
+    assert_eq!(disk.len(), 3);
+    let older = disk.claim(first_seq).ok_or("the older flushed entry")?;
+    assert_eq!(
+        older.tokens(),
+        &c_committed[..],
+        "the older RAM entry kept the lower sequence number"
+    );
+    Ok(())
+}
+
+/// The byte cap evicts the oldest `pc-*.bin` files first, an entry larger than the cap is
+/// skipped without evicting anything, and lowering the cap on restart trims the oldest
+/// files on `index()`.
+#[test]
+fn disk_prompt_cache_byte_cap_evicts_oldest_and_skips_oversize() -> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let cache_dir = tempfile::tempdir()?;
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
+    };
+    let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+    slot.set_disk_prompt_cache(open_disk_cache(cache_dir.path(), 0, 0, 0, 0.0)?);
+    let _ = run_cached(&mut slot, &(10..22u32).collect::<Vec<u32>>(), 3)?;
+    let _ = run_cached(&mut slot, &(30..42u32).collect::<Vec<u32>>(), 3)?;
+    let _ = run_cached(&mut slot, &(50..62u32).collect::<Vec<u32>>(), 3)?;
+    assert_eq!(slot.disk_entry_count_for_test(), 2);
+    let two_entry_bytes = slot.disk_total_bytes_for_test();
+    drop(slot);
+
+    // A cap that fits the two existing entries but not a much larger new one skips the
+    // new entry without evicting anything.
+    let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+    slot.set_disk_prompt_cache(open_disk_cache(
+        cache_dir.path(),
+        0,
+        0,
+        two_entry_bytes,
+        0.0,
+    )?);
+    assert_eq!(slot.disk_entry_count_for_test(), 2);
+    let _ = run_cached(&mut slot, &(60..105u32).collect::<Vec<u32>>(), 40)?;
+    assert_eq!(
+        slot.disk_entry_count_for_test(),
+        2,
+        "the oversize entry is skipped, not evicted into"
+    );
+    drop(slot);
+
+    // A cap one byte below the two entries trims the oldest file on index.
+    let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+    slot.set_disk_prompt_cache(open_disk_cache(
+        cache_dir.path(),
+        0,
+        0,
+        two_entry_bytes - 1,
+        0.0,
+    )?);
+    assert_eq!(
+        slot.disk_entry_count_for_test(),
+        1,
+        "the oldest entry is trimmed on restart"
+    );
+    assert!(slot.disk_total_bytes_for_test() < two_entry_bytes);
+    Ok(())
+}
+
+/// With the free-space floor at 100% no entry is ever written: the cache stays empty
+/// (no `.bin`, no `.tmp`) and generation still succeeds.
+#[test]
+fn disk_prompt_cache_min_free_floor_drops_entries_cleanly() -> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let cache_dir = tempfile::tempdir()?;
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
+    };
+    let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+    slot.set_disk_prompt_cache(open_disk_cache(cache_dir.path(), 0, 0, 0, 100.0)?);
+    let (generated, cache_n) = run_cached(&mut slot, &(10..22u32).collect::<Vec<u32>>(), 4)?;
+    assert!(generated > 0);
+    assert_eq!(cache_n, 0);
+    let _ = run_cached(&mut slot, &(200..212u32).collect::<Vec<u32>>(), 4)?;
+    assert!(disk_cache_files(cache_dir.path(), ".bin")?.is_empty());
+    assert!(disk_cache_files(cache_dir.path(), ".tmp")?.is_empty());
+    Ok(())
+}
+
+/// A corrupted disk entry (state blob, checkpoint blob, or header) restores nothing: the
+/// bad file is deleted, the slot resets cleanly, and the request completes cold with
+/// bit-exact output tokens.
+#[test]
+fn disk_prompt_cache_corrupt_state_falls_back_cold() -> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+        ctx_checkpoints: 8,
+        checkpoint_min_step: 1,
+        cache_ram: PromptCacheLimit::Disabled,
+    };
+    let a_prompt: Vec<u32> = (10..22u32).collect();
+    let b_prompt: Vec<u32> = (200..212u32).collect();
+    let cold_settings = SlotSettings {
+        cache_ram: PromptCacheLimit::Disabled,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
+        ..settings
+    };
+    let mut cold = qwen4_slot(&shard, cold_settings, &[], 1)?;
+
+    // One byte flipped inside the state blob (which dominates the file), one inside the
+    // newest checkpoint blob (the last 36 bytes are its digest and the end magic), and
+    // one inside the header (the magic itself).
+    let flip_offsets: [fn(u64) -> u64; 3] = [|len| len / 2, |len| len - 40, |_| 0];
+    for flip_at in flip_offsets {
+        let cache_dir = tempfile::tempdir()?;
+        let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+        slot.set_disk_prompt_cache(open_disk_cache(cache_dir.path(), 0, 0, 0, 0.0)?);
+        let _ = run_cached(&mut slot, &a_prompt, 3)?;
+        let a_committed = slot.committed_tokens(0).ok_or("A resident")?.to_vec();
+        let _ = run_cached(&mut slot, &b_prompt, 3)?;
+        let files = disk_cache_files(cache_dir.path(), ".bin")?;
+        assert_eq!(files.len(), 1);
+        let path = files[0].clone();
+        let len = std::fs::metadata(&path)?.len();
+        let mut bytes = std::fs::read(&path)?;
+        bytes[flip_at(len) as usize] ^= 0x5A;
+        std::fs::write(&path, bytes)?;
+
+        let mut a2_prompt = a_committed.clone();
+        a2_prompt.extend_from_slice(&[90, 91]);
+        let (generated, cache_n) = run_cached(&mut slot, &a2_prompt, 3)?;
+        assert_eq!(cache_n, 0, "the corrupted entry restores nothing");
+        let (cold_generated, _) = run_cached(&mut cold, &a2_prompt, 3)?;
+        assert_eq!(generated, cold_generated, "the cold fallback is bit-exact");
+        assert_eq!(
+            slot.committed_tokens(0).ok_or("fallback resident")?,
+            cold.committed_tokens(0).ok_or("cold resident")?,
+            "the cold fallback must reset the slot's engine state"
+        );
+        assert!(slot.reusable_prefix(0).is_some(), "the slot stays healthy");
+        assert!(!path.exists(), "the bad file is deleted after the restore");
+        assert_eq!(
+            slot.disk_entry_count_for_test(),
+            1,
+            "the outgoing conversation parked while the restore fell back"
+        );
+        drop(slot);
+    }
+    Ok(())
+}
+
+/// `--cache-disk*` / `FWE_PROMPT_CACHE_DISK*` / `LLAMA_PROMPT_CACHE_DISK*` resolution: no
+/// directory disables the tier, defaults apply, the CLI flag wins over `FWE_*` which wins
+/// over `LLAMA_*`, empty environment values count as unset, and invalid values are
+/// startup errors.
+#[test]
+fn disk_cache_flag_resolution() -> TestResult {
+    let no_env = |_k: &str| -> Option<String> { None };
+    let env = |vars: &[(&str, &str)]| {
+        let vars: std::collections::HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |k: &str| -> Option<String> { vars.get(k).cloned() }
+    };
+    // No directory anywhere: the tier is disabled.
+    assert!(super::resolve_disk_cache(Default::default(), no_env)?.is_none());
+    // Defaults: cap 0 (uncapped), floor 20%, queue 8, stream 1024 MiB.
+    let resolved = super::resolve_disk_cache(
+        super::DiskCacheCliFlags {
+            dir: Some(std::path::PathBuf::from("/tmp/cache")),
+            ..Default::default()
+        },
+        no_env,
+    )?
+    .ok_or("resolved")?;
+    assert_eq!(resolved.limit_bytes, 0);
+    assert_eq!(resolved.min_free_pct, 20.0);
+    assert_eq!(resolved.queue_max, 8);
+    assert_eq!(resolved.stream_min_bytes, 1024 * 1024 * 1024);
+    // CLI flags win over the environment, FWE_* wins over LLAMA_*.
+    let resolved = super::resolve_disk_cache(
+        super::DiskCacheCliFlags {
+            dir: Some(std::path::PathBuf::from("/tmp/cli")),
+            mib: Some(16),
+            queue: Some(0),
+            ..Default::default()
+        },
+        env(&[
+            ("FWE_PROMPT_CACHE_DISK", "/tmp/fwe"),
+            ("FWE_PROMPT_CACHE_DISK_MIB", "99"),
+            ("FWE_PROMPT_CACHE_DISK_QUEUE", "3"),
+            ("FWE_PROMPT_CACHE_DISK_STREAM_MIB", "128"),
+            ("LLAMA_PROMPT_CACHE_DISK_MIN_FREE_PCT", "55.5"),
+        ]),
+    )?
+    .ok_or("resolved")?;
+    assert_eq!(resolved.dir, std::path::PathBuf::from("/tmp/cli"));
+    assert_eq!(resolved.limit_bytes, 16 * 1024 * 1024);
+    assert_eq!(resolved.queue_max, 0);
+    assert_eq!(resolved.min_free_pct, 55.5);
+    assert_eq!(resolved.stream_min_bytes, 128 * 1024 * 1024);
+    // `FWE_*` wins over `LLAMA_*` for every knob, and `LLAMA_*` works as fallback for all five.
+    let fwe_over_llama = super::resolve_disk_cache(
+        Default::default(),
+        env(&[
+            ("FWE_PROMPT_CACHE_DISK", "/tmp/fwe-dir"),
+            ("LLAMA_PROMPT_CACHE_DISK", "/tmp/llama-dir"),
+            ("FWE_PROMPT_CACHE_DISK_MIB", "32"),
+            ("LLAMA_PROMPT_CACHE_DISK_MIB", "64"),
+            ("FWE_PROMPT_CACHE_DISK_MIN_FREE_PCT", "12.5"),
+            ("LLAMA_PROMPT_CACHE_DISK_MIN_FREE_PCT", "25.0"),
+            ("FWE_PROMPT_CACHE_DISK_QUEUE", "5"),
+            ("LLAMA_PROMPT_CACHE_DISK_QUEUE", "9"),
+            ("FWE_PROMPT_CACHE_DISK_STREAM_MIB", "256"),
+            ("LLAMA_PROMPT_CACHE_DISK_STREAM_MIB", "512"),
+        ]),
+    )?
+    .ok_or("fwe_over_llama")?;
+    assert_eq!(fwe_over_llama.dir, std::path::PathBuf::from("/tmp/fwe-dir"));
+    assert_eq!(fwe_over_llama.limit_bytes, 32 * 1024 * 1024);
+    assert_eq!(fwe_over_llama.min_free_pct, 12.5);
+    assert_eq!(fwe_over_llama.queue_max, 5);
+    assert_eq!(fwe_over_llama.stream_min_bytes, 256 * 1024 * 1024);
+
+    let llama_only = super::resolve_disk_cache(
+        Default::default(),
+        env(&[
+            ("LLAMA_PROMPT_CACHE_DISK", "/tmp/llama"),
+            ("LLAMA_PROMPT_CACHE_DISK_MIB", "48"),
+            ("LLAMA_PROMPT_CACHE_DISK_MIN_FREE_PCT", "33.0"),
+            ("LLAMA_PROMPT_CACHE_DISK_QUEUE", "6"),
+            ("LLAMA_PROMPT_CACHE_DISK_STREAM_MIB", "768"),
+        ]),
+    )?
+    .ok_or("llama_only")?;
+    assert_eq!(llama_only.dir, std::path::PathBuf::from("/tmp/llama"));
+    assert_eq!(llama_only.limit_bytes, 48 * 1024 * 1024);
+    assert_eq!(llama_only.min_free_pct, 33.0);
+    assert_eq!(llama_only.queue_max, 6);
+    assert_eq!(llama_only.stream_min_bytes, 768 * 1024 * 1024);
+    // An empty FWE_* value falls through to LLAMA_*.
+    let resolved = super::resolve_disk_cache(
+        Default::default(),
+        env(&[
+            ("FWE_PROMPT_CACHE_DISK", "   "),
+            ("LLAMA_PROMPT_CACHE_DISK", "/tmp/llama"),
+        ]),
+    )?
+    .ok_or("resolved")?;
+    assert_eq!(resolved.dir, std::path::PathBuf::from("/tmp/llama"));
+    // Invalid values are startup errors before the model is opened.
+    assert!(
+        super::resolve_disk_cache(
+            super::DiskCacheCliFlags {
+                dir: Some(std::path::PathBuf::from("/tmp/cache")),
+                mib: Some(u64::MAX),
+                ..Default::default()
+            },
+            no_env,
+        )
+        .is_err()
+    );
+    for bad in [100.5, f64::NAN, f64::INFINITY, -1.0] {
+        assert!(
+            super::resolve_disk_cache(
+                super::DiskCacheCliFlags {
+                    dir: Some(std::path::PathBuf::from("/tmp/cache")),
+                    min_free_pct: Some(bad),
+                    ..Default::default()
+                },
+                no_env,
+            )
+            .is_err(),
+            "min-free-pct {bad} must be rejected"
+        );
+    }
+    assert!(
+        super::resolve_disk_cache(
+            Default::default(),
+            env(&[("FWE_PROMPT_CACHE_DISK_MIB", "-1")]),
+        )
+        .is_err()
+    );
+    assert!(
+        super::resolve_disk_cache(
+            Default::default(),
+            env(&[("FWE_PROMPT_CACHE_DISK_MIN_FREE_PCT", "nope")]),
+        )
+        .is_err()
+    );
+    assert!(
+        super::resolve_disk_cache(
+            super::DiskCacheCliFlags {
+                dir: Some(std::path::PathBuf::from("   ")),
+                ..Default::default()
+            },
+            no_env,
+        )
+        .is_err(),
+        "blank --cache-disk path must fail before model open"
+    );
+
+    // End-to-end `cmd_serve` CLI flag parsing: missing/invalid values fail before model open,
+    // and valid values for all five `--cache-disk*` flags parse cleanly and reach model open.
+    for bad_flags in [
+        vec!["--cache-disk"],
+        vec!["--cache-disk", ""],
+        vec!["--cache-disk-mib"],
+        vec!["--cache-disk-mib", "nope"],
+        vec!["--cache-disk-mib", "18446744073709551615"],
+        vec!["--cache-disk-min-free-pct"],
+        vec!["--cache-disk-min-free-pct", "nope"],
+        vec!["--cache-disk-min-free-pct", "100.5"],
+        vec!["--cache-disk-min-free-pct", "-0.5"],
+        vec!["--cache-disk-queue"],
+        vec!["--cache-disk-queue", "-1"],
+        vec!["--cache-disk-stream-mib"],
+        vec!["--cache-disk-stream-mib", "nope"],
+        vec!["--cache-disk-stream-mib", "18446744073709551615"],
+    ] {
+        let mut args = vec!["/nonexistent/model.gguf".to_owned()];
+        args.extend(bad_flags.iter().map(|s| (*s).to_owned()));
+        let Err(err) = super::cmd_serve(&args) else {
+            return Err(format!("bad disk flags {bad_flags:?} must fail").into());
+        };
+        assert!(
+            !err.to_string().contains("No such file"),
+            "bad disk flags {bad_flags:?} must fail before model open, got: {err}"
+        );
+    }
+    let valid_args: Vec<String> = [
+        "/nonexistent/model.gguf",
+        "--cache-disk",
+        "/tmp/fwe-disk-flag-parse-check",
+        "--cache-disk-mib",
+        "64",
+        "--cache-disk-min-free-pct",
+        "15.0",
+        "--cache-disk-queue",
+        "4",
+        "--cache-disk-stream-mib",
+        "512",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let Err(open_err) = super::cmd_serve(&valid_args) else {
+        return Err("expected nonexistent model open failure".into());
+    };
+    assert!(
+        open_err.to_string().contains("No such file")
+            || open_err.to_string().contains("nonexistent"),
+        "valid --cache-disk* flags must reach model open, got: {open_err}"
+    );
+    Ok(())
+}
+
+/// When the highest-scoring disk entry's state blob is corrupt, `restore_disk_entry_with_retry`
+/// unlinks it, resets the slot cleanly, and retries once — succeeding on another matching
+/// entry (whether in RAM or on disk) with bit-exact tokens. Also verifies bounded `--cache-ram`
+/// exact-cap and oversize spillover (including on outgrow `move_conversation` and prefix
+/// erasure from RAM when a longer state parks straight to disk).
+#[test]
+fn disk_prompt_cache_retries_onto_fallback_and_spills_oversize_across_moves() -> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+
+    // 1. Corrupt top disk winner -> retry succeeds on (a) a valid RAM fallback and (b) a
+    //    valid older disk fallback.
+    for fallback_in_ram in [true, false] {
+        let cache_dir = tempfile::tempdir()?;
+        let settings = SlotSettings {
+            max_seq_len: 64,
+            use_mtp: false,
+            spec_ngram: 0,
+            spec_draft_max: None,
+            ctx_checkpoints: 8,
+            checkpoint_min_step: 1,
+            cache_ram: if fallback_in_ram {
+                PromptCacheLimit::Unlimited
+            } else {
+                PromptCacheLimit::Disabled
+            },
+        };
+        let p1: Vec<u32> = (10..22u32).collect();
+        // Probe `p1`'s first generated token so `p2` diverges after token 12 and holds
+        // only checkpoints >= 16 (so running `p1` later will never match `p2`).
+        let p1_first_gen = {
+            let mut probe = qwen4_slot(
+                &shard,
+                SlotSettings {
+                    cache_ram: PromptCacheLimit::Disabled,
+                    ..settings
+                },
+                &[],
+                1,
+            )?;
+            let _ = run_cached(&mut probe, &p1, 2)?;
+            probe.committed_tokens(0).ok_or("probe")?[12]
+        };
+        let diverge_tok = if p1_first_gen == 180 { 181 } else { 180 };
+        let mut p2 = p1.clone();
+        p2.extend_from_slice(&[diverge_tok, 182, 183, 184]);
+
+        let b2_committed = {
+            let mut seed = qwen4_slot(
+                &shard,
+                SlotSettings {
+                    cache_ram: PromptCacheLimit::Disabled,
+                    ..settings
+                },
+                &[],
+                1,
+            )?;
+            seed.set_disk_prompt_cache(open_disk_cache(cache_dir.path(), 0, 0, 0, 0.0)?);
+            let _ = run_cached(&mut seed, &p2, 2)?;
+            let committed = seed.committed_tokens(0).ok_or("b2 resident")?.to_vec();
+            let _ = run_cached(&mut seed, &(200..208u32).collect::<Vec<u32>>(), 1)?;
+            committed
+        };
+        let disk_winner_path = disk_cache_files(cache_dir.path(), ".bin")?
+            .into_iter()
+            .next()
+            .ok_or("seeded disk winner")?;
+        let winner_len = std::fs::metadata(&disk_winner_path)?.len();
+        let mut winner_bytes = std::fs::read(&disk_winner_path)?;
+        winner_bytes[(winner_len / 2) as usize] ^= 0x5A;
+        std::fs::write(&disk_winner_path, winner_bytes)?;
+
+        // Open `slot` after `seed` dropped the directory lock so it indexes the
+        // corrupt-body (valid-header) `b2_committed` file (checkpoints >= 16), then run
+        // `p1` (12 tokens, so it never touches `b2_committed`) and displace `p1` (with
+        // its valid 12-token checkpoint!) into RAM or disk (`(220..228)`).
+        let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+        slot.set_disk_prompt_cache(open_disk_cache(cache_dir.path(), 0, 0, 0, 0.0)?);
+        let (_, p1_cache_n) = run_cached(&mut slot, &p1, 2)?;
+        assert_eq!(p1_cache_n, 0, "p1 is shorter than b2's 16-token checkpoint");
+        let _ = run_cached(&mut slot, &(220..228u32).collect::<Vec<u32>>(), 1)?;
+
+        // Now ask for a continuation of `b2_committed`: `b2_committed` wins the first
+        // lookup (18-token whole prefix > p1's 12-token checkpoint), fails its state
+        // digest, gets deleted, resets the slot, and the retry restores `p1`'s 12-token
+        // checkpoint from RAM (`fallback_in_ram=true`) or disk (`fallback_in_ram=false`)!
+        let mut followup = b2_committed.clone();
+        followup.extend_from_slice(&[95, 96]);
+        let (generated, cache_n) = run_cached(&mut slot, &followup, 3)?;
+        assert_eq!(
+            cache_n, 12,
+            "fallback_in_ram={fallback_in_ram}: retry must recover the 12-token valid fallback"
+        );
+        assert!(!disk_winner_path.exists(), "corrupt disk winner deleted");
+        let mut cold = qwen4_slot(
+            &shard,
+            SlotSettings {
+                cache_ram: PromptCacheLimit::Disabled,
+                ctx_checkpoints: 0,
+                checkpoint_min_step: 0,
+                ..settings
+            },
+            &[],
+            1,
+        )?;
+        let (cold_gen, _) = run_cached(&mut cold, &followup, 3)?;
+        assert_eq!(generated, cold_gen);
+        assert_eq!(
+            slot.committed_tokens(0).ok_or("retry resident")?,
+            cold.committed_tokens(0).ok_or("cold resident")?,
+        );
+    }
+
+    // 2. Bounded `--cache-ram` exact-cap fit + oversize direct-to-disk spillover:
+    //    - Short A1 parks in RAM at exact `cap == a1_bytes`.
+    //    - Longer A2 (extending A1!) exceeds `cap`: A2 spills straight to disk AND erases
+    //      its obsolete shorter prefix A1 from RAM!
+    //    - On heterogeneous `[24, 64]` slots with `cap == small_bytes`, an outgrow
+    //      `move_conversation(0 -> 1)` whose displaced slot-1 conversation exceeds `cap`
+    //      leaves the existing small RAM entry intact and parks slot 1's oversized state
+    //      directly onto disk.
+    let probe_settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Unlimited,
+    };
+    let small_bytes = {
+        let mut probe = qwen4_slot(&shard, probe_settings, &[], 1)?;
+        let _ = run_cached(&mut probe, &(10..16u32).collect::<Vec<u32>>(), 2)?;
+        let _ = run_cached(&mut probe, &(200..206u32).collect::<Vec<u32>>(), 2)?;
+        probe.parked_entry_bytes_for_test(0).ok_or("small probe")?
+    };
+    let exact_ram_cap = NonZeroUsize::new(small_bytes).ok_or("small_bytes")?;
+
+    let cache_dir = tempfile::tempdir()?;
+    let capped_settings = SlotSettings {
+        cache_ram: PromptCacheLimit::Bounded(exact_ram_cap),
+        ..probe_settings
+    };
+    let mut slot = qwen4_slot(&shard, capped_settings, &[], 1)?;
+    slot.set_disk_prompt_cache(open_disk_cache(cache_dir.path(), 0, 0, 0, 0.0)?);
+    let _ = run_cached(&mut slot, &(10..16u32).collect::<Vec<u32>>(), 2)?;
+    let a1_committed = slot.committed_tokens(0).ok_or("A1")?.to_vec();
+    // Displace A1 with a larger prompt B (`> small_bytes`): A1 fits `exact_ram_cap` in RAM!
+    let _ = run_cached(&mut slot, &(100..124u32).collect::<Vec<u32>>(), 4)?;
+    assert_eq!(
+        slot.parked_entry_count_for_test(),
+        1,
+        "A1 fits exact RAM cap"
+    );
+    assert_eq!(slot.disk_entry_count_for_test(), 0);
+    // Now run A2 (extending A1 well past `small_bytes`!) -> takes A1 from RAM, then park a
+    // shorter prefix of C in RAM and a longer extension C2 that exceeds `exact_ram_cap`:
+    let mut a2 = a1_committed.clone();
+    a2.extend(30..50u32);
+    let _ = run_cached(&mut slot, &a2, 4)?;
+    assert_eq!(
+        slot.disk_entry_count_for_test(),
+        1,
+        "oversized B skipped RAM without evicting and parked straight on disk"
+    );
+    // Park short C1 (`len == A1.len()`) into RAM (displacing oversized A2 straight to disk),
+    // then run oversized C2 (extending C1!) without restoring C1 by keeping C1 in RAM while
+    // another slot/turn runs C2, or directly via 2-slot outgrow move:
+    drop(slot);
+
+    let move_dir = tempfile::tempdir()?;
+    let loaded_het = load_engine(
+        &shard,
+        EngineLoadOptions {
+            threads: 2,
+            max_seq_len: 64,
+            kv_precision: Some(KvPrecision::F32),
+            gpu_vram_bytes: 0,
+            fpga_cfg: None,
+            use_speculative: false,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+        },
+    )?;
+    let vocab = loaded_het.engine.vocab_size();
+    let mut het_slot = ModelSlot::with_slot_contexts(
+        loaded_het.engine,
+        capped_settings,
+        Arc::new(loaded_het.tokenizer),
+        vocab,
+        Vec::new(),
+        &[24, 64],
+    )?;
+    het_slot.set_disk_prompt_cache(open_disk_cache(move_dir.path(), 0, 0, 0, 0.0)?);
+    let cancel = AtomicBool::new(false);
+    let run_on = |slot: &mut ModelSlot,
+                  seq: usize,
+                  prompt: &[u32],
+                  max_tok: usize|
+     -> Result<usize, Box<dyn std::error::Error>> {
+        slot.admit_at(seq, greedy_request(prompt, max_tok), 0, 1)?;
+        loop {
+            if slot.step(seq, &cancel, &mut |_delta| {})? == StepStatus::Finished {
+                return Ok(slot.retire(seq)?.timings.cache_n);
+            }
+        }
+    };
+    // 1) C1 runs in slot 0 (still resident, RAM empty); C2 (extending C1 past `exact_ram_cap`)
+    //    runs in slot 1; S displaces C1 from slot 0 into RAM (`parked_entry_count == 1`);
+    //    L displaces oversized C2 from slot 1 straight to disk -> C2 erases obsolete C1 from RAM!
+    let _ = run_on(&mut het_slot, 0, &(10..16u32).collect::<Vec<u32>>(), 2)?;
+    let c1_committed = het_slot.committed_tokens(0).ok_or("C1")?.to_vec();
+    let mut c2_prompt = c1_committed.clone();
+    c2_prompt.extend(120..144u32);
+    let _ = run_on(&mut het_slot, 1, &c2_prompt, 4)?;
+    let _ = run_on(&mut het_slot, 0, &(50..56u32).collect::<Vec<u32>>(), 2)?;
+    let s_committed = het_slot.committed_tokens(0).ok_or("S")?.to_vec();
+    assert_eq!(
+        het_slot.parked_entry_count_for_test(),
+        1,
+        "C1 parked in RAM"
+    );
+    let _ = run_on(&mut het_slot, 1, &(160..184u32).collect::<Vec<u32>>(), 4)?;
+    let l_committed = het_slot.committed_tokens(1).ok_or("L")?.to_vec();
+    assert_eq!(
+        het_slot.disk_entry_count_for_test(),
+        1,
+        "oversized C2 parked straight on disk"
+    );
+    assert_eq!(
+        het_slot.parked_entry_count_for_test(),
+        0,
+        "C2 parking on disk erased obsolete shorter prefix C1 from RAM"
+    );
+
+    // 2) G displaces S from slot 0 into RAM (`exact_ram_cap`); outgrow move `0 -> 1`
+    //    displaces oversized L from slot 1 straight to disk without evicting S from RAM!
+    let _ = run_on(&mut het_slot, 0, &(30..36u32).collect::<Vec<u32>>(), 2)?;
+    let g_committed = het_slot.committed_tokens(0).ok_or("G")?.to_vec();
+    assert_eq!(het_slot.parked_entry_count_for_test(), 1, "S parked in RAM");
+    let mut g2 = g_committed.clone();
+    g2.extend(60..66u32);
+    het_slot.admit_at(0, greedy_request(&g2, 2), 0, 2)?;
+    let _ = het_slot.move_conversation(0, 1)?;
+    assert_eq!(
+        het_slot.parked_entry_count_for_test(),
+        1,
+        "oversized outgrow displacement must not evict S from RAM"
+    );
+    assert_eq!(
+        het_slot.disk_entry_count_for_test(),
+        2,
+        "oversized outgrow displacement spills L straight to disk alongside C2"
+    );
+    // Finish G2 on slot 1, then verify BOTH S (from RAM) and L (from disk) restore!
+    loop {
+        if het_slot.step(1, &cancel, &mut |_delta| {})? == StepStatus::Finished {
+            let _ = het_slot.retire(1)?;
+            break;
+        }
+    }
+
+    let mut s2 = s_committed.clone();
+    s2.push(99);
+    assert_eq!(
+        run_on(&mut het_slot, 0, &s2, 1)?,
+        s_committed.len(),
+        "S restored from RAM"
+    );
+
+    let mut l2 = l_committed.clone();
+    l2.push(98);
+    assert_eq!(
+        run_on(&mut het_slot, 1, &l2, 1)?,
+        l_committed.len(),
+        "L restored from disk"
+    );
+    Ok(())
+}
+
+/// Over the HTTP loopback, a conversation parks into the disk tier when an unrelated
+/// request takes the slot, and its next turn restores from the file.
+#[test]
+fn test_prompt_cache_disk_parks_and_restores_over_http() -> TestResult {
+    let cache_dir = tempfile::tempdir()?;
+    let (mut engine, log) =
+        FakeEngine::new(vec!["alpha "; RAM_TURN_MAX_TOKENS], Duration::ZERO, 1)?;
+    engine.set_prompt_cache(PromptCacheLimit::Disabled);
+    engine.set_disk_prompt_cache(open_disk_cache(cache_dir.path(), 0, 0, 0, 0.0)?);
+    let addr = start(engine)?;
+
+    let first = ram_content(&exchange(
+        addr,
+        &post(
+            "/v1/chat/completions",
+            &ram_chat_body("first turn topic."),
+            Some(API_KEY),
+        ),
+    )?)?;
+    wait_idle(addr)?;
+    let _ = ram_content(&exchange(
+        addr,
+        &post(
+            "/v1/chat/completions",
+            &ram_chat_body("unrelated second topic."),
+            Some(API_KEY),
+        ),
+    )?)?;
+    wait_idle(addr)?;
+    assert_eq!(
+        disk_cache_files(cache_dir.path(), ".bin")?.len(),
+        1,
+        "the first conversation parked on disk"
+    );
+
+    let followup = ram_content(&exchange(
+        addr,
+        &post(
+            "/v1/chat/completions",
+            &ram_followup_body("first turn topic.", &first, "and the follow-up?"),
+            Some(API_KEY),
+        ),
+    )?)?;
+    assert!(!followup.is_empty());
+    assert!(
+        *log.reused().last().ok_or("the restored turn")? > 0,
+        "the conversation restored from the disk tier: {:?}",
+        log.reused()
     );
     Ok(())
 }

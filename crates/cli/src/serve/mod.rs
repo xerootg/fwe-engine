@@ -41,6 +41,7 @@ mod http;
 mod jcs;
 mod metrics;
 mod prompt_cache;
+mod prompt_cache_disk;
 mod routes;
 mod sched;
 mod signals;
@@ -49,6 +50,7 @@ mod slot;
 mod tests;
 
 use http::{AuthPolicy, write_json_response};
+use prompt_cache_disk::{DiskCacheConfig, DiskCacheSettings, PromptCacheDisk};
 use routes::handle_connection;
 use sched::{
     ClassPriority, ClientClasses, DecodeBatchPlan, PinChoice, PinRefusal, RoundPlan, SchedPolicy,
@@ -627,6 +629,16 @@ fn resolve_slot_reserve(
     }
 }
 
+/// Raw `fwe serve` disk prompt-cache CLI flags resolved by [`resolve_disk_cache`].
+#[derive(Debug, Clone, Default)]
+struct DiskCacheCliFlags {
+    dir: Option<PathBuf>,
+    mib: Option<u64>,
+    min_free_pct: Option<f64>,
+    queue: Option<usize>,
+    stream_mib: Option<u64>,
+}
+
 /// Raw `fwe serve` round-scheduling CLI flags validated into [`SchedPolicy`] by
 /// [`resolve_sched_policy`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -639,6 +651,131 @@ struct SchedCliFlags {
     prefill_share_same: Option<f64>,
     prefill_same_free: Option<usize>,
     prefill_decode_share: bool,
+}
+
+/// Resolves one disk-cache setting: the CLI flag wins over `FWE_PROMPT_CACHE_DISK*`,
+/// which wins over the `LLAMA_PROMPT_CACHE_DISK*` fallback; empty or whitespace
+/// environment values count as unset.
+fn resolve_disk_setting<T>(
+    flag: &str,
+    cli: Option<T>,
+    fwe_var: &str,
+    llama_var: &str,
+    parse: impl Fn(&str) -> Result<T, String>,
+    default: T,
+    env_lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<T, String> {
+    if let Some(value) = cli {
+        return Ok(value);
+    }
+    for var in [fwe_var, llama_var] {
+        if let Some(raw) = env_lookup(var) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            return parse(trimmed)
+                .map_err(|err| format!("invalid {var} `{trimmed}` for `{flag}`: {err}"));
+        }
+    }
+    Ok(default)
+}
+
+fn parse_mib_setting(raw: &str) -> Result<u64, String> {
+    raw.parse::<u64>()
+        .map_err(|_| "expected a non-negative integer of MiB".to_owned())
+}
+
+fn parse_pct_setting(raw: &str) -> Result<f64, String> {
+    raw.parse().map_err(|_| "expected a percentage".to_owned())
+}
+
+/// Resolves the disk prompt-cache tier from the `--cache-disk*` flags with
+/// `FWE_PROMPT_CACHE_DISK*` and `LLAMA_PROMPT_CACHE_DISK*` environment fallbacks.
+/// `None` when no directory is configured: the disk tier is disabled.
+fn resolve_disk_cache(
+    flags: DiskCacheCliFlags,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<DiskCacheSettings>, String> {
+    // Every setting validates even when no directory is configured, so a malformed
+    // environment value fails at startup rather than silently doing nothing.
+    let mib = resolve_disk_setting(
+        "--cache-disk-mib",
+        flags.mib,
+        "FWE_PROMPT_CACHE_DISK_MIB",
+        "LLAMA_PROMPT_CACHE_DISK_MIB",
+        parse_mib_setting,
+        0,
+        &env_lookup,
+    )?;
+    let limit_bytes = mib
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| "--cache-disk-mib overflows the byte cap".to_owned())?;
+    let min_free_pct = resolve_disk_setting(
+        "--cache-disk-min-free-pct",
+        flags.min_free_pct,
+        "FWE_PROMPT_CACHE_DISK_MIN_FREE_PCT",
+        "LLAMA_PROMPT_CACHE_DISK_MIN_FREE_PCT",
+        parse_pct_setting,
+        20.0,
+        &env_lookup,
+    )?;
+    // Validated after resolution so the CLI flag gets the same rejection as the
+    // environment values.
+    if !min_free_pct.is_finite() || !(0.0..=100.0).contains(&min_free_pct) {
+        return Err(format!(
+            "--cache-disk-min-free-pct must be in 0.0..=100.0, got {min_free_pct}"
+        ));
+    }
+    let queue_max = resolve_disk_setting(
+        "--cache-disk-queue",
+        flags.queue,
+        "FWE_PROMPT_CACHE_DISK_QUEUE",
+        "LLAMA_PROMPT_CACHE_DISK_QUEUE",
+        |raw| {
+            raw.parse::<usize>()
+                .map_err(|_| "expected an integer >= 0".to_owned())
+        },
+        8,
+        &env_lookup,
+    )?;
+    let stream_mib = resolve_disk_setting(
+        "--cache-disk-stream-mib",
+        flags.stream_mib,
+        "FWE_PROMPT_CACHE_DISK_STREAM_MIB",
+        "LLAMA_PROMPT_CACHE_DISK_STREAM_MIB",
+        parse_mib_setting,
+        1024,
+        &env_lookup,
+    )?;
+    let stream_min_bytes = stream_mib
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| "--cache-disk-stream-mib overflows the byte threshold".to_owned())?;
+    let dir = if let Some(dir) = flags.dir {
+        Some(dir)
+    } else {
+        ["FWE_PROMPT_CACHE_DISK", "LLAMA_PROMPT_CACHE_DISK"]
+            .iter()
+            .find_map(|var| {
+                env_lookup(var)
+                    .map(|raw| raw.trim().to_owned())
+                    .filter(|raw| !raw.is_empty())
+                    .map(PathBuf::from)
+            })
+    };
+    let Some(dir) = dir else {
+        return Ok(None);
+    };
+    if dir.as_os_str().to_string_lossy().trim().is_empty() {
+        return Err("--cache-disk requires a non-empty directory path".to_owned());
+    }
+    Ok(Some(DiskCacheSettings {
+        dir,
+        limit_bytes,
+        min_free_pct,
+        queue_max,
+        stream_min_bytes,
+    }))
 }
 
 /// Resolves [`SchedPolicy`] from the `fwe serve` round-scheduling flags.
@@ -685,7 +822,7 @@ fn resolve_sched_policy(flags: SchedCliFlags) -> Result<SchedPolicy, String> {
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [(-cram | --cache-ram) MIB] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [(-cram | --cache-ram) MIB] [--cache-disk DIR [--cache-disk-mib MIB] [--cache-disk-min-free-pct PCT] [--cache-disk-queue N] [--cache-disk-stream-mib MIB]] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
@@ -713,6 +850,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut ctx_checkpoints: Option<usize> = None;
     let mut checkpoint_min_step: Option<usize> = None;
     let mut cache_ram_mib: Option<i64> = None;
+    let mut disk_flags = DiskCacheCliFlags::default();
     let mut raw_api_keys: Vec<String> = Vec::new();
     let mut api_key_files: Vec<PathBuf> = Vec::new();
     let mut api_key_env: Option<String> = None;
@@ -924,6 +1062,48 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
                         .map_err(|err| format!("invalid {flag} `{raw}`: {err}"))?,
                 );
             }
+            "--cache-disk" => {
+                i += 1;
+                disk_flags.dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--cache-disk requires a value")?,
+                ));
+            }
+            "--cache-disk-mib" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--cache-disk-mib requires a value")?;
+                disk_flags.mib = Some(
+                    raw.parse::<u64>()
+                        .map_err(|err| format!("invalid --cache-disk-mib `{raw}`: {err}"))?,
+                );
+            }
+            "--cache-disk-min-free-pct" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--cache-disk-min-free-pct requires a value")?;
+                disk_flags.min_free_pct =
+                    Some(raw.parse::<f64>().map_err(|err| {
+                        format!("invalid --cache-disk-min-free-pct `{raw}`: {err}")
+                    })?);
+            }
+            "--cache-disk-queue" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--cache-disk-queue requires a value")?;
+                disk_flags.queue = Some(
+                    raw.parse::<usize>()
+                        .map_err(|err| format!("invalid --cache-disk-queue `{raw}`: {err}"))?,
+                );
+            }
+            "--cache-disk-stream-mib" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--cache-disk-stream-mib requires a value")?;
+                disk_flags.stream_mib =
+                    Some(raw.parse::<u64>().map_err(|err| {
+                        format!("invalid --cache-disk-stream-mib `{raw}`: {err}")
+                    })?);
+            }
             "--parallel" => {
                 i += 1;
                 parallel = args.get(i).ok_or("--parallel requires a value")?.parse()?;
@@ -1109,6 +1289,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         |k| std::env::var(k).ok(),
     )?;
     let cache_ram = resolve_cache_ram(cache_ram_mib, |k| std::env::var(k).ok())?;
+    let disk_settings = resolve_disk_cache(disk_flags, |k| std::env::var(k).ok())?;
     let sched = resolve_sched_policy(sched_flags)?;
     if default_max_tokens == 0 {
         return Err("--default-max-tokens must be >= 1".into());
@@ -1242,6 +1423,9 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         },
     )?;
     let order_id = serve_order_id(compute_placement);
+    let arch_label = engine.arch_label();
+    let cache_key_order = order_id.clone().unwrap_or_else(|| "untracked".to_owned());
+    let model_weights_key = model_weights.clone();
     let load_secs = t_load.elapsed().as_secs_f64();
 
     if use_mtp && !engine.has_mtp() {
@@ -1328,7 +1512,23 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         stop_token_ids,
         &slot_contexts_for_engine,
     )?;
+    if let Some(disk_settings) = disk_settings {
+        // The cache key follows everything a parked state cannot restore across: the
+        // architecture, the exact weights, the arithmetic order, the KV precision, and
+        // whether MTP draft weights are in play.
+        let cache_key = format!(
+            "{}|weights={model_weights_key}|order={cache_key_order}|kv={resolved_kv:?}|mtp={use_mtp}",
+            arch_label,
+        );
+        if let Some(disk) = PromptCacheDisk::open(DiskCacheConfig {
+            settings: disk_settings,
+            key: cache_key,
+        })? {
+            slot.set_disk_prompt_cache(disk);
+        }
+    }
     run_slot_worker(&mut slot, &shared, &jobs);
+    slot.flush_prompt_cache_to_disk();
     Ok(())
 }
 

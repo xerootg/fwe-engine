@@ -106,6 +106,14 @@ impl<T: Clone> SeqCheckpointRing<T> {
         self.entries.last().map(|entry| entry.token_count)
     }
 
+    /// Iterates the ring oldest-first as `(token_count, tokens, payload)` triples (the disk
+    /// tier's serialization order).
+    pub(super) fn iter_entries(&self) -> impl Iterator<Item = (usize, &[u32], &T)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.token_count, entry.tokens.as_ref(), &entry.payload))
+    }
+
     /// Whether an intermediate chunk boundary at `n_tokens` should capture: checkpoints are
     /// enabled, the boundary has tokens, and the first capture or one at least `min_step`
     /// past the newest.

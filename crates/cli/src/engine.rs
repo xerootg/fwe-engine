@@ -498,11 +498,9 @@ pub(crate) trait EngineHandle {
     fn rebind_checkpoint(&self, checkpoint: &EngineCheckpoint) -> Result<EngineCheckpoint, String>;
 
     /// Exact byte count [`Self::write_checkpoint`] emits for `checkpoint`.
-    #[cfg(test)]
     fn checkpoint_serialized_bytes(&self, checkpoint: &EngineCheckpoint) -> Result<usize, String>;
 
     /// Streams `checkpoint`'s copied state to `dst`, returning the byte count.
-    #[cfg(test)]
     fn write_checkpoint(
         &self,
         checkpoint: &EngineCheckpoint,
@@ -511,7 +509,6 @@ pub(crate) trait EngineHandle {
 
     /// Reads a checkpoint from `src`, validating it against this engine's configuration and
     /// binding it to the currently bound cache.
-    #[cfg(test)]
     fn read_checkpoint(&self, src: &mut dyn std::io::Read) -> Result<EngineCheckpoint, String>;
 }
 
@@ -1160,7 +1157,6 @@ where
         })
     }
 
-    #[cfg(test)]
     fn checkpoint_serialized_bytes(&self, checkpoint: &EngineCheckpoint) -> Result<usize, String> {
         let restored = checkpoint
             .inner
@@ -1173,7 +1169,6 @@ where
             .map_err(|err| err.to_string())
     }
 
-    #[cfg(test)]
     fn write_checkpoint(
         &self,
         checkpoint: &EngineCheckpoint,
@@ -1190,7 +1185,6 @@ where
             .map_err(|err| err.to_string())
     }
 
-    #[cfg(test)]
     fn read_checkpoint(&self, src: &mut dyn std::io::Read) -> Result<EngineCheckpoint, String> {
         let restored = self
             .runner
