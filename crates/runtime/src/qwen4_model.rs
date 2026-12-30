@@ -4783,7 +4783,7 @@ impl ModelRunner for Qwen4Runner {
             return Err(Qwen4RunnerError::CheckpointEmpty);
         }
         let mut w = HashingWriter::new(dst);
-        self.write_config_stream(&mut w)?;
+        self.write_config_stream(&mut w, state_io::STATE_MAGIC)?;
         self.write_state_body(&mut w, last_trunk_col)?;
         w.finish_trailer()?;
         Ok(w.total_bytes())
@@ -4798,12 +4798,12 @@ impl ModelRunner for Qwen4Runner {
             return Err(Qwen4RunnerError::CheckpointUnsupported);
         }
         let mut r = HashingReader::new(src);
-        let outcome = self
-            .read_state_body(&mut r)
-            .and_then(|()| r.finish_trailer().map_err(From::from));
-        if let Err(err) = outcome {
-            // No half-written state may survive: reset the bound conversation clean.
-            let _ = self.reset(weights);
+        let mut mutated = false;
+        if let Err(err) = self.read_state_body(&mut r, &mut mutated) {
+            if mutated {
+                // No half-written state may survive: reset the bound conversation clean.
+                let _ = self.reset(weights);
+            }
             return Err(err);
         }
         Ok(self.seq.cache().seq_len())
@@ -4879,7 +4879,7 @@ impl ModelRunner for Qwen4Runner {
             return Err(Qwen4RunnerError::CheckpointUnsupported);
         }
         let mut w = HashingWriter::new(dst);
-        self.write_config_stream(&mut w)?;
+        self.write_config_stream(&mut w, state_io::CHECKPOINT_MAGIC)?;
         let data = &checkpoint.data;
         state_io::write_len_u64(&mut w, data.seq_len)?;
         match data.mtp_seq_len {
@@ -4924,7 +4924,7 @@ impl ModelRunner for Qwen4Runner {
             return Err(Qwen4RunnerError::CheckpointUnsupported);
         }
         let mut r = HashingReader::new(src);
-        self.validate_config_stream(&mut r)?;
+        self.validate_config_stream(&mut r, state_io::CHECKPOINT_MAGIC)?;
         let n = state_io::read_len_u64(&mut r)?;
         let mtp_seq_len = match r.byte()? {
             0 => None,
@@ -5064,8 +5064,12 @@ impl ModelRunner for Qwen4Runner {
 impl Qwen4Runner {
     /// Writes the stream's opening magic, version, architecture tag, and this runner's
     /// configuration geometry (a reader validates every field against its own config).
-    fn write_config_stream(&self, w: &mut HashingWriter<'_>) -> std::io::Result<()> {
-        w.bytes(&state_io::STATE_MAGIC[..])?;
+    fn write_config_stream(
+        &self,
+        w: &mut HashingWriter<'_>,
+        magic: [u8; 4],
+    ) -> std::io::Result<()> {
+        w.bytes(&magic[..])?;
         w.u32(state_io::FORMAT_VERSION)?;
         w.u32(state_io::ARCH_QWEN4)?;
         let config = &self.config;
@@ -5107,12 +5111,16 @@ impl Qwen4Runner {
 
     /// Validates the stream header (magic, version, architecture, and every configuration
     /// field) against this runner's own configuration before any payload byte is read.
-    fn validate_config_stream(&self, r: &mut HashingReader<'_>) -> Result<(), Qwen4RunnerError> {
+    fn validate_config_stream(
+        &self,
+        r: &mut HashingReader<'_>,
+        expected_magic: [u8; 4],
+    ) -> Result<(), Qwen4RunnerError> {
         let mut magic = [0_u8; 4];
         r.read_into(&mut magic)?;
-        if magic != state_io::STATE_MAGIC && magic != state_io::CHECKPOINT_MAGIC {
+        if magic != expected_magic {
             return Err(Qwen4RunnerError::StateFormat(
-                "stream does not open with a state or checkpoint magic",
+                "stream magic does not match the expected stream kind",
             ));
         }
         let version = r.u32()?;
@@ -5406,11 +5414,16 @@ impl Qwen4Runner {
         Ok(())
     }
 
-    /// Reads and commits a full state payload into the bound conversation. Every geometry
-    /// check runs before the corresponding buffer is touched, and any failure leaves the
-    /// caller to reset the conversation cleanly.
-    fn read_state_body(&mut self, r: &mut HashingReader<'_>) -> Result<(), Qwen4RunnerError> {
-        self.validate_config_stream(r)?;
+    /// Reads and commits a full state payload into the bound conversation. Header and bounds
+    /// checks run before `*mutated` flips true, leaving the bound conversation untouched on
+    /// rejection; once payload writes start (`*mutated = true`), the trailer is verified
+    /// before committing and any failure resets the bound conversation cleanly.
+    fn read_state_body(
+        &mut self,
+        r: &mut HashingReader<'_>,
+        mutated: &mut bool,
+    ) -> Result<(), Qwen4RunnerError> {
+        self.validate_config_stream(r, state_io::STATE_MAGIC)?;
         let n = state_io::read_len_u64(r)?;
         let cache = self.seq.cache();
         if n == 0 || n > cache.max_seq_len() {
@@ -5427,11 +5440,6 @@ impl Qwen4Runner {
                         "stream MTP position exceeds the sequence length",
                     ));
                 }
-                if cache.mtp_seq_len().is_none() {
-                    return Err(Qwen4RunnerError::StateFormat(
-                        "stream carries MTP state but this runner has no draft head",
-                    ));
-                }
                 Some(m)
             }
             _ => {
@@ -5440,6 +5448,11 @@ impl Qwen4Runner {
                 ));
             }
         };
+        if mtp_seq_len.is_some() != cache.mtp_seq_len().is_some() {
+            return Err(Qwen4RunnerError::StateFormat(
+                "stream MTP presence does not match this runner",
+            ));
+        }
         let hc_dim = self.dims.hc_dim;
         let last_trunk_hidden = match r.byte()? {
             0 => None,
@@ -5461,6 +5474,7 @@ impl Qwen4Runner {
             }
         };
         // Payload begins: every following failure resets the bound conversation.
+        *mutated = true;
         self.seq.cache_mut().poisoned = true;
         for slot in &mut self.seq.cache_mut().layers {
             match slot {
@@ -5517,6 +5531,7 @@ impl Qwen4Runner {
         if let Some(mtp_indexer) = &mut self.seq.cache_mut().mtp_indexer {
             Self::read_indexer_state(r, mtp_indexer, mtp_seq_len.unwrap_or_default())?;
         }
+        r.finish_trailer().map_err(std::io::Error::from)?;
         // Commit: fresh write epochs, restored hidden column, healthy cache.
         self.seq.cache_mut().commit_restored_state(n, mtp_seq_len);
         self.stage_digests.clear();
@@ -9245,10 +9260,53 @@ mod state_stream_tests {
         Ok((tokens, digests))
     }
 
+    fn qwen4_stream_config(precision: KvPrecision) -> Result<Qwen4Config, Qwen4Error> {
+        if precision != KvPrecision::Q8_0 {
+            return tiny_qwen4_config();
+        }
+        let ple = fwe_core::qwen4::PleSpec::new(
+            1,
+            4,
+            16,
+            64,
+            3,
+            2,
+            4,
+            4,
+            2,
+            3,
+            vec![3, 5, 7],
+            vec![0, 7, 16, 27],
+            vec![7, 9, 11, 13],
+        )?;
+        Qwen4Config::new(
+            16,
+            64,
+            64,
+            1e-6,
+            false,
+            2,
+            vec![
+                LayerKind::LinearAttention,
+                LayerKind::LinearAttention,
+                LayerKind::LinearAttention,
+                LayerKind::FullAttention,
+            ],
+            fwe_core::qwen4::HyperConnectionSpec::new(4, 8)?,
+            AttentionSpec::new(4, 2, 32, true)?,
+            QsaIndexerSpec::new(2, 1, 32, 4, 8)?,
+            fwe_core::config::LinearAttentionSpec::new(4, 2, 8, 4, 8)?,
+            fwe_core::qwen4::MoeSpec::new(8, 2, 16, 16)?,
+            fwe_core::config::RopeSpec::new(10_000_000.0, 8, 32, true, [2, 1, 1])?,
+            Some(ple),
+            fwe_core::config::MtpSpec::new(1, false),
+        )
+    }
+
     /// Captures at `n` (covering every `N mod 4` indexer k-pool phase), restores into a
     /// fresh runner, and asserts byte identity plus greedy and MTP-draft parity.
     fn round_trip(n: usize, precision: KvPrecision) -> TestResult {
-        let cfg = tiny_qwen4_config()?;
+        let cfg = qwen4_stream_config(precision)?;
         let vocab = cfg.vocab_size();
         let prompt: Vec<u32> = (0..n as u32).map(|i| (i * 7 % 60) + 1).collect();
         let mut writer = Qwen4Runner::new_boxed(cfg.clone(), 64, precision)?;
@@ -9306,6 +9364,7 @@ mod state_stream_tests {
         for n in [4usize, 5, 6, 7] {
             round_trip(n, KvPrecision::F32)?;
             round_trip(n, KvPrecision::F16)?;
+            round_trip(n, KvPrecision::Q8_0)?;
         }
         Ok(())
     }
@@ -9327,9 +9386,9 @@ mod state_stream_tests {
             stream
         };
 
-        // Truncation and a flipped byte both leave the pre-existing conversation intact
-        // (reset, never half-written).
-        for cut in [10usize, stream.len() / 2] {
+        // Header truncation leaves the pre-existing conversation untouched; mid-payload cuts
+        // reset the half-written conversation clean.
+        for (cut, expect_len) in [(10usize, 1usize), (stream.len() / 2, 0)] {
             let mut reader = Qwen4Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
             let mut r = SyntheticQwen4Weights::new(cfg.clone());
             let _ = reader.forward_columns(&mut r, &[9])?;
@@ -9338,7 +9397,12 @@ mod state_stream_tests {
                     .read_state(&mut r, &mut Cursor::new(&stream[..cut]))
                     .is_err()
             );
-            assert_eq!(reader.cache().seq_len(), 0, "cut at {cut} resets clean");
+            assert_eq!(
+                reader.cache().seq_len(),
+                expect_len,
+                "cut at {cut} leaves expected length {expect_len}"
+            );
+            assert!(!reader.cache().is_poisoned());
         }
         let mut flipped = stream.clone();
         let mid = flipped.len() * 3 / 4;
@@ -9371,25 +9435,44 @@ mod state_stream_tests {
         );
         assert_eq!(reader.cache().seq_len(), 0);
 
-        // A sequence length past the target window is rejected before any mutation.
+        // Zero or oversized sequence lengths and wrong magics fail before mutating the bound conversation.
         let seq_len_offset = find_u64(&stream, prompt.len() as u64).ok_or("seq_len offset")?;
-        let mut big = stream.clone();
-        big[seq_len_offset..seq_len_offset + 8].copy_from_slice(&65_u64.to_le_bytes());
-        let big = seal(big);
-        let mut reader = Qwen4Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
-        let mut r = SyntheticQwen4Weights::new(cfg.clone());
-        let _ = reader.forward_columns(&mut r, &[9])?;
-        assert!(reader.read_state(&mut r, &mut Cursor::new(&big)).is_err());
-        assert_eq!(reader.cache().seq_len(), 0);
+        for bad_len in [0_u64, 65_u64] {
+            let mut bad = stream.clone();
+            bad[seq_len_offset..seq_len_offset + 8].copy_from_slice(&bad_len.to_le_bytes());
+            let bad = seal(bad);
+            let mut reader = Qwen4Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
+            let mut r = SyntheticQwen4Weights::new(cfg.clone());
+            let _ = reader.forward_columns(&mut r, &[9, 10])?;
+            assert!(reader.read_state(&mut r, &mut Cursor::new(&bad)).is_err());
+            assert_eq!(reader.cache().seq_len(), 2);
+        }
 
-        // Wrong architecture tag.
+        // Wrong architecture tag and cross-kind magic (`FWEC` vs `FWES`) fail without touching state.
         let mut other_arch = stream.clone();
         other_arch[8] ^= 0xff;
         let mut reader = Qwen4Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
         let mut r = SyntheticQwen4Weights::new(cfg.clone());
+        let _ = reader.forward_columns(&mut r, &[9])?;
         assert!(
             reader
                 .read_state(&mut r, &mut Cursor::new(&other_arch))
+                .is_err()
+        );
+        assert_eq!(reader.cache().seq_len(), 1);
+        let ckpt = writer.capture_checkpoint(&w, Some(prompt.len() - 1))?;
+        let mut ckpt_stream = Vec::new();
+        writer.write_checkpoint(&w, &ckpt, &mut ckpt_stream)?;
+        assert_eq!(&ckpt_stream[..4], &state_io::CHECKPOINT_MAGIC);
+        assert!(
+            reader
+                .read_state(&mut r, &mut Cursor::new(&ckpt_stream))
+                .is_err()
+        );
+        assert_eq!(reader.cache().seq_len(), 1);
+        assert!(
+            reader
+                .read_checkpoint(&r, &mut Cursor::new(&stream))
                 .is_err()
         );
         Ok(())
@@ -9402,7 +9485,8 @@ mod state_stream_tests {
         let mut w = SyntheticQwen4Weights::new(cfg.clone());
         let prompt: Vec<u32> = (0..6u32).map(|i| (i * 7 % 60) + 1).collect();
         let _ = writer.forward_columns(&mut w, &prompt)?;
-        let checkpoint: Qwen4Checkpoint = writer.capture_checkpoint(&w, Some(0))?;
+        let checkpoint: Qwen4Checkpoint = writer.capture_checkpoint(&w, Some(prompt.len() - 1))?;
+        assert!(checkpoint.data.last_trunk_hidden.is_some());
         let mut stream = Vec::new();
         writer.write_checkpoint(&w, &checkpoint, &mut stream)?;
 

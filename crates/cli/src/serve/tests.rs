@@ -12998,65 +12998,78 @@ fn ram_cache_settings(max_seq_len: usize, cache_ram: PromptCacheLimit) -> SlotSe
 #[test]
 fn ram_prompt_cache_parks_and_restores_across_unrelated_turns() -> TestResult {
     let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
-    let settings = ram_cache_settings(64, PromptCacheLimit::Unlimited);
-    let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
+    // Conversation A turn 1 (cold), tested both plain and with MTP + n-gram speculation so
+    // the restored last-trunk-hidden column and MTP draft cache are exercised end to end.
+    for use_mtp in [false, true] {
+        let settings = SlotSettings {
+            max_seq_len: 64,
+            use_mtp,
+            spec_ngram: if use_mtp { 2 } else { 0 },
+            spec_draft_max: use_mtp.then_some(2),
+            ctx_checkpoints: 0,
+            checkpoint_min_step: 0,
+            cache_ram: PromptCacheLimit::Unlimited,
+        };
+        let mut slot = qwen4_slot(&shard, settings, &[], 1)?;
 
-    // Conversation A turn 1 (cold).
-    let a_prompt: Vec<u32> = (10..22u32).collect();
-    let (a1_generated, a1_cache_n) = run_cached(&mut slot, &a_prompt, 3)?;
-    assert_eq!(a1_cache_n, 0, "turn 1 is cold");
-    assert!(a1_generated > 0);
-    let a_committed = slot.committed_tokens(0).ok_or("A resident")?.to_vec();
+        let a_prompt: Vec<u32> = (10..22u32).collect();
+        let (a1_generated, a1_cache_n) = run_cached(&mut slot, &a_prompt, 4)?;
+        assert_eq!(a1_cache_n, 0, "use_mtp={use_mtp}: turn 1 is cold");
+        assert!(a1_generated > 0);
+        let a_committed = slot.committed_tokens(0).ok_or("A resident")?.to_vec();
 
-    // Conversation B turn 1: unrelated, so A parks and the slot resets.
-    let b_prompt: Vec<u32> = (200..212u32).collect();
-    let (b1_generated, b1_cache_n) = run_cached(&mut slot, &b_prompt, 3)?;
-    assert_eq!(b1_cache_n, 0);
-    assert!(b1_generated > 0);
-    let b_committed = slot.committed_tokens(0).ok_or("B resident")?.to_vec();
+        // Conversation B turn 1: unrelated, so A parks and the slot resets.
+        let b_prompt: Vec<u32> = (200..212u32).collect();
+        let (b1_generated, b1_cache_n) = run_cached(&mut slot, &b_prompt, 4)?;
+        assert_eq!(b1_cache_n, 0);
+        assert!(b1_generated > 0);
+        let b_committed = slot.committed_tokens(0).ok_or("B resident")?.to_vec();
 
-    // Conversation A turn 2: restores A from the RAM cache and evaluates only the suffix.
-    let mut a2_prompt = a_committed.clone();
-    a2_prompt.extend_from_slice(&[90, 91, 92]);
-    let (a2_generated, a2_cache_n) = run_cached(&mut slot, &a2_prompt, 3)?;
-    assert_eq!(
-        a2_cache_n,
-        a_committed.len(),
-        "turn 2 reuses A's whole parked state"
-    );
-    // Bit-exact against a cold run of the same prompt on a cache-disabled slot.
-    let mut cold = qwen4_slot(
-        &shard,
-        ram_cache_settings(64, PromptCacheLimit::Disabled),
-        &[],
-        1,
-    )?;
-    let cold_run = run_cached(&mut cold, &a2_prompt, 3)?;
-    assert_eq!(a2_generated, cold_run.0, "the restored run is bit-exact");
-    assert_eq!(
-        slot.committed_tokens(0).ok_or("A turn 2 resident")?,
-        cold.committed_tokens(0).ok_or("cold resident")?,
-        "restored and cold residents agree token for token"
-    );
+        // Conversation A turn 2: restores A from the RAM cache and evaluates only the suffix.
+        let mut a2_prompt = a_committed.clone();
+        a2_prompt.extend_from_slice(&[90, 91, 92]);
+        let (a2_generated, a2_cache_n) = run_cached(&mut slot, &a2_prompt, 4)?;
+        assert_eq!(
+            a2_cache_n,
+            a_committed.len(),
+            "use_mtp={use_mtp}: turn 2 reuses A's whole parked state"
+        );
+        // Bit-exact against a cold run of the same prompt on a cache-disabled slot.
+        let cold_settings = SlotSettings {
+            cache_ram: PromptCacheLimit::Disabled,
+            ..settings
+        };
+        let mut cold = qwen4_slot(&shard, cold_settings, &[], 1)?;
+        let cold_run = run_cached(&mut cold, &a2_prompt, 4)?;
+        assert_eq!(
+            a2_generated, cold_run.0,
+            "use_mtp={use_mtp}: the restored run is bit-exact"
+        );
+        assert_eq!(
+            slot.committed_tokens(0).ok_or("A turn 2 resident")?,
+            cold.committed_tokens(0).ok_or("cold resident")?,
+            "use_mtp={use_mtp}: restored and cold residents agree token for token"
+        );
 
-    // Conversation B turn 2 also restores B (A parks again first).
-    let mut b2_prompt = b_committed.clone();
-    b2_prompt.extend_from_slice(&[93, 94]);
-    let (_, b2_cache_n) = run_cached(&mut slot, &b2_prompt, 2)?;
-    assert_eq!(
-        b2_cache_n,
-        b_committed.len(),
-        "B restores from the RAM cache"
-    );
+        // Conversation B turn 2 also restores B (A parks again first).
+        let mut b2_prompt = b_committed.clone();
+        b2_prompt.extend_from_slice(&[93, 94]);
+        let (_, b2_cache_n) = run_cached(&mut slot, &b2_prompt, 3)?;
+        assert_eq!(
+            b2_cache_n,
+            b_committed.len(),
+            "use_mtp={use_mtp}: B restores from the RAM cache"
+        );
 
-    // The metrics counted every reused prompt token.
-    let mut metrics = slot.take_metrics();
-    metrics.settle_prompt_window(true);
-    assert!(
-        counter_sample(&mut metrics, "prompt_tokens_cached_total")?
-            >= (a2_cache_n + b2_cache_n) as u64,
-        "cached tokens are counted"
-    );
+        // The metrics counted every reused prompt token.
+        let mut metrics = slot.take_metrics();
+        metrics.settle_prompt_window(true);
+        assert!(
+            counter_sample(&mut metrics, "prompt_tokens_cached_total")?
+                >= (a2_cache_n + b2_cache_n) as u64,
+            "use_mtp={use_mtp}: cached tokens are counted"
+        );
+    }
     Ok(())
 }
 
@@ -13265,10 +13278,11 @@ fn engine_state_and_checkpoint_streams_round_trip_through_the_handle() -> TestRe
     assert_eq!(trunk_pos, prompt.len());
 
     // Full state stream: byte count matches the written bytes, and restoring it after a
-    // reset lands back at the same trunk position.
-    let state_size = engine.state_serialized_bytes(Some(0))?;
+    // reset lands back at the same trunk position and preserves the last hidden column.
+    let last_col = Some(prompt.len() - 1);
+    let state_size = engine.state_serialized_bytes(last_col)?;
     let mut state_buf = Vec::with_capacity(state_size);
-    let written = engine.write_state(Some(0), &mut state_buf)?;
+    let written = engine.write_state(last_col, &mut state_buf)?;
     assert_eq!(
         state_size, written,
         "state_serialized_bytes matches write_state"
@@ -13278,6 +13292,7 @@ fn engine_state_and_checkpoint_streams_round_trip_through_the_handle() -> TestRe
     let restored_n = engine.read_state(&mut std::io::Cursor::new(&state_buf))?;
     assert_eq!(restored_n, prompt.len());
     assert_eq!(engine.trunk_position(), trunk_pos);
+    assert!(engine.has_last_hidden(0));
 
     // Checkpoint stream: the compact form is smaller than the full state and restores too.
     let ckpt = engine.capture_checkpoint(Some(0))?;
@@ -13330,101 +13345,172 @@ fn ram_content(response: &str) -> Result<String, Box<dyn std::error::Error>> {
         .to_owned())
 }
 
-/// A request pinned to an empty slot restores its conversation from the RAM prompt cache,
-/// and the scheduler signals stay untouched by the parked entries.
+/// A request explicitly pinned via `fwe_slot` to an empty slot restores its conversation
+/// from the RAM prompt cache after that conversation was evicted from another slot, while
+/// bystander idle slots keep their published epoch and chain (`§RAM prompt cache`).
 #[test]
 fn test_prompt_cache_used_when_slot_pinned_by_id_is_empty() -> TestResult {
     let (mut engine, log) = FakeEngine::new(vec!["x "; RAM_TURN_MAX_TOKENS], Duration::ZERO, 2)?;
     engine.set_prompt_cache(PromptCacheLimit::Unlimited);
     let addr = start(engine)?;
 
-    // Conversation A lands in slot 0 (scheduler fills the emptiest slot first).
+    let s0 = signals_now(addr)?;
+    let instance = s0["instance"].as_str().ok_or("instance")?.to_owned();
+
+    // 1. Run Conversation A pinned to slot 0 (`epoch: 0`).
+    let mut a1_body = ram_chat_body("Paris weather report across several districts.");
+    a1_body["fwe_slot"] = json!({"instance": instance, "id": 0, "epoch": 0});
     let first = ram_content(&exchange(
         addr,
-        &post(
-            "/v1/chat/completions",
-            &ram_chat_body("hello "),
-            Some(API_KEY),
-        ),
+        &post("/v1/chat/completions", &a1_body, Some(API_KEY)),
     )?)?;
-    // An unrelated conversation B parks A and takes a slot.
+    wait_idle(addr)?;
+    let s1 = signals_now(addr)?;
+    let a_resident_len = s1["slots"][0]["cached_tokens"]
+        .as_u64()
+        .ok_or("A cached_tokens")? as usize;
+    assert!(a_resident_len > 0);
+    let slot0_epoch1 = s1["slots"][0]["epoch"].as_u64().ok_or("slot 0 epoch")?;
+
+    // 2. Run unrelated Conversation B ALSO pinned to slot 0, evicting A out of slot 0 into
+    //    the RAM prompt cache while leaving slot 1 completely empty (`epoch == 0`).
+    let mut b_body = ram_chat_body("Completely unrelated astronomy lecture.");
+    b_body["fwe_slot"] = json!({"instance": instance, "id": 0, "epoch": slot0_epoch1});
     let _ = ram_content(&exchange(
         addr,
-        &post(
-            "/v1/chat/completions",
-            &ram_chat_body("unrelated"),
-            Some(API_KEY),
-        ),
+        &post("/v1/chat/completions", &b_body, Some(API_KEY)),
     )?)?;
-    // A's follow-up turn, pinned to the slot that is NOT holding A: the RAM cache restores it.
+    wait_idle(addr)?;
+    let s2 = signals_now(addr)?;
+    let slot0_epoch2 = s2["slots"][0]["epoch"].as_u64().ok_or("slot 0 epoch 2")?;
+    let slot0_prefix_before = s2["slots"][0]["prefix"].clone();
+    assert_eq!(
+        s2["slots"][1]["epoch"],
+        json!(0),
+        "slot 1 never ran a request"
+    );
+    assert_eq!(s2["slots"][1]["cached_tokens"], json!(0), "slot 1 is empty");
+    assert!(s2["slots"][1]["prefix"].is_null());
+
+    // 3. Send A's follow-up explicitly pinned to EMPTY slot 1 (`id: 1, epoch: 0`): slot 1
+    //    must restore A from the RAM prompt cache and reuse all `a_resident_len` tokens.
+    let mut a2_body = ram_followup_body(
+        "Paris weather report across several districts.",
+        &first,
+        "And tomorrow?",
+    );
+    a2_body["fwe_slot"] = json!({"instance": instance, "id": 1, "epoch": 0});
     let second = ram_content(&exchange(
         addr,
-        &post(
-            "/v1/chat/completions",
-            &ram_followup_body("hello ", &first, "again "),
-            Some(API_KEY),
-        ),
+        &post("/v1/chat/completions", &a2_body, Some(API_KEY)),
     )?)?;
     assert!(!second.is_empty());
-    let reused = log.reused();
-    assert_eq!(reused.len(), 3, "{reused:?}");
-    assert_eq!(reused[0], 0, "A turn 1 is cold");
-    assert_eq!(reused[1], 0, "B turn 1 is cold");
-    assert!(
-        reused[2] > 0,
-        "A turn 2 pinned to an empty slot restores A from the RAM cache: {reused:?}"
+    wait_idle(addr)?;
+
+    assert_eq!(
+        log.slots(),
+        vec![0, 0, 1],
+        "A1 and B ran on slot 0, A2 on slot 1"
     );
-    // The signals stay at their fixed schema and reuse label.
-    let signals = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
-    let (status, text) = split_response(&signals)?;
-    assert_eq!(status, 200, "{text}");
-    let parsed: Value = serde_json::from_str(text)?;
-    assert_eq!(parsed["schema_version"], 5);
-    let slots = parsed["slots"].as_array().ok_or("slots array")?;
-    for slot in slots {
-        assert_eq!(slot["reuse"], "full_resident_prefix");
+    let reused = log.reused();
+    assert_eq!(
+        reused,
+        vec![0, 0, a_resident_len],
+        "empty pinned slot 1 restored A's full resident prefix from RAM cache"
+    );
+
+    // Bystander slot 0 kept its exact epoch and chain, and signals schema stays 5.
+    let s3 = signals_now(addr)?;
+    assert_eq!(s3["schema_version"], json!(5));
+    assert_eq!(s3["slots"][0]["epoch"], json!(slot0_epoch2));
+    assert_eq!(s3["slots"][0]["prefix"], slot0_prefix_before);
+    for slot in s3["slots"].as_array().ok_or("slots array")? {
+        assert_eq!(slot["reuse"], json!("full_resident_prefix"));
     }
     Ok(())
 }
 
-/// A slot holding a shorter resident prefix upgrades from the RAM cache entry that matches
-/// more of the prompt, and the superseded short conversation parks instead of duplicating.
+/// A slot holding a shorter resident prefix (`f_keep == 1.0`) upgrades from a RAM cache
+/// entry that holds a longer prefix of the same conversation (`f_keep == 1.0`, strictly more
+/// reusable tokens), without parking a redundant duplicate of the superseded shorter prefix.
 #[test]
 fn test_prompt_cache_used_when_slot_holds_a_shorter_prefix() -> TestResult {
     let (mut engine, log) = FakeEngine::new(vec!["x "; RAM_TURN_MAX_TOKENS], Duration::ZERO, 2)?;
     engine.set_prompt_cache(PromptCacheLimit::Unlimited);
     let addr = start(engine)?;
 
-    // Conversation A: a long first turn whose resident sequence is long.
-    let first = ram_content(&exchange(
+    let s0 = signals_now(addr)?;
+    let instance = s0["instance"].as_str().ok_or("instance")?.to_owned();
+
+    // 1. Warm slot 1 with Turn 1 of Conversation A (`n_short` resident tokens).
+    let mut t1_slot1 = ram_chat_body("Opening chapter of the design specification.");
+    t1_slot1["fwe_slot"] = json!({"instance": instance, "id": 1, "epoch": 0});
+    let ans1 = ram_content(&exchange(
         addr,
-        &post(
-            "/v1/chat/completions",
-            &ram_chat_body("a fairly long opening message"),
-            Some(API_KEY),
-        ),
+        &post("/v1/chat/completions", &t1_slot1, Some(API_KEY)),
     )?)?;
-    // A second conversation parks A and holds a short resident sequence.
+    wait_idle(addr)?;
+    let s1 = signals_now(addr)?;
+    let n_short = s1["slots"][1]["cached_tokens"]
+        .as_u64()
+        .ok_or("slot 1 n_short")? as usize;
+    let slot1_epoch = s1["slots"][1]["epoch"].as_u64().ok_or("slot 1 epoch")?;
+    assert!(n_short > 0);
+
+    // 2. Run Turn 2 of Conversation A pinned to slot 0 (`n_long > n_short` resident tokens).
+    let mut t2_slot0 = ram_followup_body(
+        "Opening chapter of the design specification.",
+        &ans1,
+        "Second chapter with detailed invariants and state layouts.",
+    );
+    t2_slot0["fwe_slot"] = json!({"instance": instance, "id": 0, "epoch": 0});
+    let ans2 = ram_content(&exchange(
+        addr,
+        &post("/v1/chat/completions", &t2_slot0, Some(API_KEY)),
+    )?)?;
+    wait_idle(addr)?;
+    let s2 = signals_now(addr)?;
+    let n_long = s2["slots"][0]["cached_tokens"]
+        .as_u64()
+        .ok_or("slot 0 n_long")? as usize;
+    let slot0_epoch = s2["slots"][0]["epoch"].as_u64().ok_or("slot 0 epoch")?;
+    assert!(
+        n_long > n_short,
+        "Turn 2 ({n_long}) is strictly longer than Turn 1 ({n_short})"
+    );
+
+    // 3. Evict slot 0's `n_long` state into the RAM prompt cache by running unrelated B on
+    //    slot 0. Now slot 0 holds B, slot 1 holds `n_short`, and the RAM cache holds `n_long`.
+    let mut b_slot0 = ram_chat_body("Unrelated botanical catalog.");
+    b_slot0["fwe_slot"] = json!({"instance": instance, "id": 0, "epoch": slot0_epoch});
     let _ = ram_content(&exchange(
         addr,
-        &post("/v1/chat/completions", &ram_chat_body("hi"), Some(API_KEY)),
+        &post("/v1/chat/completions", &b_slot0, Some(API_KEY)),
     )?)?;
-    // A's follow-up: the slot it lands on may hold only the short conversation, whose
-    // resident prefix matches fewer tokens than A's parked entry does — the cache upgrades.
-    let second = ram_content(&exchange(
+    wait_idle(addr)?;
+
+    // 4. Send Turn 3 pinned to slot 1 (which already holds `n_short` with `f_keep == 1.0`!).
+    //    Slot 1 must upgrade from the RAM cache and reuse `n_long` (`> n_short`) tokens.
+    let mut t3_slot1 = chat_body(false, RAM_TURN_MAX_TOKENS);
+    t3_slot1["messages"] = json!([
+        {"role": "user", "content": "Opening chapter of the design specification."},
+        {"role": "assistant", "content": ans1},
+        {"role": "user", "content": "Second chapter with detailed invariants and state layouts."},
+        {"role": "assistant", "content": ans2},
+        {"role": "user", "content": "Third chapter."},
+    ]);
+    t3_slot1["fwe_slot"] = json!({"instance": instance, "id": 1, "epoch": slot1_epoch});
+    let ans3 = ram_content(&exchange(
         addr,
-        &post(
-            "/v1/chat/completions",
-            &ram_followup_body("a fairly long opening message", &first, "and the sequel"),
-            Some(API_KEY),
-        ),
+        &post("/v1/chat/completions", &t3_slot1, Some(API_KEY)),
     )?)?;
-    assert!(!second.is_empty());
+    assert!(!ans3.is_empty());
+
+    assert_eq!(log.slots(), vec![1, 0, 0, 1]);
     let reused = log.reused();
-    assert_eq!(reused.len(), 3, "{reused:?}");
-    assert!(
-        reused[2] > 0,
-        "the follow-up reuses A's parked (or resident) prefix: {reused:?}"
+    assert_eq!(
+        reused[3], n_long,
+        "slot 1 upgraded from its {n_short}-token prefix to the parked {n_long}-token state: {reused:?}"
     );
     Ok(())
 }

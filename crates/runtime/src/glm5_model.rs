@@ -3115,7 +3115,7 @@ impl ModelRunner for Glm5Runner {
             return Err(Glm5RunnerError::CheckpointEmpty);
         }
         let mut w = HashingWriter::new(dst);
-        self.write_config_stream(&mut w)?;
+        self.write_config_stream(&mut w, state_io::STATE_MAGIC)?;
         self.write_state_body(&mut w, last_trunk_col)?;
         w.finish_trailer()?;
         Ok(w.total_bytes())
@@ -3130,12 +3130,12 @@ impl ModelRunner for Glm5Runner {
             return Err(Glm5RunnerError::CheckpointUnsupported);
         }
         let mut r = HashingReader::new(src);
-        let outcome = self
-            .read_state_body(&mut r)
-            .and_then(|()| r.finish_trailer().map_err(From::from));
-        if let Err(err) = outcome {
-            // No half-written state may survive: reset the bound conversation clean.
-            let _ = self.reset(weights);
+        let mut mutated = false;
+        if let Err(err) = self.read_state_body(&mut r, &mut mutated) {
+            if mutated {
+                // No half-written state may survive: reset the bound conversation clean.
+                let _ = self.reset(weights);
+            }
             return Err(err);
         }
         Ok(self.seq.cache().seq_len)
@@ -3209,7 +3209,7 @@ impl ModelRunner for Glm5Runner {
             return Err(Glm5RunnerError::CheckpointUnsupported);
         }
         let mut w = HashingWriter::new(dst);
-        self.write_config_stream(&mut w)?;
+        self.write_config_stream(&mut w, state_io::CHECKPOINT_MAGIC)?;
         let data = &checkpoint.data;
         state_io::write_len_u64(&mut w, data.seq_len)?;
         match data.mtp_seq_len {
@@ -3267,8 +3267,13 @@ impl ModelRunner for Glm5Runner {
             return Err(Glm5RunnerError::CheckpointUnsupported);
         }
         let mut r = HashingReader::new(src);
-        self.validate_config_stream(&mut r)?;
+        self.validate_config_stream(&mut r, state_io::CHECKPOINT_MAGIC)?;
         let n = state_io::read_len_u64(&mut r)?;
+        if n == 0 {
+            return Err(Glm5RunnerError::StateFormat(
+                "checkpoint position must be at least one token",
+            ));
+        }
         let mtp_seq_len = match r.byte()? {
             0 => None,
             1 => Some(state_io::read_len_u64(&mut r)?),
@@ -3291,7 +3296,13 @@ impl ModelRunner for Glm5Runner {
                 }
                 let mut hidden = vec![0.0_f32; hidden_len].into_boxed_slice();
                 r.f32_slice_finite(&mut hidden)?;
-                let mut hc_mean = vec![0.0_f32; hidden_len].into_boxed_slice();
+                let hc_mean_len = state_io::read_len_u32(&mut r)?;
+                if hc_mean_len != hidden_len {
+                    return Err(Glm5RunnerError::StateFormat(
+                        "checkpoint hc_mean width does not match this runner",
+                    ));
+                }
+                let mut hc_mean = vec![0.0_f32; hc_mean_len].into_boxed_slice();
                 r.f32_slice_finite(&mut hc_mean)?;
                 Some(SavedGlm5Hidden { hidden, hc_mean })
             }
@@ -3305,7 +3316,7 @@ impl ModelRunner for Glm5Runner {
         let mut dsa_layers = Vec::new();
         for mixer in self.config.spec().mixers() {
             match mixer {
-                Glm5Mixer::Kda => kda_layers.push(Self::read_kda_layer(&mut r, &self.config)?),
+                Glm5Mixer::Kda => kda_layers.push(Self::read_kda_layer(&mut r, &self.config, n)?),
                 Glm5Mixer::Dsa => {
                     let tail = Self::read_dsa_indexer_tail(&mut r, &self.config, n)?;
                     dsa_layers.push(DsaCheckpointIndexer {
@@ -3369,8 +3380,12 @@ impl ModelRunner for Glm5Runner {
 impl Glm5Runner {
     /// Writes the stream's opening magic, version, architecture tag, and this runner's
     /// configuration geometry (a reader validates every field against its own config).
-    fn write_config_stream(&self, w: &mut HashingWriter<'_>) -> std::io::Result<()> {
-        w.bytes(&state_io::STATE_MAGIC[..])?;
+    fn write_config_stream(
+        &self,
+        w: &mut HashingWriter<'_>,
+        magic: [u8; 4],
+    ) -> std::io::Result<()> {
+        w.bytes(&magic[..])?;
         w.u32(state_io::FORMAT_VERSION)?;
         w.u32(state_io::ARCH_GLM5)?;
         let config = &self.config;
@@ -3395,12 +3410,16 @@ impl Glm5Runner {
 
     /// Validates the stream header (magic, version, architecture, and every configuration
     /// field) against this runner's own configuration before any payload byte is read.
-    fn validate_config_stream(&self, r: &mut HashingReader<'_>) -> Result<(), Glm5RunnerError> {
+    fn validate_config_stream(
+        &self,
+        r: &mut HashingReader<'_>,
+        expected_magic: [u8; 4],
+    ) -> Result<(), Glm5RunnerError> {
         let mut magic = [0_u8; 4];
         r.read_into(&mut magic)?;
-        if magic != state_io::STATE_MAGIC && magic != state_io::CHECKPOINT_MAGIC {
+        if magic != expected_magic {
             return Err(Glm5RunnerError::StateFormat(
-                "stream does not open with a state or checkpoint magic",
+                "stream magic does not match the expected stream kind",
             ));
         }
         let version = r.u32()?;
@@ -3582,11 +3601,16 @@ impl Glm5Runner {
         Ok(())
     }
 
-    /// Reads and commits a full state payload into the bound conversation. Every geometry
-    /// check runs before the corresponding buffer is touched, and any failure leaves the
-    /// caller to reset the conversation cleanly.
-    fn read_state_body(&mut self, r: &mut HashingReader<'_>) -> Result<(), Glm5RunnerError> {
-        self.validate_config_stream(r)?;
+    /// Reads and commits a full state payload into the bound conversation. Every buffer and
+    /// the trailer checksum are validated before `*mutated` flips true, so any framing,
+    /// bounds, finiteness, or checksum failure leaves the bound conversation untouched.
+    fn read_state_body(
+        &mut self,
+        r: &mut HashingReader<'_>,
+        mutated: &mut bool,
+    ) -> Result<(), Glm5RunnerError> {
+        let f16_finite = |s: &[u16]| s.iter().all(|&h| (h & 0x7c00) != 0x7c00);
+        self.validate_config_stream(r, state_io::STATE_MAGIC)?;
         let n = state_io::read_len_u64(r)?;
         if n == 0 || n > self.max_seq_len {
             return Err(Glm5RunnerError::StateFormat(
@@ -3602,11 +3626,6 @@ impl Glm5Runner {
                         "stream MTP position exceeds the sequence length",
                     ));
                 }
-                if self.seq.cache().mtp_mla.is_none() {
-                    return Err(Glm5RunnerError::StateFormat(
-                        "stream carries MTP state but this runner has no draft head",
-                    ));
-                }
                 Some(m)
             }
             _ => {
@@ -3615,16 +3634,20 @@ impl Glm5Runner {
                 ));
             }
         };
+        if mtp_seq_len.is_some() != self.seq.cache().mtp_mla.is_some() {
+            return Err(Glm5RunnerError::StateFormat(
+                "stream MTP presence does not match this runner",
+            ));
+        }
         let router_ties = r.u64()?;
         let indexer_cut_ties = r.u64()?;
         let hidden = self.config.hidden();
-        let has_hc_mean = match r.byte()? {
-            0 => false,
+        let hc_mean = match r.byte()? {
+            0 => None,
             1 => {
-                let mut hc_mean = vec![0.0_f32; hidden].into_boxed_slice();
-                r.f32_slice_finite(&mut hc_mean)?;
-                self.seq.cache_mut().last_hc_mean.copy_from_slice(&hc_mean);
-                true
+                let mut values = vec![0.0_f32; hidden].into_boxed_slice();
+                r.f32_slice_finite(&mut values)?;
+                Some(values)
             }
             _ => {
                 return Err(Glm5RunnerError::StateFormat(
@@ -3664,6 +3687,11 @@ impl Glm5Runner {
             }
             let mut latent_rows = vec![0_u16; latent_len].into_boxed_slice();
             r.u16_slice(&mut latent_rows)?;
+            if !f16_finite(&latent_rows) {
+                return Err(Glm5RunnerError::StateFormat(
+                    "non-finite f16 in MTP latent stream",
+                ));
+            }
             let tail = Self::read_dsa_indexer_tail(r, &self.config, m)?;
             let open_rows = tail.open_rows;
             let pooled_keys = tail.pooled_keys;
@@ -3675,11 +3703,18 @@ impl Glm5Runner {
             }
             let mut history_data = vec![0_u16; hist_len].into_boxed_slice();
             r.u16_slice(&mut history_data)?;
+            if !f16_finite(&history_data) {
+                return Err(Glm5RunnerError::StateFormat(
+                    "non-finite f16 in MTP indexer history stream",
+                ));
+            }
             Some((latent_rows, open_rows, pooled_keys, history_data))
         } else {
             None
         };
-        // Payload read complete: validate and commit atomically.
+        r.finish_trailer()?;
+        // Payload and trailer verified: commit atomically.
+        *mutated = true;
         self.seq.cache_mut().poisoned = true;
         let mut kda_i = 0usize;
         let mut dsa_i = 0usize;
@@ -3719,9 +3754,15 @@ impl Glm5Runner {
         cache.seq_len = n;
         cache.router_ties = router_ties;
         cache.indexer_cut_ties = indexer_cut_ties;
-        cache.has_last_hc_mean = has_hc_mean;
-        if !has_hc_mean {
-            cache.last_hc_mean.fill(0.0);
+        match hc_mean {
+            Some(values) => {
+                cache.last_hc_mean.copy_from_slice(&values);
+                cache.has_last_hc_mean = true;
+            }
+            None => {
+                cache.last_hc_mean.fill(0.0);
+                cache.has_last_hc_mean = false;
+            }
         }
         cache.trunk_epochs.reset();
         cache.trunk_epochs.record_advance(n);
@@ -3745,21 +3786,23 @@ impl Glm5Runner {
         Ok(())
     }
 
-    /// Reads one KDA layer's `(conv_windows, recurrent_state)` pair, validating lengths
-    /// against the config before allocating the buffers.
+    /// Reads one KDA layer's `(conv_windows, recurrent_state)` pair, validating lengths,
+    /// finiteness, and unwritten conv-tap zeroes at boundary `n` before returning.
     fn read_kda_layer(
         r: &mut HashingReader<'_>,
         config: &Glm5Config,
+        n: usize,
     ) -> Result<KdaSavedState, Glm5RunnerError> {
         let kda_spec = config.kda();
+        let w_len = KDA_CONV_KERNEL - 1;
         let expected_conv = 3usize
-            .checked_mul(KDA_CONV_KERNEL - 1)
-            .and_then(|n| n.checked_mul(kda_spec.inner()))
+            .checked_mul(w_len)
+            .and_then(|v| v.checked_mul(kda_spec.inner()))
             .ok_or(CacheError::CapacityOverflow)?;
         let expected_rec = kda_spec
             .heads()
             .checked_mul(kda_spec.head_dim())
-            .and_then(|n| n.checked_mul(kda_spec.head_dim()))
+            .and_then(|v| v.checked_mul(kda_spec.head_dim()))
             .ok_or(CacheError::CapacityOverflow)?;
         let conv_len = state_io::read_len_u32(r)?;
         if conv_len != expected_conv {
@@ -3769,6 +3812,16 @@ impl Glm5Runner {
         }
         let mut conv_windows = vec![0.0_f32; conv_len].into_boxed_slice();
         r.f32_slice_finite(&mut conv_windows)?;
+        let unwritten = w_len.saturating_sub(n);
+        if unwritten > 0
+            && conv_windows
+                .chunks_exact(w_len)
+                .any(|win| win[..unwritten].iter().any(|v| v.to_bits() != 0))
+        {
+            return Err(Glm5RunnerError::StateFormat(
+                "stream KDA conv window carries non-zero unwritten taps",
+            ));
+        }
         let rec_len = state_io::read_len_u32(r)?;
         if rec_len != expected_rec {
             return Err(Glm5RunnerError::StateFormat(
@@ -3794,7 +3847,7 @@ impl Glm5Runner {
         let mut dsa_layers = Vec::new();
         for mixer in config.spec().mixers() {
             match mixer {
-                Glm5Mixer::Kda => kda_layers.push(Self::read_kda_layer(r, config)?),
+                Glm5Mixer::Kda => kda_layers.push(Self::read_kda_layer(r, config, n)?),
                 Glm5Mixer::Dsa => {
                     let latent_len = state_io::read_len_u32(r)?;
                     let expected_latent = n
@@ -3807,6 +3860,11 @@ impl Glm5Runner {
                     }
                     let mut latent_rows = vec![0_u16; latent_len].into_boxed_slice();
                     r.u16_slice(&mut latent_rows)?;
+                    if !latent_rows.iter().all(|&h| (h & 0x7c00) != 0x7c00) {
+                        return Err(Glm5RunnerError::StateFormat(
+                            "non-finite f16 in MLA latent stream",
+                        ));
+                    }
                     let tail = Self::read_dsa_indexer_tail(r, config, n)?;
                     dsa_layers.push(Glm5DsaFullState {
                         latent_rows,
@@ -3839,6 +3897,11 @@ impl Glm5Runner {
         }
         let mut open_rows = vec![0_u16; open_len].into_boxed_slice();
         r.u16_slice(&mut open_rows)?;
+        if !open_rows.iter().all(|&h| (h & 0x7c00) != 0x7c00) {
+            return Err(Glm5RunnerError::StateFormat(
+                "non-finite f16 in indexer open-pool stream",
+            ));
+        }
         let pooled_len = state_io::read_len_u32(r)?;
         let expected_pooled = (n / pool)
             .checked_mul(d_idx)
@@ -3850,6 +3913,11 @@ impl Glm5Runner {
         }
         let mut pooled_keys = vec![0_u16; pooled_len].into_boxed_slice();
         r.u16_slice(&mut pooled_keys)?;
+        if !pooled_keys.iter().all(|&h| (h & 0x7c00) != 0x7c00) {
+            return Err(Glm5RunnerError::StateFormat(
+                "non-finite f16 in indexer pooled-key stream",
+            ));
+        }
         let tail_count = state_io::read_len_u32(r)?;
         if tail_count != n % pool {
             return Err(Glm5RunnerError::StateFormat(
@@ -5536,26 +5604,50 @@ mod state_stream_tests {
         Ok((tokens, digests))
     }
 
-    /// Full-state round-trip into a fresh runner at every `N mod pool` phase, plus the
-    /// checkpoint path: a longer state captured at `N_full`, and the compact checkpoint at
-    /// `N` restored through `read_checkpoint` + `restore_checkpoint`.
+    /// Full-state AND compact-checkpoint round-trips into fresh runners at every `N mod pool`
+    /// phase (`N in {5, 6, 7, 8}`), generating 64 greedy tokens and asserting bit-exact token
+    /// IDs, stage digests, `saved_hidden`/`hc_mean` preservation, and `N - 1` credit-mismatch
+    /// divergence through the serialized form.
     fn round_trip(n: usize) -> TestResult {
         let cfg = tiny_test_config(8, 2, 1)?;
         let vocab = cfg.vocab_size();
         let pool = cfg.indexer().pool();
         assert_eq!(pool, 4, "the tiny fixture pools 4 tokens per block");
-        let prompt: Vec<u32> = (0..n as u32).map(|i| (i * 5 % 40) + 1).collect();
+        let full_tokens: Vec<u32> = (0..(n + 4) as u32).map(|i| (i * 5 % 40) + 1).collect();
+        let prompt = &full_tokens[..n];
+        let next_prompt_tok = full_tokens[n];
 
-        let mut writer = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut writer = Glm5Runner::new_boxed(cfg.clone(), 128, KvPrecision::F16)?;
         let mut w = SyntheticGlm5Weights::new(cfg.clone())?;
-        let first_logits = writer.forward_columns(&mut w, &prompt)?.to_vec();
+        let _ = writer.forward_columns(&mut w, prompt)?;
         let ties = (writer.router_ties(), writer.indexer_cut_ties());
+        let checkpoint_at_n = writer.capture_checkpoint(&w, Some(n - 1))?;
+        assert!(
+            checkpoint_at_n.data.saved_hidden.is_some(),
+            "checkpoint at {n} carries saved_hidden + hc_mean"
+        );
         let mut stream = Vec::new();
-        writer.write_state(&w, Some(0), &mut stream)?;
+        writer.write_state(&w, Some(n - 1), &mut stream)?;
+        assert_eq!(&stream[..4], &state_io::STATE_MAGIC);
 
-        let mut reader = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        // Uninterrupted reference: feed `next_prompt_tok` at position `n`, then generate 64
+        // greedy tokens.
+        let mut cold = Glm5Runner::new_boxed(cfg.clone(), 128, KvPrecision::F16)?;
+        let mut wc = SyntheticGlm5Weights::new(cfg.clone())?;
+        let _ = cold.forward_columns(&mut wc, prompt)?;
+        let cold_logits = cold.forward_columns(&mut wc, &[next_prompt_tok])?.to_vec();
+        let (cold_tokens, cold_digests) = greedy_run(&mut cold, &mut wc, &cold_logits, 64, vocab)?;
+
+        // 1. Full serialized state into a brand-new runner: byte-identical re-serialization,
+        //    64-token greedy parity, and deliberate `N - 1` credit-mismatch divergence.
+        let mut reader = Glm5Runner::new_boxed(cfg.clone(), 128, KvPrecision::F16)?;
         let mut r = SyntheticGlm5Weights::new(cfg.clone())?;
         assert_eq!(reader.read_state(&mut r, &mut Cursor::new(&stream))?, n);
+        assert!(
+            reader.trunk_hidden_col(0).is_some(),
+            "last trunk hidden restores at col 0"
+        );
+        assert!(reader.cache().has_last_hc_mean);
         assert_eq!(
             (reader.router_ties(), reader.indexer_cut_ties()),
             ties,
@@ -5568,48 +5660,76 @@ mod state_stream_tests {
             "the state re-serializes identically at n={n}"
         );
 
-        let mut cold = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
-        let mut wc = SyntheticGlm5Weights::new(cfg.clone())?;
-        let cold_logits = cold.forward_columns(&mut wc, &prompt)?.to_vec();
-        let (cold_tokens, cold_digests) = greedy_run(&mut cold, &mut wc, &cold_logits, 16, vocab)?;
-        let (hot_tokens, hot_digests) = greedy_run(&mut reader, &mut r, &first_logits, 16, vocab)?;
+        let hot_logits = reader.forward_columns(&mut r, &[next_prompt_tok])?.to_vec();
+        let (hot_tokens, hot_digests) = greedy_run(&mut reader, &mut r, &hot_logits, 64, vocab)?;
         assert_eq!(
             hot_tokens, cold_tokens,
-            "restored greedy decode matches at n={n}"
+            "restored 64-token greedy decode matches at n={n}"
         );
         assert_eq!(
             hot_digests, cold_digests,
             "restored stage digests match at n={n}"
         );
 
-        // The compact checkpoint path: capture a longer state, then restore the checkpoint
-        // at `n` through the streamed form into a fresh runner.
-        let n_full = n + 3;
-        let mut full_prompt: Vec<u32> = prompt.to_vec();
-        full_prompt.extend((0..3_u32).map(|i| (i * 11 % 40) + 1));
-        let mut full_writer = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
-        let mut wf = SyntheticGlm5Weights::new(cfg.clone())?;
-        let full_logits = full_writer.forward_columns(&mut wf, &full_prompt)?.to_vec();
-        let checkpoint = full_writer.capture_checkpoint(&wf, Some(0))?;
-        let mut ckpt_stream = Vec::new();
-        full_writer.write_checkpoint(&wf, &checkpoint, &mut ckpt_stream)?;
+        // Deliberate `N - 1` credit mismatch through the serialized state: re-feeding
+        // `prompt[n - 1]` onto the restored `n`-token state must diverge.
+        let mut miscredited = Glm5Runner::new_boxed(cfg.clone(), 128, KvPrecision::F16)?;
+        let mut wm = SyntheticGlm5Weights::new(cfg.clone())?;
+        assert_eq!(
+            miscredited.read_state(&mut wm, &mut Cursor::new(&stream))?,
+            n
+        );
+        let _ = miscredited.forward_columns(&mut wm, &[prompt[n - 1]])?;
+        let bad_logits = miscredited
+            .forward_columns(&mut wm, &[next_prompt_tok])?
+            .to_vec();
+        let (bad_tokens, bad_digests) =
+            greedy_run(&mut miscredited, &mut wm, &bad_logits, 64, vocab)?;
         assert!(
-            ckpt_stream.len() < stream.len() + 3 * 1024,
-            "the compact checkpoint stays compact"
+            bad_tokens != cold_tokens || bad_digests != cold_digests,
+            "re-feeding token N - 1 onto restored N-token state must diverge at n={n}"
         );
 
-        let mut ckpt_reader = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        // 2. Divergent longer state (`n + 3`) + serialized compact checkpoint at `n` (`FWEC`),
+        //    both streamed into a brand-new runner: restores back to `n` and generates the
+        //    same 64 tokens bit-for-bit.
+        let _ = writer.forward_columns(&mut w, &[37, 38, 39])?;
+        assert_eq!(writer.trunk_position(), n + 3);
+        let mut divergent_state_stream = Vec::new();
+        writer.write_state(&w, Some(2), &mut divergent_state_stream)?;
+        let mut ckpt_stream = Vec::new();
+        let ckpt_bytes = writer.checkpoint_serialized_bytes(&w, &checkpoint_at_n)?;
+        let ckpt_written = writer.write_checkpoint(&w, &checkpoint_at_n, &mut ckpt_stream)?;
+        assert_eq!(ckpt_bytes, ckpt_written);
+        assert_eq!(&ckpt_stream[..4], &state_io::CHECKPOINT_MAGIC);
+        assert!(
+            ckpt_stream.len() < divergent_state_stream.len(),
+            "the compact checkpoint omits MLA latent KV rows"
+        );
+
+        let mut ckpt_reader = Glm5Runner::new_boxed(cfg.clone(), 128, KvPrecision::F16)?;
         let mut wr = SyntheticGlm5Weights::new(cfg.clone())?;
-        let _ = ckpt_reader.forward_columns(&mut wr, &full_prompt)?;
-        let restored = ckpt_reader.read_checkpoint(&wr, &mut Cursor::new(&ckpt_stream))?;
-        assert_eq!(Glm5Runner::checkpoint_position(&restored), n_full);
-        ckpt_reader.restore_checkpoint(&mut wr, &restored)?;
-        assert_eq!(ckpt_reader.trunk_position(), n_full);
-        let (full_hot_tokens, _) = greedy_run(&mut ckpt_reader, &mut wr, &full_logits, 8, vocab)?;
-        let (full_cold_tokens, _) = greedy_run(&mut full_writer, &mut wf, &full_logits, 8, vocab)?;
         assert_eq!(
-            full_hot_tokens, full_cold_tokens,
-            "checkpoint restore decodes identically"
+            ckpt_reader.read_state(&mut wr, &mut Cursor::new(&divergent_state_stream))?,
+            n + 3
+        );
+        let restored_ckpt = ckpt_reader.read_checkpoint(&wr, &mut Cursor::new(&ckpt_stream))?;
+        assert_eq!(Glm5Runner::checkpoint_position(&restored_ckpt), n);
+        ckpt_reader.restore_checkpoint(&mut wr, &restored_ckpt)?;
+        assert_eq!(ckpt_reader.trunk_position(), n);
+        assert!(ckpt_reader.trunk_hidden_col(0).is_some());
+        let ckpt_logits = ckpt_reader
+            .forward_columns(&mut wr, &[next_prompt_tok])?
+            .to_vec();
+        let (ckpt_tokens, ckpt_digests) =
+            greedy_run(&mut ckpt_reader, &mut wr, &ckpt_logits, 64, vocab)?;
+        assert_eq!(
+            ckpt_tokens, cold_tokens,
+            "serialized checkpoint restore 64-token decode matches at n={n}"
+        );
+        assert_eq!(
+            ckpt_digests, cold_digests,
+            "serialized checkpoint restore digests match at n={n}"
         );
         Ok(())
     }
@@ -5667,7 +5787,8 @@ mod state_stream_tests {
             stream
         };
 
-        // Truncation and a flipped byte reset the pre-existing conversation clean.
+        // All stream validation runs before committing into `self.seq`, so every bad stream
+        // leaves the bound conversation untouched at its pre-existing position.
         for cut in [10usize, stream.len() / 2] {
             let mut reader = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
             let mut r = SyntheticGlm5Weights::new(cfg.clone())?;
@@ -5677,7 +5798,12 @@ mod state_stream_tests {
                     .read_state(&mut r, &mut Cursor::new(&stream[..cut]))
                     .is_err()
             );
-            assert_eq!(reader.cache().seq_len(), 0, "cut at {cut} resets clean");
+            assert_eq!(
+                reader.cache().seq_len(),
+                1,
+                "cut at {cut} leaves pre-existing conversation untouched"
+            );
+            assert!(!reader.cache().is_poisoned());
         }
         let mut flipped = stream.clone();
         let mid = flipped.len() * 3 / 4;
@@ -5690,33 +5816,76 @@ mod state_stream_tests {
                 .read_state(&mut r, &mut Cursor::new(&flipped))
                 .is_err()
         );
-        assert_eq!(reader.cache().seq_len(), 0);
+        assert_eq!(reader.cache().seq_len(), 1);
 
-        // A NaN f32 with a resealed trailer is rejected.
-        let mut nan_stream = stream.clone();
-        let nan_offset = nan_stream.len() - 20 - 8;
-        nan_stream[nan_offset..nan_offset + 4].copy_from_slice(&f32::NAN.to_le_bytes());
-        let nan_stream = seal(nan_stream);
+        // Non-finite f16 (`0x7c00`) in the DSA/MTP tail with a resealed trailer is rejected.
+        let mut nan_f16_stream = stream.clone();
+        // Layer 3 and layer 7 are DSA layers (late in the payload): overwrite a u16 half near
+        // the end of layer 7's MLA latent rows with f16 +Inf (`0x7c00`) and reseal.
+        let f16_offset = nan_f16_stream.len() - 20 - 48;
+        nan_f16_stream[f16_offset..f16_offset + 2].copy_from_slice(&0x7c00_u16.to_le_bytes());
+        let nan_f16_stream = seal(nan_f16_stream);
         let mut reader = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
         let mut r = SyntheticGlm5Weights::new(cfg.clone())?;
         let _ = reader.forward_columns(&mut r, &[9])?;
         assert!(
             reader
-                .read_state(&mut r, &mut Cursor::new(&nan_stream))
+                .read_state(&mut r, &mut Cursor::new(&nan_f16_stream))
+                .is_err(),
+            "non-finite f16 in state payload must be rejected"
+        );
+        assert_eq!(reader.cache().seq_len(), 1);
+
+        // Zero or oversized sequence lengths and cross-kind magics (`FWEC` vs `FWES`) fail
+        // without touching the bound conversation.
+        let seq_len_offset = find_u64(&stream, prompt.len() as u64).ok_or("seq_len offset")?;
+        for bad_len in [0_u64, 65_u64] {
+            let mut bad = stream.clone();
+            bad[seq_len_offset..seq_len_offset + 8].copy_from_slice(&bad_len.to_le_bytes());
+            let bad = seal(bad);
+            let mut reader = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+            let mut r = SyntheticGlm5Weights::new(cfg.clone())?;
+            let _ = reader.forward_columns(&mut r, &[9, 10])?;
+            assert!(reader.read_state(&mut r, &mut Cursor::new(&bad)).is_err());
+            assert_eq!(reader.cache().seq_len(), 2);
+        }
+        let ckpt = writer.capture_checkpoint(&w, Some(prompt.len() - 1))?;
+        let mut ckpt_stream = Vec::new();
+        writer.write_checkpoint(&w, &ckpt, &mut ckpt_stream)?;
+        assert_eq!(&ckpt_stream[..4], &state_io::CHECKPOINT_MAGIC);
+        assert!(
+            reader
+                .read_state(&mut r, &mut Cursor::new(&ckpt_stream))
                 .is_err()
         );
-        assert_eq!(reader.cache().seq_len(), 0);
+        assert!(
+            reader
+                .read_checkpoint(&r, &mut Cursor::new(&stream))
+                .is_err()
+        );
 
-        // A sequence length past the window is rejected before any mutation.
-        let seq_len_offset = find_u64(&stream, prompt.len() as u64).ok_or("seq_len offset")?;
-        let mut big = stream.clone();
-        big[seq_len_offset..seq_len_offset + 8].copy_from_slice(&65_u64.to_le_bytes());
-        let big = seal(big);
-        let mut reader = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
-        let mut r = SyntheticGlm5Weights::new(cfg.clone())?;
-        let _ = reader.forward_columns(&mut r, &[9])?;
-        assert!(reader.read_state(&mut r, &mut Cursor::new(&big)).is_err());
-        assert_eq!(reader.cache().seq_len(), 0);
+        // Non-zero unwritten KDA conv tap (`n = 1`, where 2 leading taps of the 3-tap window
+        // must be 0.0) with a resealed trailer is rejected.
+        {
+            let mut w1 = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+            let mut ww1 = SyntheticGlm5Weights::new(cfg.clone())?;
+            let _ = w1.forward_columns(&mut ww1, &[3])?;
+            let mut s1 = Vec::new();
+            w1.write_state(&ww1, None, &mut s1)?;
+            let conv_len_bytes =
+                u32::try_from(3 * (KDA_CONV_KERNEL - 1) * cfg.kda().inner())?.to_le_bytes();
+            let pos = s1
+                .windows(4)
+                .position(|win| win == conv_len_bytes)
+                .ok_or("first KDA conv_len")?;
+            // First f32 immediately after `conv_len` is tap 0 (unwritten at `n = 1`).
+            s1[pos + 4..pos + 8].copy_from_slice(&1.0_f32.to_le_bytes());
+            let s1 = seal(s1);
+            assert!(
+                reader.read_state(&mut r, &mut Cursor::new(&s1)).is_err(),
+                "non-zero unwritten KDA conv tap must be rejected"
+            );
+        }
 
         // Accelerator-resident state refuses all stream I/O.
         let mut accel = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;

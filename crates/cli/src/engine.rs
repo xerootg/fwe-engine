@@ -488,7 +488,8 @@ pub(crate) trait EngineHandle {
     ) -> Result<usize, String>;
 
     /// Restores a full sequence state from `src` into the bound conversation, returning the
-    /// restored token count. A failure leaves the bound conversation reset and healthy.
+    /// restored token count. A header or bounds failure leaves the bound conversation
+    /// untouched; a payload or trailer failure after mutation started resets it clean.
     fn read_state(&mut self, src: &mut dyn std::io::Read) -> Result<usize, String>;
 
     /// Rebinds a checkpoint captured by this engine shape onto the currently bound cache:
@@ -1098,6 +1099,13 @@ where
     }
 
     fn state_serialized_bytes(&self, last_trunk_col: Option<usize>) -> Result<usize, String> {
+        if self.pending_verify.is_some() {
+            return Err(
+                "state serialization requires a committed state (an uncommitted draft \
+                 verification is armed)"
+                    .to_owned(),
+            );
+        }
         self.runner
             .state_serialized_bytes(self.model.weights(), last_trunk_col)
             .map_err(|err| err.to_string())
@@ -1108,15 +1116,27 @@ where
         last_trunk_col: Option<usize>,
         dst: &mut dyn std::io::Write,
     ) -> Result<usize, String> {
+        if self.pending_verify.is_some() {
+            return Err(
+                "state serialization requires a committed state (an uncommitted draft \
+                 verification is armed)"
+                    .to_owned(),
+            );
+        }
         self.runner
             .write_state(self.model.weights(), last_trunk_col, dst)
             .map_err(|err| err.to_string())
     }
 
     fn read_state(&mut self, src: &mut dyn std::io::Read) -> Result<usize, String> {
-        self.runner
+        let res = self
+            .runner
             .read_state(self.model.weights_mut(), src)
-            .map_err(|err| err.to_string())
+            .map_err(|err| err.to_string());
+        if res.is_ok() || self.runner.trunk_position() == 0 {
+            self.pending_verify = None;
+        }
+        res
     }
 
     fn rebind_checkpoint(&self, checkpoint: &EngineCheckpoint) -> Result<EngineCheckpoint, String> {

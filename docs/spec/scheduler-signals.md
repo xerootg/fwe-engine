@@ -597,14 +597,19 @@ signal changes:
   whose request was just admitted (its `epoch` already bumped) or on the destination
   of an outgrow move, right before that move overwrites it (the destination's `epoch`
   bumps on the move, as before).
-- **Parking happens on admission** when the prompt does not continue the resident
-  conversation or when a parked entry replaces it. Taking the winning entry before
-  parking frees its bytes first, so a one-entry cache can swap two conversations
-  without evicting the one being saved.
-- **Both pinned and unpinned admissions consult the cache**: a request pinned to a
-  slot whose resident state does not help still restores a parked conversation into
-  that slot, including across slot boundaries (the parked checkpoints rebind onto the
-  destination slot's cache identity before a divergent turn restores them).
+- **Parking happens on admission** whenever the incoming prompt keeps less than half of
+  the slot's resident tokens (`f_keep < 0.5`, including `0` on an unrelated prompt) or
+  when a parked entry replaces the slot's state (unless that winning entry already
+  starts with the slot's resident tokens, in which case saving the shorter prefix would
+  be redundant). Taking the winning entry before parking frees its bytes first, so a
+  one-entry cache can swap two conversations without evicting the one being saved.
+- **Both pinned and unpinned admissions consult the cache**: a request admitted to a
+  slot whose resident state offers fewer reusable tokens than a fitting parked entry
+  (`entry_tokens <= slot.n_ctx`, `f_keep >= 0.25`, `f_keep >= slot_f_keep`, and
+  `reusable > slot_reusable`, with an empty or unusable slot at `slot_f_keep = -1.0`)
+  restores that parked conversation into the slot, including across slot boundaries
+  (the parked checkpoints rebind onto the destination slot's cache identity before a
+  divergent turn restores them).
 
 A parked entry whose bytes fail validation on restore (corruption, geometry change)
 restores nothing: the slot resets and the request completes via cold prefill, exactly

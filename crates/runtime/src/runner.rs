@@ -322,9 +322,10 @@ pub trait ModelRunner {
     ) -> Result<usize, Self::Error>;
 
     /// Restores a full sequence state from `src` into the bound conversation, validating the
-    /// header against this runner's own configuration before allocating or mutating anything
-    /// and returning the restored token count. A failure after mutation started leaves the
-    /// bound conversation reset and healthy.
+    /// header and sequence bounds against this runner's own configuration before allocating
+    /// payload buffers or mutating the bound conversation, and returning the restored token
+    /// count. A header or bounds failure leaves the bound conversation untouched; a payload
+    /// or trailer failure after mutation started resets the bound conversation clean.
     fn read_state(
         &mut self,
         weights: &mut Self::Weights,
