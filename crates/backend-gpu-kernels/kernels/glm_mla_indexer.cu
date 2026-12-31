@@ -1,9 +1,9 @@
 // GLM-5.3-Flash NoPE MLA absorbed latent attention and `k = 4` `k-pool` Lightning Indexer
 // kernels in the `IeeeLane32` (`ieee-lane32@v1`) reference order.
 //
-// Zero external headers and zero shared memory: every kernel relies strictly on the portable
-// 32-lane `FWE_*` / `fwe_*` vendor prelude (`prelude_cuda.cuh` / `prelude_hip.cuh`) and matches
-// `fwe_core::ieee_mla_indexer` bit-for-bit across CPU, NVIDIA CUDA, and AMD HIP wave32.
+// Zero external headers: every kernel relies strictly on the portable 32-lane `FWE_*` / `fwe_*`
+// vendor prelude (`prelude_cuda.cuh` / `prelude_hip.cuh`) and matches `fwe_core::ieee_mla_indexer`
+// bit-for-bit across CPU, NVIDIA CUDA, and AMD HIP wave32.
 //
 // Entry points:
 //   1. `fwe_glm_mla_rms_norm_mul`            — RMSNorm + weight multiply (`q_a_norm`, `kv_a_norm`)
@@ -13,6 +13,8 @@
 //   5. `fwe_glm_indexer_score_pools`         — 32-lane ReLU-weighted head scoring over pooled keys
 //   6. `fwe_glm_indexer_topk_select`         — Exact 4-bit radix top-M + lower-index-wins + tail
 //   7. `fwe_glm_mla_attend`                  — Absorbed NoPE MLA online-softmax attention
+//   8. `fwe_glm_indexer_topk_select_accum`   — Zero-sync top-M select accumulating sticky errors/ties
+//   9. `fwe_glm_dsa_norms_q8_1`              — Fused q_a norm+Q8_1, kv_a norm+cache, indexer k_norm
 
 __device__ __forceinline__ u32 glm_visible_kpools(u32 pos) {
     return (pos >> 2) + (((pos & 3u) == 3u) ? 1u : 0u);
@@ -284,14 +286,17 @@ extern "C" __global__ void fwe_glm_indexer_score_pools(
 // ---------- 6. Exact lower-index-wins 4-bit radix top-M pool select + tail carry ----------
 // Launch: grid = (k_cols, 1, 1), block = (32, 1, 1). Zero shared memory; supports 1M+ tokens.
 // `error_out[col]` is written as `0` on success, or `lowest_nan_pool + 1` if any visible score is
-// `NaN`.
-extern "C" __global__ void fwe_glm_indexer_topk_select(
+// `NaN`. When `ACCUM_STATUS == true`, `status_accum` holds `2 * k_cols` slots (`[0..k_cols]`
+// sticky error code, `[k_cols..2*k_cols]` running `cut_tied` sum across layers).
+template <bool ACCUM_STATUS>
+__device__ __forceinline__ void glm_indexer_topk_select_impl(
     const float* __restrict__ pool_scores,
     const u32* __restrict__ positions,
     u32* __restrict__ selected_tokens,
     u32* __restrict__ selected_counts,
     u32* __restrict__ cut_tied_out,
     u32* __restrict__ error_out,
+    u32* __restrict__ status_accum,
     u32 pool_budget,
     u32 max_pools_stride,
     u32 max_sel_stride,
@@ -304,8 +309,12 @@ extern "C" __global__ void fwe_glm_indexer_topk_select(
     if (pool_budget == 0u) {
         if (lane == 0u) {
             selected_counts[col] = 0u;
-            cut_tied_out[col] = 0u;
-            error_out[col] = 0xffffffffu;
+            if constexpr (ACCUM_STATUS) {
+                if (status_accum[col] == 0u) status_accum[col] = 0xffffffffu;
+            } else {
+                cut_tied_out[col] = 0u;
+                error_out[col] = 0xffffffffu;
+            }
         }
         return;
     }
@@ -331,8 +340,12 @@ extern "C" __global__ void fwe_glm_indexer_topk_select(
     if (min_nan != 0xffffffffu) {
         if (lane == 0u) {
             selected_counts[col] = 0u;
-            cut_tied_out[col] = 0u;
-            error_out[col] = min_nan + 1u;
+            if constexpr (ACCUM_STATUS) {
+                if (status_accum[col] == 0u) status_accum[col] = min_nan + 1u;
+            } else {
+                cut_tied_out[col] = 0u;
+                error_out[col] = min_nan + 1u;
+            }
         }
         return;
     }
@@ -446,9 +459,66 @@ extern "C" __global__ void fwe_glm_indexer_topk_select(
     }
     if (lane == 0u) {
         selected_counts[col] = tail_out_base + tail_len;
-        cut_tied_out[col] = cut_tied;
-        error_out[col] = 0u;
+        if constexpr (ACCUM_STATUS) {
+            status_accum[k_cols + col] += cut_tied;
+        } else {
+            cut_tied_out[col] = cut_tied;
+            error_out[col] = 0u;
+        }
     }
+}
+
+extern "C" __global__ void fwe_glm_indexer_topk_select(
+    const float* __restrict__ pool_scores,
+    const u32* __restrict__ positions,
+    u32* __restrict__ selected_tokens,
+    u32* __restrict__ selected_counts,
+    u32* __restrict__ cut_tied_out,
+    u32* __restrict__ error_out,
+    u32 pool_budget,
+    u32 max_pools_stride,
+    u32 max_sel_stride,
+    u32 k_cols
+) {
+    glm_indexer_topk_select_impl<false>(
+        pool_scores,
+        positions,
+        selected_tokens,
+        selected_counts,
+        cut_tied_out,
+        error_out,
+        nullptr,
+        pool_budget,
+        max_pools_stride,
+        max_sel_stride,
+        k_cols
+    );
+}
+
+extern "C" __global__ void fwe_glm_indexer_topk_select_accum(
+    const float* __restrict__ pool_scores,
+    const u32* __restrict__ positions,
+    u32* __restrict__ selected_tokens,
+    u32* __restrict__ selected_counts,
+    u32* __restrict__ status_accum,
+    u32 pool_budget,
+    u32 max_pools_stride,
+    u32 max_sel_stride,
+    u32 k_cols
+) {
+    glm_indexer_topk_select_impl<true>(
+        pool_scores,
+        positions,
+        selected_tokens,
+        selected_counts,
+        nullptr,
+        nullptr,
+        status_accum,
+        pool_budget,
+        max_pools_stride,
+        max_sel_stride,
+        k_cols
+    );
 }
 
 // ---------- 7. Absorbed NoPE MLA latent attention over ascending selected tokens ----------
@@ -582,6 +652,189 @@ extern "C" __global__ void fwe_glm_mla_attend(
         const float inv_sum = (running_sum == 0.0f) ? 0.0f : fwe_ieee_rcp_f32(running_sum);
         for (u32 d = lane; d < latent; d += FWE_WARP) {
             out_h[d] = fwe_ieee_mul_f32(out_h[d], inv_sum);
+        }
+    }
+}
+
+// ---------- 8. Fused DSA norms (`q_a_norm + Q8_1`, `kv_a_norm + F16 cache`, `indexer k_norm`) ----------
+
+__device__ __forceinline__ i8 mla_ieee_round_ties_even_i8(float v) {
+    const u32 u = fwe_float_as_uint(v);
+    const u32 abs_u = u & 0x7fffffffu;
+    const bool neg = (u >> 31) != 0u;
+    if (abs_u > 0x7f800000u) return 0;
+    const int exp = (int)(abs_u >> 23) - 127;
+    if (exp < -1) return 0;
+    if (exp >= 7) return neg ? (i8)(-127) : (i8)127;
+    const u32 mant = (abs_u & 0x007fffffu) | 0x00800000u;
+    const u32 shift = (u32)(23 - exp);
+    const u32 int_part = (shift == 24u) ? 0u : (mant >> shift);
+    const u32 rem = (shift == 24u) ? mant : (mant & ((1u << shift) - 1u));
+    const u32 tie = 1u << (shift - 1u);
+    const bool round_up = (rem > tie) || ((rem == tie) && ((int_part & 1u) != 0u));
+    u32 mag = int_part + (round_up ? 1u : 0u);
+    if (mag > 127u) mag = 127u;
+    return neg ? (i8)(-(int)mag) : (i8)(int)mag;
+}
+
+__device__ __forceinline__ void mla_quantize_q8_1_warp(float v, u8* dst, u32 lane) {
+    const bool any_non_finite =
+        fwe_ballot_sync(FWE_FULL_MASK, fwe_isfinite_f32(v) ? 0 : 1) != 0ull;
+
+    const float abs_v = fwe_uint_as_float(fwe_float_as_uint(v) & 0x7fffffffu);
+    const float amax = fwe_warp_reduce_max_xor_f32(abs_v);
+    const float sum = fwe_warp_reduce_sum_xor_f32(v);
+
+    const float inv_127 = fwe_uint_as_float(0x3c010204u);
+    const float q0 = fwe_ieee_mul_f32(amax, inv_127);
+    const float rem = fwe_fma_f32(-127.0f, q0, amax);
+    const float d = fwe_fma_f32(rem, inv_127, q0);
+    const u16 d_f16 = fwe_f32_to_f16(d);
+
+    if (any_non_finite || ((d_f16 & 0x7c00u) == 0x7c00u)) {
+        if (lane == 0u) {
+            dst[0] = 0x00u;
+            dst[1] = 0x7eu;
+            dst[2] = 0x00u;
+            dst[3] = 0x7eu;
+        }
+        dst[4u + lane] = 0u;
+        return;
+    }
+
+    const u16 s_f16 = fwe_f32_to_f16(sum);
+    if (lane == 0u) {
+        dst[0] = (u8)(d_f16 & 0xffu);
+        dst[1] = (u8)(d_f16 >> 8);
+        dst[2] = (u8)(s_f16 & 0xffu);
+        dst[3] = (u8)(s_f16 >> 8);
+    }
+
+    i8 q = 0;
+    if (d != 0.0f) {
+        if (fwe_float_as_uint(d) < 0x00800000u) {
+            const float prescale = fwe_uint_as_float(0x4b800000u);
+            const float inv_d = fwe_ieee_rcp_f32(fwe_ieee_mul_f32(d, prescale));
+            q = mla_ieee_round_ties_even_i8(
+                fwe_ieee_mul_f32(fwe_ieee_mul_f32(v, prescale), inv_d)
+            );
+        } else {
+            const float inv_d = fwe_ieee_rcp_f32(d);
+            q = mla_ieee_round_ties_even_i8(fwe_ieee_mul_f32(v, inv_d));
+        }
+    }
+    dst[4u + lane] = (u8)q;
+}
+
+// Launch: grid = (k_cols, 3, 1), block = (32, 4, 1).
+extern "C" __global__ void fwe_glm_dsa_norms_q8_1(
+    const float* __restrict__ q_a_raw,
+    const float* __restrict__ q_a_norm,
+    float* __restrict__ q_resid,
+    u8* __restrict__ q_resid_q8_1,
+    const float* __restrict__ kv_raw,
+    const float* __restrict__ kv_a_norm,
+    float* __restrict__ latent_cur,
+    u16* __restrict__ latent_cache,
+    const float* __restrict__ idx_k_raw,
+    const float* __restrict__ idx_k_norm,
+    const float* __restrict__ idx_k_norm_bias,
+    float* __restrict__ idx_k,
+    const u32* __restrict__ slot_ids,
+    const u32* __restrict__ positions,
+    u32 q_rank,
+    u32 latent,
+    u32 idx_d,
+    u32 slot_max_tokens,
+    u32 k_cols,
+    float mla_rms_eps,
+    float idx_norm_eps
+) {
+    const u32 col = blockIdx.x;
+    const u32 which = blockIdx.y;
+    const u32 lane = threadIdx.x;
+    const u32 warp = threadIdx.y;
+    if (col >= k_cols) return;
+
+    __shared__ float sm_s;
+
+    if (which == 0u) {
+        if (q_rank == 0u) return;
+        const float* src = q_a_raw + (u64)col * (u64)q_rank;
+        if (warp == 0u) {
+            float lane_sq = 0.0f;
+            for (u32 d = lane; d < q_rank; d += FWE_WARP) {
+                const float x = fwe_ldg(src + d);
+                lane_sq = fwe_fma_f32(x, x, lane_sq);
+            }
+            const float sum_sq = fwe_warp_reduce_sum_xor_f32(lane_sq);
+            const float inv_dim = fwe_ieee_rcp_f32((float)q_rank);
+            const float mean_sq = fwe_ieee_mul_f32(sum_sq, inv_dim);
+            const float inv_rms = fwe_ieee_rsqrt_f32(fwe_ieee_add_f32(mean_sq, mla_rms_eps));
+            if (lane == 0u) sm_s = inv_rms;
+        }
+        __syncthreads();
+
+        const float inv_rms = sm_s;
+        const u32 nb = q_rank / 32u;
+        float* dst = q_resid + (u64)col * (u64)q_rank;
+        u8* q_dst = q_resid_q8_1 + (u64)col * (u64)nb * 36ull;
+        for (u32 blk = warp; blk < nb; blk += blockDim.y) {
+            const u32 d = blk * 32u + lane;
+            const float normed = fwe_ieee_mul_f32(fwe_ldg(src + d), inv_rms);
+            const float v = fwe_ieee_mul_f32(normed, fwe_ldg(q_a_norm + d));
+            dst[d] = v;
+            mla_quantize_q8_1_warp(v, q_dst + (u64)blk * 36ull, lane);
+        }
+    } else if (which == 1u) {
+        if (warp != 0u || latent == 0u) return;
+        const float* src = kv_raw + (u64)col * (u64)latent;
+        float* dst = latent_cur + (u64)col * (u64)latent;
+
+        float lane_sq = 0.0f;
+        for (u32 d = lane; d < latent; d += FWE_WARP) {
+            const float x = fwe_ldg(src + d);
+            lane_sq = fwe_fma_f32(x, x, lane_sq);
+        }
+        const float sum_sq = fwe_warp_reduce_sum_xor_f32(lane_sq);
+        const float inv_dim = fwe_ieee_rcp_f32((float)latent);
+        const float mean_sq = fwe_ieee_mul_f32(sum_sq, inv_dim);
+        const float inv_rms = fwe_ieee_rsqrt_f32(fwe_ieee_add_f32(mean_sq, mla_rms_eps));
+
+        const u32 slot = slot_ids[col];
+        const u32 pos = positions[col];
+        const u64 cache_base = ((u64)slot * (u64)slot_max_tokens + (u64)pos) * (u64)latent;
+        for (u32 d = lane; d < latent; d += FWE_WARP) {
+            const float normed = fwe_ieee_mul_f32(fwe_ldg(src + d), inv_rms);
+            const float val = fwe_ieee_mul_f32(normed, fwe_ldg(kv_a_norm + d));
+            dst[d] = val;
+            latent_cache[cache_base + (u64)d] = fwe_f32_to_f16(val);
+        }
+    } else if (which == 2u) {
+        if (warp != 0u || idx_d == 0u) return;
+        const float* src = idx_k_raw + (u64)col * (u64)idx_d;
+        float* dst = idx_k + (u64)col * (u64)idx_d;
+        const float inv_dim = fwe_ieee_rcp_f32((float)idx_d);
+
+        float lane_sum = 0.0f;
+        for (u32 d = lane; d < idx_d; d += FWE_WARP) {
+            lane_sum = fwe_ieee_add_f32(lane_sum, fwe_ldg(src + d));
+        }
+        const float mean = fwe_ieee_mul_f32(fwe_warp_reduce_sum_xor_f32(lane_sum), inv_dim);
+
+        float lane_var = 0.0f;
+        for (u32 d = lane; d < idx_d; d += FWE_WARP) {
+            const float diff = fwe_ieee_sub_f32(fwe_ldg(src + d), mean);
+            lane_var = fwe_fma_f32(diff, diff, lane_var);
+        }
+        const float var = fwe_ieee_mul_f32(fwe_warp_reduce_sum_xor_f32(lane_var), inv_dim);
+        const float inv_std = fwe_ieee_rsqrt_f32(fwe_ieee_add_f32(var, idx_norm_eps));
+
+        for (u32 d = lane; d < idx_d; d += FWE_WARP) {
+            const float normed =
+                fwe_ieee_mul_f32(fwe_ieee_sub_f32(fwe_ldg(src + d), mean), inv_std);
+            const float scaled = fwe_ieee_mul_f32(normed, fwe_ldg(idx_k_norm + d));
+            dst[d] = fwe_ieee_add_f32(scaled, fwe_ldg(idx_k_norm_bias + d));
         }
     }
 }

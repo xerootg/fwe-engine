@@ -1,13 +1,29 @@
 // Shared CUDA/HIP device kernels for:
-//   (A) Batch-invariant `IeeeLane32` (`ieee-lane32@v1`) one-warp MoE GEMV across all 9
-//       `IeeeDotWeight` formats, supporting both contiguous 3D expert arenas
-//       (`[in_dim, out_dim, n_experts]`) and `ExpertBank` slot-mapped host regions via
-//       `weights + slot_indices[pair] * slot_stride_bytes`.
+//   (A) Batch-invariant `IeeeLane32` (`ieee-lane32@v1`) one-warp MoE GEMV, fused gate+up MoE GEMV,
+//       and multi-column per-head MLA GEMV across all 9 `IeeeDotWeight` formats.
 //   (B) Universal `IeeeInt8Tile` (`ieee-int8-tile@v1`) hardware `INT8 x INT8 -> INT32`
-//       matrix-core prefill GEMM across all 9 `IeeeDotWeight` formats using vendor-neutral
-//       `fwe_mma_i32_16x16x32_s8` / `fwe_mma_i32_16x16x16_s8` prelude primitives.
+//       matrix-core prefill GEMM (dense, per-head MLA, and indirect expert-bucketed MoE) across
+//       all 9 `IeeeDotWeight` formats using vendor-neutral `fwe_mma_i32_16x16x32_s8` /
+//       `fwe_mma_i32_16x16x16_s8` prelude primitives.
+
+__device__ __forceinline__ const u8* moe_pin_ro_ptr(const u8* p) {
+#if defined(__CUDACC_RTC__) || defined(__CUDA_ARCH__)
+    u64 g;
+    asm("cvta.to.global.u64 %0, %1;" : "=l"(g) : "l"(p));
+    const u8* out;
+    asm("cvta.global.u64 %0, %1;" : "=l"(out) : "l"(g));
+    return out;
+#else
+    return p;
+#endif
+}
 
 __device__ __forceinline__ u16 moe_load_u16_le(const u8* p) {
+#if defined(__CUDACC_RTC__) || defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    if (((u64)p & 1ull) == 0ull) {
+        return fwe_ldg((const u16*)p);
+    }
+#endif
     return (u16)p[0] | ((u16)p[1] << 8);
 }
 
@@ -16,6 +32,15 @@ __device__ __forceinline__ float moe_f16_le(const u8* p) {
 }
 
 __device__ __forceinline__ u32 moe_load_u32_le(const u8* p) {
+#if defined(__CUDACC_RTC__) || defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    const u64 addr = (u64)p;
+    if ((addr & 3ull) == 0ull) {
+        return fwe_ldg((const u32*)p);
+    }
+    if ((addr & 1ull) == 0ull) {
+        return (u32)fwe_ldg((const u16*)p) | ((u32)fwe_ldg((const u16*)(p + 2u)) << 16);
+    }
+#endif
     return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
 }
 
@@ -25,6 +50,18 @@ __device__ __forceinline__ int moe_load_i32_le(const u8* p) {
 
 __device__ __forceinline__ int moe_pack_i8x4(i8 b0, i8 b1, i8 b2, i8 b3) {
     return (int)((u32)(u8)b0 | ((u32)(u8)b1 << 8) | ((u32)(u8)b2 << 16) | ((u32)(u8)b3 << 24));
+}
+
+__device__ __forceinline__ int moe_apply_signs4(u32 g4, u8 s4) {
+    const int g0 = (int)(g4 & 0xffu);
+    const int g1 = (int)((g4 >> 8) & 0xffu);
+    const int g2 = (int)((g4 >> 16) & 0xffu);
+    const int g3 = (int)((g4 >> 24) & 0xffu);
+    const u32 b0 = (u32)(u8)(((s4 & 1u) != 0u) ? -g0 : g0);
+    const u32 b1 = (u32)(u8)(((s4 & 2u) != 0u) ? -g1 : g1);
+    const u32 b2 = (u32)(u8)(((s4 & 4u) != 0u) ? -g2 : g2);
+    const u32 b3 = (u32)(u8)(((s4 & 8u) != 0u) ? -g3 : g3);
+    return (int)(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
 }
 
 __device__ __constant__ i8 MOE_KVALUES_IQ4NL[16] = {
@@ -53,98 +90,147 @@ __device__ __forceinline__ void moe_unpack_q3_k_scales(const u8* sc_raw, u8 scal
 }
 
 // ============================================================================================
-// (A) Batch-Invariant `IeeeLane32` One-Warp MoE GEMV (All 9 `IeeeDotWeight` Formats)
-//
-// Launch geometry:
-//   blockDim = (32, warps_per_block, 1)
-//   gridDim  = (ceil_div(out_dim, warps_per_block), n_cols * top_k, 1)
-//
-// Each warp computes exactly one `(row, pair)` dot product where `pair = col * top_k + slot`,
-// reading `expert_weights = weights + (u64)slot_indices[pair] * slot_stride_bytes` and
-// `y_row = y_q8_1 + (u64)((act_per_slot != 0u) ? pair : (pair / top_k)) * y_row_bytes`.
+// (A) Batch-Invariant `IeeeLane32` One-Warp MoE GEMV, Fused Gate+Up MoE GEMV, and Multi-Column
+//     Per-Head MLA GEMV (All 9 `IeeeDotWeight` Formats)
 // ============================================================================================
 
-__device__ __forceinline__ float moe_dot_q8_0(
+template <int K>
+__device__ __forceinline__ void moe_dot_q8_0_k(
     const u8* __restrict__ row_ptr,
-    const u8* __restrict__ y_row,
+    const u8* __restrict__ y_base,
+    u64 y_col_stride,
     u32 nb,
-    u32 lane
+    u32 lane,
+    float (&acc)[K]
 ) {
     const u32 kbx0 = lane / 4u;
     const u32 elem_off = 8u * (lane % 4u);
-    float acc = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < K; ++c) acc[c] = 0.0f;
+
     for (u32 kbx = kbx0; kbx < nb; kbx += 8u) {
         const u8* wb = row_ptr + (u64)kbx * 34ull;
-        const u8* yb = y_row + (u64)kbx * 36ull;
+        const float dw = moe_f16_le(wb);
         const int w0 = moe_load_i32_le(wb + 2u + elem_off);
         const int w1 = moe_load_i32_le(wb + 2u + elem_off + 4u);
-        const int y0 = moe_load_i32_le(yb + 4u + elem_off);
-        const int y1 = moe_load_i32_le(yb + 4u + elem_off + 4u);
-        const int sumi = fwe_dp4a(w1, y1, fwe_dp4a(w0, y0, 0));
-        const float scale = fwe_ieee_mul_f32(moe_f16_le(wb), moe_f16_le(yb));
-        acc = fwe_fma_f32(scale, (float)sumi, acc);
+        #pragma unroll
+        for (int c = 0; c < K; ++c) {
+            const u8* yb = y_base + (u64)c * y_col_stride + (u64)kbx * 36ull;
+            const int y0 = moe_load_i32_le(yb + 4u + elem_off);
+            const int y1 = moe_load_i32_le(yb + 4u + elem_off + 4u);
+            const int sumi = fwe_dp4a(w1, y1, fwe_dp4a(w0, y0, 0));
+            const float scale = fwe_ieee_mul_f32(dw, moe_f16_le(yb));
+            acc[c] = fwe_fma_f32(scale, (float)sumi, acc[c]);
+        }
     }
-    return fwe_warp_reduce_sum_xor_f32(acc);
 }
 
-template <u32 BLOCK_BYTES, u32 QS_OFF, bool HAS_HIGH>
-__device__ __forceinline__ float moe_dot_q45_k(
+template <int K, u32 BLOCK_BYTES, u32 QS_OFF, bool HAS_HIGH>
+__device__ __forceinline__ void moe_dot_q45_k_k(
     const u8* __restrict__ row_ptr,
-    const u8* __restrict__ y_row,
+    const u8* __restrict__ y_base,
+    u64 y_col_stride,
     u32 nb,
-    u32 lane
+    u32 lane,
+    float (&acc)[K]
 ) {
     const u32 kbx0 = lane / 16u;
     const u32 t = lane % 16u;
     const u32 q_group = t / 4u;
     const u32 sub = 4u * (t % 4u);
-    float acc = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < K; ++c) acc[c] = 0.0f;
+
     for (u32 kbx = kbx0; kbx < nb; kbx += 2u) {
         const u8* wb = row_ptr + (u64)kbx * BLOCK_BYTES;
-        const float d = moe_f16_le(wb);
-        const float dmin = moe_f16_le(wb + 2);
+        const u32 dm_bits = moe_load_u32_le(wb);
+        const float d = fwe_f16_to_f32((u16)(dm_bits & 0xffffu));
+        const float dmin = fwe_f16_to_f32((u16)(dm_bits >> 16));
         const u8* scales = wb + 4;
-        [[maybe_unused]] const u8* qh = wb + 16;
         const u8* qs_group = wb + QS_OFF + 32u * q_group;
         const u32 q4_h0 = moe_load_u32_le(qs_group + sub);
         const u32 q4_h1 = moe_load_u32_le(qs_group + 16u + sub);
-        [[maybe_unused]] const u32 qh_h0 = HAS_HIGH ? moe_load_u32_le(qh + sub) : 0u;
-        [[maybe_unused]] const u32 qh_h1 = HAS_HIGH ? moe_load_u32_le(qh + 16u + sub) : 0u;
-        float sumf_d = 0.0f;
-        float sumf_m = 0.0f;
+        const u32 qh_h0 = HAS_HIGH ? moe_load_u32_le(wb + 16u + sub) : 0u;
+        const u32 qh_h1 = HAS_HIGH ? moe_load_u32_le(wb + 32u + sub) : 0u;
+
+        int sc[2];
+        int mv[2];
+        int w0[2];
+        int w1[2];
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const u32 s = 2u * q_group + (u32)i;
-            u8 sc;
-            u8 m;
-            fwe_get_scale_min_k4((int)s, scales, &sc, &m);
-            const u8* yb = y_row + (u64)(8u * kbx + s) * 36ull;
-            const float d8 = moe_f16_le(yb);
+            u8 sc_u8;
+            u8 m_u8;
+            fwe_get_scale_min_k4((int)s, scales, &sc_u8, &m_u8);
+            sc[i] = (int)sc_u8;
+            mv[i] = (int)m_u8;
             const u32 shift = 4u * (u32)i;
-            u32 w0 = (q4_h0 >> shift) & 0x0f0f0f0fu;
-            u32 w1 = (q4_h1 >> shift) & 0x0f0f0f0fu;
+            u32 v0 = (q4_h0 >> shift) & 0x0f0f0f0fu;
+            u32 v1 = (q4_h1 >> shift) & 0x0f0f0f0fu;
             if constexpr (HAS_HIGH) {
-                w0 |= ((qh_h0 >> s) & 0x01010101u) << 4;
-                w1 |= ((qh_h1 >> s) & 0x01010101u) << 4;
+                v0 |= ((qh_h0 >> s) & 0x01010101u) << 4;
+                v1 |= ((qh_h1 >> s) & 0x01010101u) << 4;
             }
-            const int y0 = moe_load_i32_le(yb + 4u + sub);
-            const int y1 = moe_load_i32_le(yb + 20u + sub);
-            const int dot1 = fwe_dp4a((int)w1, y1, fwe_dp4a((int)w0, y0, 0));
-            const int dot2 = fwe_dp4a(0x01010101, y1, fwe_dp4a(0x01010101, y0, 0));
-            sumf_d = fwe_fma_f32(d8, (float)(dot1 * (int)sc), sumf_d);
-            sumf_m = fwe_fma_f32(d8, (float)(dot2 * (int)m), sumf_m);
+            w0[i] = (int)v0;
+            w1[i] = (int)v1;
         }
-        const float term_min = fwe_ieee_mul_f32(dmin, sumf_m);
-        acc = fwe_ieee_add_f32(acc, fwe_fma_f32(d, sumf_d, -term_min));
+
+        #pragma unroll
+        for (int c = 0; c < K; ++c) {
+            const u8* y_row = y_base + (u64)c * y_col_stride;
+            float sumf_d = 0.0f;
+            float sumf_m = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const u32 s = 2u * q_group + (u32)i;
+                const u8* yb = y_row + (u64)(8u * kbx + s) * 36ull;
+                const float d8 = moe_f16_le(yb);
+                const int y0 = moe_load_i32_le(yb + 4u + sub);
+                const int y1 = moe_load_i32_le(yb + 20u + sub);
+                const int dot1 = fwe_dp4a(w1[i], y1, fwe_dp4a(w0[i], y0, 0));
+                const int dot2 = fwe_dp4a(0x01010101, y1, fwe_dp4a(0x01010101, y0, 0));
+                sumf_d = fwe_fma_f32(d8, (float)(dot1 * sc[i]), sumf_d);
+                sumf_m = fwe_fma_f32(d8, (float)(dot2 * mv[i]), sumf_m);
+            }
+            const float term_min = fwe_ieee_mul_f32(dmin, sumf_m);
+            acc[c] = fwe_ieee_add_f32(acc[c], fwe_fma_f32(d, sumf_d, -term_min));
+        }
     }
-    return fwe_warp_reduce_sum_xor_f32(acc);
 }
 
-__device__ __forceinline__ float moe_dot_q6_k(
+template <int K>
+__device__ __forceinline__ void moe_dot_q4_k_k(
     const u8* __restrict__ row_ptr,
-    const u8* __restrict__ y_row,
+    const u8* __restrict__ y_base,
+    u64 y_col_stride,
     u32 nb,
-    u32 lane
+    u32 lane,
+    float (&acc)[K]
+) {
+    moe_dot_q45_k_k<K, 144u, 16u, false>(row_ptr, y_base, y_col_stride, nb, lane, acc);
+}
+
+template <int K>
+__device__ __forceinline__ void moe_dot_q5_k_k(
+    const u8* __restrict__ row_ptr,
+    const u8* __restrict__ y_base,
+    u64 y_col_stride,
+    u32 nb,
+    u32 lane,
+    float (&acc)[K]
+) {
+    moe_dot_q45_k_k<K, 176u, 48u, true>(row_ptr, y_base, y_col_stride, nb, lane, acc);
+}
+
+template <int K>
+__device__ __forceinline__ void moe_dot_q6_k_k(
+    const u8* __restrict__ row_ptr,
+    const u8* __restrict__ y_base,
+    u64 y_col_stride,
+    u32 nb,
+    u32 lane,
+    float (&acc)[K]
 ) {
     const u32 kbx0 = lane / 16u;
     const u32 t = lane % 16u;
@@ -153,97 +239,137 @@ __device__ __forceinline__ float moe_dot_q6_k(
     const u32 sub8 = 8u * (t % 4u);
     const u32 bq8_offset = 4u * half_128 + q_pair;
     const u32 scale_offset = 8u * half_128 + 2u * q_pair + (sub8 / 16u);
-    float acc = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < K; ++c) acc[c] = 0.0f;
+
     for (u32 kbx = kbx0; kbx < nb; kbx += 2u) {
         const u8* wb = row_ptr + (u64)kbx * 210ull;
         const u8* ql = wb + 64u * half_128 + 32u * q_pair + sub8;
         const u8* qh = wb + 128u + 32u * half_128 + sub8;
         const u8* scales = wb + 192;
         const float d = moe_f16_le(wb + 208);
-        float sumf = 0.0f;
+
+        const u32 ql0 = moe_load_u32_le(ql);
+        const u32 ql1 = moe_load_u32_le(ql + 4u);
+        const u32 qh0 = moe_load_u32_le(qh);
+        const u32 qh1 = moe_load_u32_le(qh + 4u);
+
+        int sc[2];
+        int w0[2];
+        int w1[2];
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            const int sc = (int)(i8)scales[scale_offset + 4u * (u32)i];
-            const u8* yb = y_row + (u64)(8u * kbx + bq8_offset + 2u * (u32)i) * 36ull;
-            const float d8 = moe_f16_le(yb);
+            sc[i] = (int)(i8)scales[scale_offset + 4u * (u32)i];
             const u32 ql_shift = 4u * (u32)i;
             const u32 qh_shift = 2u * (2u * (u32)i + q_pair);
-            i8 w8[8];
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const u32 low = (ql[k] >> ql_shift) & 0x0fu;
-                const u32 high = (qh[k] >> qh_shift) & 0x03u;
-                w8[k] = (i8)((int)(low | (high << 4)) - 32);
-            }
-            const int w0 = moe_pack_i8x4(w8[0], w8[1], w8[2], w8[3]);
-            const int w1 = moe_pack_i8x4(w8[4], w8[5], w8[6], w8[7]);
-            const int y0 = moe_load_i32_le(yb + 4u + sub8);
-            const int y1 = moe_load_i32_le(yb + 4u + sub8 + 4u);
-            const int sumi = fwe_dp4a(w1, y1, fwe_dp4a(w0, y0, 0));
-            sumf = fwe_fma_f32(d8, (float)(sumi * sc), sumf);
+            const u32 u0 =
+                ((ql0 >> ql_shift) & 0x0f0f0f0fu) | (((qh0 >> qh_shift) & 0x03030303u) << 4);
+            const u32 u1 =
+                ((ql1 >> ql_shift) & 0x0f0f0f0fu) | (((qh1 >> qh_shift) & 0x03030303u) << 4);
+            const u32 neg0 = (~u0) & 0x20202020u;
+            const u32 neg1 = (~u1) & 0x20202020u;
+            w0[i] = (int)((u0 & 0x1f1f1f1fu) | neg0 | (neg0 << 1) | (neg0 << 2));
+            w1[i] = (int)((u1 & 0x1f1f1f1fu) | neg1 | (neg1 << 1) | (neg1 << 2));
         }
-        acc = fwe_fma_f32(d, sumf, acc);
+
+        #pragma unroll
+        for (int c = 0; c < K; ++c) {
+            const u8* y_row = y_base + (u64)c * y_col_stride;
+            float sumf = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const u8* yb = y_row + (u64)(8u * kbx + bq8_offset + 2u * (u32)i) * 36ull;
+                const float d8 = moe_f16_le(yb);
+                const int y0 = moe_load_i32_le(yb + 4u + sub8);
+                const int y1 = moe_load_i32_le(yb + 4u + sub8 + 4u);
+                const int sumi = fwe_dp4a(w1[i], y1, fwe_dp4a(w0[i], y0, 0));
+                sumf = fwe_fma_f32(d8, (float)(sumi * sc[i]), sumf);
+            }
+            acc[c] = fwe_fma_f32(d, sumf, acc[c]);
+        }
     }
-    return fwe_warp_reduce_sum_xor_f32(acc);
 }
 
-__device__ __forceinline__ float moe_dot_q2_k(
+template <int K>
+__device__ __forceinline__ void moe_dot_q2_k_k(
     const u8* __restrict__ row_ptr,
-    const u8* __restrict__ y_row,
+    const u8* __restrict__ y_base,
+    u64 y_col_stride,
     u32 nb,
-    u32 lane
+    u32 lane,
+    float (&acc)[K]
 ) {
     const u32 kbx0 = lane / 8u;
     const u32 t = lane % 8u;
     const u32 half_128 = t / 4u;
     const u32 sub8 = 8u * (t % 4u);
     const u32 sub16 = (t % 4u) / 2u;
-    float acc = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < K; ++c) acc[c] = 0.0f;
+
     for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
         const u8* wb = row_ptr + (u64)kbx * 84ull;
         const u8* scales = wb;
         const u8* qs_half = wb + 16u + 32u * half_128;
         const u32 q_lo = moe_load_u32_le(qs_half + sub8);
         const u32 q_hi = moe_load_u32_le(qs_half + sub8 + 4u);
-        const float d = moe_f16_le(wb + 80);
-        const float dmin = moe_f16_le(wb + 82);
-        float sumf_d = 0.0f;
-        float sumf_m = 0.0f;
+        const u32 dm_bits = moe_load_u32_le(wb + 80u);
+        const float d = fwe_f16_to_f32((u16)(dm_bits & 0xffffu));
+        const float dmin = fwe_f16_to_f32((u16)(dm_bits >> 16));
+
+        int sc[4];
+        int mv[4];
+        int w0[4];
+        int w1[4];
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const u8* yb = y_row + (u64)(8u * kbx + 4u * half_128 + (u32)j) * 36ull;
-            const float d8 = moe_f16_le(yb);
             const u8 sc_byte = scales[8u * half_128 + 2u * (u32)j + sub16];
-            const int sc = (int)(sc_byte & 0x0fu);
-            const int m = (int)(sc_byte >> 4);
+            sc[j] = (int)(sc_byte & 0x0fu);
+            mv[j] = (int)(sc_byte >> 4);
             const u32 shift = 2u * (u32)j;
-            const int w0 = (int)((q_lo >> shift) & 0x03030303u);
-            const int w1 = (int)((q_hi >> shift) & 0x03030303u);
-            const int y0 = moe_load_i32_le(yb + 4u + sub8);
-            const int y1 = moe_load_i32_le(yb + 4u + sub8 + 4u);
-            const int sumi_d = fwe_dp4a(w1, y1, fwe_dp4a(w0, y0, 0));
-            const int sumi_m = fwe_dp4a(0x01010101, y1, fwe_dp4a(0x01010101, y0, 0));
-            sumf_d = fwe_fma_f32(d8, (float)(sumi_d * sc), sumf_d);
-            sumf_m = fwe_fma_f32(d8, (float)(sumi_m * m), sumf_m);
+            w0[j] = (int)((q_lo >> shift) & 0x03030303u);
+            w1[j] = (int)((q_hi >> shift) & 0x03030303u);
         }
-        const float term_min = fwe_ieee_mul_f32(dmin, sumf_m);
-        acc = fwe_ieee_add_f32(acc, fwe_fma_f32(d, sumf_d, -term_min));
+
+        #pragma unroll
+        for (int c = 0; c < K; ++c) {
+            const u8* y_row = y_base + (u64)c * y_col_stride;
+            float sumf_d = 0.0f;
+            float sumf_m = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const u8* yb = y_row + (u64)(8u * kbx + 4u * half_128 + (u32)j) * 36ull;
+                const float d8 = moe_f16_le(yb);
+                const int y0 = moe_load_i32_le(yb + 4u + sub8);
+                const int y1 = moe_load_i32_le(yb + 4u + sub8 + 4u);
+                const int sumi_d = fwe_dp4a(w1[j], y1, fwe_dp4a(w0[j], y0, 0));
+                const int sumi_m = fwe_dp4a(0x01010101, y1, fwe_dp4a(0x01010101, y0, 0));
+                sumf_d = fwe_fma_f32(d8, (float)(sumi_d * sc[j]), sumf_d);
+                sumf_m = fwe_fma_f32(d8, (float)(sumi_m * mv[j]), sumf_m);
+            }
+            const float term_min = fwe_ieee_mul_f32(dmin, sumf_m);
+            acc[c] = fwe_ieee_add_f32(acc[c], fwe_fma_f32(d, sumf_d, -term_min));
+        }
     }
-    return fwe_warp_reduce_sum_xor_f32(acc);
 }
 
-__device__ __forceinline__ float moe_dot_q3_k(
+template <int K>
+__device__ __forceinline__ void moe_dot_q3_k_k(
     const u8* __restrict__ row_ptr,
-    const u8* __restrict__ y_row,
+    const u8* __restrict__ y_base,
+    u64 y_col_stride,
     u32 nb,
-    u32 lane
+    u32 lane,
+    float (&acc)[K]
 ) {
     const u32 kbx0 = lane / 8u;
     const u32 t = lane % 8u;
     const u32 half_128 = t / 4u;
     const u32 sub8 = 8u * (t % 4u);
     const u32 sub16 = (t % 4u) / 2u;
-    float acc = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < K; ++c) acc[c] = 0.0f;
+
     for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
         const u8* wb = row_ptr + (u64)kbx * 110ull;
         const u8* hm = wb + sub8;
@@ -251,138 +377,169 @@ __device__ __forceinline__ float moe_dot_q3_k(
         u8 scales[16];
         moe_unpack_q3_k_scales(wb + 96, scales);
         const float d = moe_f16_le(wb + 108);
-        float sumf = 0.0f;
+
+        const u32 hm0 = moe_load_u32_le(hm);
+        const u32 hm1 = moe_load_u32_le(hm + 4u);
+        const u32 qs0 = moe_load_u32_le(qs_half);
+        const u32 qs1 = moe_load_u32_le(qs_half + 4u);
+
+        int sc[4];
+        int w0[4];
+        int w1[4];
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const u8* yb = y_row + (u64)(8u * kbx + 4u * half_128 + (u32)j) * 36ull;
-            const float d8 = moe_f16_le(yb);
-            const int sc = (int)scales[8u * half_128 + 2u * (u32)j + sub16] - 32;
+            sc[j] = (int)scales[8u * half_128 + 2u * (u32)j + sub16] - 32;
             const u32 shift = 2u * (u32)j;
             const u32 hbit = 4u * half_128 + (u32)j;
-            i8 w8[8];
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const int low = (int)((qs_half[k] >> shift) & 0x03u);
-                const int hsub = ((hm[k] >> hbit) & 0x01u) != 0u ? 0 : 4;
-                w8[k] = (i8)(low - hsub);
-            }
-            const int w0 = moe_pack_i8x4(w8[0], w8[1], w8[2], w8[3]);
-            const int w1 = moe_pack_i8x4(w8[4], w8[5], w8[6], w8[7]);
-            const int y0 = moe_load_i32_le(yb + 4u + sub8);
-            const int y1 = moe_load_i32_le(yb + 4u + sub8 + 4u);
-            const int sumi = fwe_dp4a(w1, y1, fwe_dp4a(w0, y0, 0));
-            sumf = fwe_fma_f32(d8, (float)(sumi * sc), sumf);
+            const u32 lo0 = (qs0 >> shift) & 0x03030303u;
+            const u32 lo1 = (qs1 >> shift) & 0x03030303u;
+            const u32 neg0 = ((~(hm0 >> hbit)) & 0x01010101u) * 0xfcu;
+            const u32 neg1 = ((~(hm1 >> hbit)) & 0x01010101u) * 0xfcu;
+            w0[j] = (int)(lo0 | neg0);
+            w1[j] = (int)(lo1 | neg1);
         }
-        acc = fwe_fma_f32(d, sumf, acc);
+
+        #pragma unroll
+        for (int c = 0; c < K; ++c) {
+            const u8* y_row = y_base + (u64)c * y_col_stride;
+            float sumf = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const u8* yb = y_row + (u64)(8u * kbx + 4u * half_128 + (u32)j) * 36ull;
+                const float d8 = moe_f16_le(yb);
+                const int y0 = moe_load_i32_le(yb + 4u + sub8);
+                const int y1 = moe_load_i32_le(yb + 4u + sub8 + 4u);
+                const int sumi = fwe_dp4a(w1[j], y1, fwe_dp4a(w0[j], y0, 0));
+                sumf = fwe_fma_f32(d8, (float)(sumi * sc[j]), sumf);
+            }
+            acc[c] = fwe_fma_f32(d, sumf, acc[c]);
+        }
     }
-    return fwe_warp_reduce_sum_xor_f32(acc);
 }
 
-__device__ __forceinline__ float moe_dot_iq2_xs(
+template <int K>
+__device__ __forceinline__ void moe_dot_iq2_xs_k(
     const u8* __restrict__ row_ptr,
     const u64* __restrict__ iq2_grid,
-    const u8* __restrict__ y_row,
+    const u8* __restrict__ y_base,
+    u64 y_col_stride,
     u32 nb,
-    u32 lane
+    u32 lane,
+    float (&acc)[K]
 ) {
     const u32 kbx0 = lane / 8u;
     const u32 t = lane % 8u;
-    float acc = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < K; ++c) acc[c] = 0.0f;
+
     for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
         const u8* wb = row_ptr + (u64)kbx * 74ull;
         const float d = moe_f16_le(wb);
         const u8* codes = wb + 2u + 8u * t;
         const u8 sc_byte = wb[66u + t];
-        const u8* yb = y_row + (u64)(8u * kbx + t) * 36ull;
-        const float d8 = moe_f16_le(yb);
-        int sumi0 = 0;
-        int sumi1 = 0;
-        #pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            const u16 code = moe_load_u16_le(codes + 2 * l);
-            const u64 grid = iq2_grid[code & 511u];
-            const u8 signs = fwe_iq_signs_parity((u8)(code >> 9));
-            i8 w8[8];
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const i8 g = (i8)((grid >> (8 * j)) & 0xffu);
-                w8[j] = ((signs & (u8)(1u << j)) != 0u) ? (i8)(-g) : g;
-            }
-            const int w0 = moe_pack_i8x4(w8[0], w8[1], w8[2], w8[3]);
-            const int w1 = moe_pack_i8x4(w8[4], w8[5], w8[6], w8[7]);
-            const int y0 = moe_load_i32_le(yb + 4u + 8u * (u32)l);
-            const int y1 = moe_load_i32_le(yb + 4u + 8u * (u32)l + 4u);
-            const int gs = fwe_dp4a(w1, y1, fwe_dp4a(w0, y0, 0));
-            if (l < 2) sumi0 += gs;
-            else sumi1 += gs;
-        }
         const int ls0 = 2 * (int)(sc_byte & 0x0fu) + 1;
         const int ls1 = 2 * (int)(sc_byte >> 4) + 1;
-        const int isum = ls0 * sumi0 + ls1 * sumi1;
-        const float scale = fwe_ieee_mul_f32(fwe_ieee_mul_f32(d, d8), 0.125f);
-        acc = fwe_fma_f32(scale, (float)isum, acc);
+
+        int w0[4];
+        int w1[4];
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const u16 code = moe_load_u16_le(codes + 2u * (u32)l);
+            const u64 grid = fwe_ldg(iq2_grid + (code & 511u));
+            const u8 signs = fwe_iq_signs_parity((u8)(code >> 9));
+            w0[l] = moe_apply_signs4((u32)(grid & 0xffffffffull), (u8)(signs & 0x0fu));
+            w1[l] = moe_apply_signs4((u32)(grid >> 32), (u8)(signs >> 4));
+        }
+
+        #pragma unroll
+        for (int c = 0; c < K; ++c) {
+            const u8* yb = y_base + (u64)c * y_col_stride + (u64)(8u * kbx + t) * 36ull;
+            const float d8 = moe_f16_le(yb);
+            int sumi0 = fwe_dp4a(w0[0], moe_load_i32_le(yb + 4u), 0);
+            sumi0 = fwe_dp4a(w1[0], moe_load_i32_le(yb + 8u), sumi0);
+            sumi0 = fwe_dp4a(w0[1], moe_load_i32_le(yb + 12u), sumi0);
+            sumi0 = fwe_dp4a(w1[1], moe_load_i32_le(yb + 16u), sumi0);
+            int sumi1 = fwe_dp4a(w0[2], moe_load_i32_le(yb + 20u), 0);
+            sumi1 = fwe_dp4a(w1[2], moe_load_i32_le(yb + 24u), sumi1);
+            sumi1 = fwe_dp4a(w0[3], moe_load_i32_le(yb + 28u), sumi1);
+            sumi1 = fwe_dp4a(w1[3], moe_load_i32_le(yb + 32u), sumi1);
+            const int isum = ls0 * sumi0 + ls1 * sumi1;
+            const float scale = fwe_ieee_mul_f32(fwe_ieee_mul_f32(d, d8), 0.125f);
+            acc[c] = fwe_fma_f32(scale, (float)isum, acc[c]);
+        }
     }
-    return fwe_warp_reduce_sum_xor_f32(acc);
 }
 
-__device__ __forceinline__ float moe_dot_iq3_xxs(
+template <int K>
+__device__ __forceinline__ void moe_dot_iq3_xxs_k(
     const u8* __restrict__ row_ptr,
     const u32* __restrict__ iq3_grid,
-    const u8* __restrict__ y_row,
+    const u8* __restrict__ y_base,
+    u64 y_col_stride,
     u32 nb,
-    u32 lane
+    u32 lane,
+    float (&acc)[K]
 ) {
     const u32 kbx0 = lane / 8u;
     const u32 t = lane % 8u;
-    float acc = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < K; ++c) acc[c] = 0.0f;
+
     for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
         const u8* wb = row_ptr + (u64)kbx * 98ull;
         const float d = moe_f16_le(wb);
         const u8* qs = wb + 2u + 8u * t;
         const u32 aux32 = moe_load_u32_le(wb + 66u + 4u * t);
-        const u8* yb = y_row + (u64)(8u * kbx + t) * 36ull;
-        const float d8 = moe_f16_le(yb);
-        int sumi = 0;
+        const int ls = 2 * (int)(aux32 >> 28) + 1;
+
+        int w0[4];
+        int w1[4];
         #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const u8 signs = fwe_iq_signs_parity((u8)((aux32 >> (7 * l)) & 127u));
-            const u32 grid1 = iq3_grid[qs[2 * l]];
-            const u32 grid2 = iq3_grid[qs[2 * l + 1]];
-            i8 w8[8];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const i8 g1 = (i8)((grid1 >> (8 * j)) & 0xffu);
-                const i8 g2 = (i8)((grid2 >> (8 * j)) & 0xffu);
-                w8[j] = ((signs & (u8)(1u << j)) != 0u) ? (i8)(-g1) : g1;
-                w8[4 + j] = ((signs & (u8)(1u << (j + 4))) != 0u) ? (i8)(-g2) : g2;
-            }
-            const int w0 = moe_pack_i8x4(w8[0], w8[1], w8[2], w8[3]);
-            const int w1 = moe_pack_i8x4(w8[4], w8[5], w8[6], w8[7]);
-            const int y0 = moe_load_i32_le(yb + 4u + 8u * (u32)l);
-            const int y1 = moe_load_i32_le(yb + 4u + 8u * (u32)l + 4u);
-            sumi = fwe_dp4a(w1, y1, fwe_dp4a(w0, y0, sumi));
+            const u32 grid1 = fwe_ldg(iq3_grid + qs[2 * l]);
+            const u32 grid2 = fwe_ldg(iq3_grid + qs[2 * l + 1]);
+            w0[l] = moe_apply_signs4(grid1, (u8)(signs & 0x0fu));
+            w1[l] = moe_apply_signs4(grid2, (u8)(signs >> 4));
         }
-        const int ls = 2 * (int)(aux32 >> 28) + 1;
-        const int isum = ls * sumi;
-        const float scale = fwe_ieee_mul_f32(fwe_ieee_mul_f32(d, d8), 0.25f);
-        acc = fwe_fma_f32(scale, (float)isum, acc);
+
+        #pragma unroll
+        for (int c = 0; c < K; ++c) {
+            const u8* yb = y_base + (u64)c * y_col_stride + (u64)(8u * kbx + t) * 36ull;
+            const float d8 = moe_f16_le(yb);
+            int sumi = 0;
+            #pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const int y0 = moe_load_i32_le(yb + 4u + 8u * (u32)l);
+                const int y1 = moe_load_i32_le(yb + 8u + 8u * (u32)l);
+                sumi = fwe_dp4a(w1[l], y1, fwe_dp4a(w0[l], y0, sumi));
+            }
+            const int isum = ls * sumi;
+            const float scale = fwe_ieee_mul_f32(fwe_ieee_mul_f32(d, d8), 0.25f);
+            acc[c] = fwe_fma_f32(scale, (float)isum, acc[c]);
+        }
     }
-    return fwe_warp_reduce_sum_xor_f32(acc);
 }
 
-__device__ __forceinline__ float moe_dot_iq4_xs(
+template <int K>
+__device__ __forceinline__ void moe_dot_iq4_xs_k(
     const u8* __restrict__ row_ptr,
-    const u8* __restrict__ y_row,
+    const u8* __restrict__ y_base,
+    u64 y_col_stride,
     u32 nb,
-    u32 lane
+    u32 lane,
+    float (&acc)[K]
 ) {
     const u32 kbx0 = lane / 8u;
     const u32 t = lane % 8u;
-    float acc = 0.0f;
+    #pragma unroll
+    for (int c = 0; c < K; ++c) acc[c] = 0.0f;
+
     for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
         const u8* wb = row_ptr + (u64)kbx * 136ull;
-        const float d = moe_f16_le(wb);
-        const u16 scales_h = moe_load_u16_le(wb + 2);
+        const u32 hdr0 = moe_load_u32_le(wb);
+        const float d = fwe_f16_to_f32((u16)(hdr0 & 0xffffu));
+        const u16 scales_h = (u16)(hdr0 >> 16);
         const u8* scales_l = wb + 4;
         const u8* qs_sub = wb + 8u + 16u * t;
         const int low = ((t % 2u) == 0u)
@@ -390,35 +547,68 @@ __device__ __forceinline__ float moe_dot_iq4_xs(
             : (int)(scales_l[t / 2u] >> 4);
         const int high = (int)((scales_h >> (2u * t)) & 0x03u);
         const int sub_scale = (int)((u32)(low | (high << 4))) - 32;
-        const u8* yb = y_row + (u64)(8u * kbx + t) * 36ull;
-        const float d8 = moe_f16_le(yb);
-        int sumi = 0;
+
+        int w_lo[4];
+        int w_hi[4];
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
-            const int w_lo = moe_pack_i8x4(
-                MOE_KVALUES_IQ4NL[qs_sub[4 * g + 0] & 0x0fu],
-                MOE_KVALUES_IQ4NL[qs_sub[4 * g + 1] & 0x0fu],
-                MOE_KVALUES_IQ4NL[qs_sub[4 * g + 2] & 0x0fu],
-                MOE_KVALUES_IQ4NL[qs_sub[4 * g + 3] & 0x0fu]
+            const u32 q4 = moe_load_u32_le(qs_sub + 4u * (u32)g);
+            const u32 b0 = q4 & 0xffu;
+            const u32 b1 = (q4 >> 8) & 0xffu;
+            const u32 b2 = (q4 >> 16) & 0xffu;
+            const u32 b3 = (q4 >> 24) & 0xffu;
+            w_lo[g] = moe_pack_i8x4(
+                MOE_KVALUES_IQ4NL[b0 & 0x0fu],
+                MOE_KVALUES_IQ4NL[b1 & 0x0fu],
+                MOE_KVALUES_IQ4NL[b2 & 0x0fu],
+                MOE_KVALUES_IQ4NL[b3 & 0x0fu]
             );
-            const int w_hi = moe_pack_i8x4(
-                MOE_KVALUES_IQ4NL[qs_sub[4 * g + 0] >> 4],
-                MOE_KVALUES_IQ4NL[qs_sub[4 * g + 1] >> 4],
-                MOE_KVALUES_IQ4NL[qs_sub[4 * g + 2] >> 4],
-                MOE_KVALUES_IQ4NL[qs_sub[4 * g + 3] >> 4]
+            w_hi[g] = moe_pack_i8x4(
+                MOE_KVALUES_IQ4NL[b0 >> 4],
+                MOE_KVALUES_IQ4NL[b1 >> 4],
+                MOE_KVALUES_IQ4NL[b2 >> 4],
+                MOE_KVALUES_IQ4NL[b3 >> 4]
             );
-            const int y_lo = moe_load_i32_le(yb + 4u + 4u * (u32)g);
-            const int y_hi = moe_load_i32_le(yb + 20u + 4u * (u32)g);
-            sumi = fwe_dp4a(w_hi, y_hi, fwe_dp4a(w_lo, y_lo, sumi));
         }
-        const int isum = sub_scale * sumi;
-        const float scale = fwe_ieee_mul_f32(d, d8);
-        acc = fwe_fma_f32(scale, (float)isum, acc);
+
+        #pragma unroll
+        for (int c = 0; c < K; ++c) {
+            const u8* yb = y_base + (u64)c * y_col_stride + (u64)(8u * kbx + t) * 36ull;
+            const float d8 = moe_f16_le(yb);
+            int sumi = 0;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int y_lo = moe_load_i32_le(yb + 4u + 4u * (u32)g);
+                const int y_hi = moe_load_i32_le(yb + 20u + 4u * (u32)g);
+                sumi = fwe_dp4a(w_hi[g], y_hi, fwe_dp4a(w_lo[g], y_lo, sumi));
+            }
+            const int isum = sub_scale * sumi;
+            const float scale = fwe_ieee_mul_f32(d, d8);
+            acc[c] = fwe_fma_f32(scale, (float)isum, acc[c]);
+        }
     }
-    return fwe_warp_reduce_sum_xor_f32(acc);
 }
 
-#define FWE_MOE_GEMV_ENTRY(NAME, BLOCK_ELEMS, BLOCK_BYTES, DOT_CALL) \
+template <int K>
+__device__ __forceinline__ void moe_store_strided_cols(
+    float (&acc)[K],
+    u32 lane,
+    u32 row,
+    u64 out_col_stride,
+    float* __restrict__ out_base
+) {
+    #pragma unroll
+    for (int c = 0; c < K; ++c) {
+        const float s = fwe_warp_reduce_sum_xor_f32(acc[c]);
+        if (lane == 0u) {
+            out_base[(u64)c * out_col_stride + (u64)row] = s;
+        }
+    }
+}
+
+// ---------- (A1) Single-Projection MoE GEMV (9 entry points) ----------
+
+#define FWE_MOE_GEMV_ENTRY(NAME, BLOCK_ELEMS, BLOCK_BYTES, DOT_FN) \
     extern "C" __global__ void NAME( \
         const u8* __restrict__ weights, \
         const u32* __restrict__ slot_indices, \
@@ -439,20 +629,24 @@ __device__ __forceinline__ float moe_dot_iq4_xs(
         const u64 y_row_bytes = (u64)(in_dim / 32u) * 36ull; \
         const u32 slot_idx = slot_indices[pair]; \
         const u32 act_idx = (act_per_slot != 0u) ? pair : (pair / top_k); \
-        const u8* row_ptr = weights + (u64)slot_idx * slot_stride_bytes \
+        const u8* w_pinned = moe_pin_ro_ptr(weights); \
+        const u8* y_pinned = moe_pin_ro_ptr(y_q8_1); \
+        const u8* row_ptr = w_pinned + (u64)slot_idx * slot_stride_bytes \
                           + (u64)row * (u64)nb * (u64)(BLOCK_BYTES); \
-        const u8* y_row = y_q8_1 + (u64)act_idx * y_row_bytes; \
-        const float s = DOT_CALL; \
+        const u8* y_row = y_pinned + (u64)act_idx * y_row_bytes; \
+        float acc[1]; \
+        DOT_FN<1>(row_ptr, y_row, 0ull, nb, lane, acc); \
+        const float s = fwe_warp_reduce_sum_xor_f32(acc[0]); \
         if (lane == 0u) output[(u64)pair * (u64)out_dim + (u64)row] = s; \
     }
 
-FWE_MOE_GEMV_ENTRY(fwe_glm_moe_gemv_q8_0,  32,  34, moe_dot_q8_0(row_ptr, y_row, nb, lane))
-FWE_MOE_GEMV_ENTRY(fwe_glm_moe_gemv_q4_k, 256, 144, (moe_dot_q45_k<144u, 16u, false>(row_ptr, y_row, nb, lane)))
-FWE_MOE_GEMV_ENTRY(fwe_glm_moe_gemv_q5_k, 256, 176, (moe_dot_q45_k<176u, 48u, true>(row_ptr, y_row, nb, lane)))
-FWE_MOE_GEMV_ENTRY(fwe_glm_moe_gemv_q6_k, 256, 210, moe_dot_q6_k(row_ptr, y_row, nb, lane))
-FWE_MOE_GEMV_ENTRY(fwe_glm_moe_gemv_q2_k, 256,  84, moe_dot_q2_k(row_ptr, y_row, nb, lane))
-FWE_MOE_GEMV_ENTRY(fwe_glm_moe_gemv_q3_k, 256, 110, moe_dot_q3_k(row_ptr, y_row, nb, lane))
-FWE_MOE_GEMV_ENTRY(fwe_glm_moe_gemv_iq4_xs, 256, 136, moe_dot_iq4_xs(row_ptr, y_row, nb, lane))
+FWE_MOE_GEMV_ENTRY(fwe_glm_moe_gemv_q8_0,   32,  34, moe_dot_q8_0_k)
+FWE_MOE_GEMV_ENTRY(fwe_glm_moe_gemv_q4_k,  256, 144, moe_dot_q4_k_k)
+FWE_MOE_GEMV_ENTRY(fwe_glm_moe_gemv_q5_k,  256, 176, moe_dot_q5_k_k)
+FWE_MOE_GEMV_ENTRY(fwe_glm_moe_gemv_q6_k,  256, 210, moe_dot_q6_k_k)
+FWE_MOE_GEMV_ENTRY(fwe_glm_moe_gemv_q2_k,  256,  84, moe_dot_q2_k_k)
+FWE_MOE_GEMV_ENTRY(fwe_glm_moe_gemv_q3_k,  256, 110, moe_dot_q3_k_k)
+FWE_MOE_GEMV_ENTRY(fwe_glm_moe_gemv_iq4_xs, 256, 136, moe_dot_iq4_xs_k)
 
 extern "C" __global__ void fwe_glm_moe_gemv_iq2_xs(
     const u8* __restrict__ weights,
@@ -475,9 +669,11 @@ extern "C" __global__ void fwe_glm_moe_gemv_iq2_xs(
     const u64 y_row_bytes = (u64)(in_dim / 32u) * 36ull;
     const u32 slot_idx = slot_indices[pair];
     const u32 act_idx = (act_per_slot != 0u) ? pair : (pair / top_k);
-    const u8* row_ptr = weights + (u64)slot_idx * slot_stride_bytes + (u64)row * (u64)nb * 74ull;
-    const u8* y_row = y_q8_1 + (u64)act_idx * y_row_bytes;
-    const float s = moe_dot_iq2_xs(row_ptr, iq2_grid, y_row, nb, lane);
+    const u8* row_ptr = moe_pin_ro_ptr(weights) + (u64)slot_idx * slot_stride_bytes + (u64)row * (u64)nb * 74ull;
+    const u8* y_row = moe_pin_ro_ptr(y_q8_1) + (u64)act_idx * y_row_bytes;
+    float acc[1];
+    moe_dot_iq2_xs_k<1>(row_ptr, iq2_grid, y_row, 0ull, nb, lane, acc);
+    const float s = fwe_warp_reduce_sum_xor_f32(acc[0]);
     if (lane == 0u) output[(u64)pair * (u64)out_dim + (u64)row] = s;
 }
 
@@ -502,30 +698,317 @@ extern "C" __global__ void fwe_glm_moe_gemv_iq3_xxs(
     const u64 y_row_bytes = (u64)(in_dim / 32u) * 36ull;
     const u32 slot_idx = slot_indices[pair];
     const u32 act_idx = (act_per_slot != 0u) ? pair : (pair / top_k);
-    const u8* row_ptr = weights + (u64)slot_idx * slot_stride_bytes + (u64)row * (u64)nb * 98ull;
-    const u8* y_row = y_q8_1 + (u64)act_idx * y_row_bytes;
-    const float s = moe_dot_iq3_xxs(row_ptr, iq3_grid, y_row, nb, lane);
+    const u8* row_ptr = moe_pin_ro_ptr(weights) + (u64)slot_idx * slot_stride_bytes + (u64)row * (u64)nb * 98ull;
+    const u8* y_row = moe_pin_ro_ptr(y_q8_1) + (u64)act_idx * y_row_bytes;
+    float acc[1];
+    moe_dot_iq3_xxs_k<1>(row_ptr, iq3_grid, y_row, 0ull, nb, lane, acc);
+    const float s = fwe_warp_reduce_sum_xor_f32(acc[0]);
     if (lane == 0u) output[(u64)pair * (u64)out_dim + (u64)row] = s;
+}
+
+// ---------- (A2) Fused Gate+Up MoE GEMV (9 entry points, grid.z = 2) ----------
+
+#define FWE_MOE_GATE_UP_ENTRY(NAME, BLOCK_ELEMS, BLOCK_BYTES, DOT_FN) \
+    extern "C" __global__ void NAME( \
+        const u8* __restrict__ gate_weights, \
+        const u8* __restrict__ up_weights, \
+        const u32* __restrict__ slot_indices, \
+        const u8* __restrict__ y_q8_1, \
+        float* __restrict__ gate_out, \
+        float* __restrict__ up_out, \
+        u64 gate_stride_bytes, \
+        u64 up_stride_bytes, \
+        u32 in_dim, \
+        u32 out_dim, \
+        u32 n_cols, \
+        u32 top_k \
+    ) { \
+        const u32 row = blockIdx.x * blockDim.y + threadIdx.y; \
+        const u32 pair = blockIdx.y; \
+        const u32 which = blockIdx.z; \
+        const u32 lane = threadIdx.x; \
+        if (row >= out_dim || (u64)pair >= (u64)n_cols * (u64)top_k || which > 1u || top_k == 0u) return; \
+        const u32 nb = in_dim / (u32)(BLOCK_ELEMS); \
+        const u64 y_row_bytes = (u64)(in_dim / 32u) * 36ull; \
+        const u32 slot_idx = slot_indices[pair]; \
+        const u32 act_idx = pair / top_k; \
+        const u8* gw_pinned = moe_pin_ro_ptr(gate_weights); \
+        const u8* uw_pinned = moe_pin_ro_ptr(up_weights); \
+        const u8* y_pinned = moe_pin_ro_ptr(y_q8_1); \
+        const u8* w_base = (which == 0u) ? gw_pinned : uw_pinned; \
+        const u64 stride_bytes = (which == 0u) ? gate_stride_bytes : up_stride_bytes; \
+        float* out_base = (which == 0u) ? gate_out : up_out; \
+        const u8* row_ptr = w_base + (u64)slot_idx * stride_bytes \
+                          + (u64)row * (u64)nb * (u64)(BLOCK_BYTES); \
+        const u8* y_row = y_pinned + (u64)act_idx * y_row_bytes; \
+        float acc[1]; \
+        DOT_FN<1>(row_ptr, y_row, 0ull, nb, lane, acc); \
+        const float s = fwe_warp_reduce_sum_xor_f32(acc[0]); \
+        if (lane == 0u) out_base[(u64)pair * (u64)out_dim + (u64)row] = s; \
+    }
+
+FWE_MOE_GATE_UP_ENTRY(fwe_glm_moe_gemv_gate_up_q8_0,   32,  34, moe_dot_q8_0_k)
+FWE_MOE_GATE_UP_ENTRY(fwe_glm_moe_gemv_gate_up_q4_k,  256, 144, moe_dot_q4_k_k)
+FWE_MOE_GATE_UP_ENTRY(fwe_glm_moe_gemv_gate_up_q5_k,  256, 176, moe_dot_q5_k_k)
+FWE_MOE_GATE_UP_ENTRY(fwe_glm_moe_gemv_gate_up_q6_k,  256, 210, moe_dot_q6_k_k)
+FWE_MOE_GATE_UP_ENTRY(fwe_glm_moe_gemv_gate_up_q2_k,  256,  84, moe_dot_q2_k_k)
+FWE_MOE_GATE_UP_ENTRY(fwe_glm_moe_gemv_gate_up_q3_k,  256, 110, moe_dot_q3_k_k)
+FWE_MOE_GATE_UP_ENTRY(fwe_glm_moe_gemv_gate_up_iq4_xs, 256, 136, moe_dot_iq4_xs_k)
+
+extern "C" __global__ void fwe_glm_moe_gemv_gate_up_iq2_xs(
+    const u8* __restrict__ gate_weights,
+    const u8* __restrict__ up_weights,
+    const u64* __restrict__ iq2_grid,
+    const u32* __restrict__ slot_indices,
+    const u8* __restrict__ y_q8_1,
+    float* __restrict__ gate_out,
+    float* __restrict__ up_out,
+    u64 gate_stride_bytes,
+    u64 up_stride_bytes,
+    u32 in_dim,
+    u32 out_dim,
+    u32 n_cols,
+    u32 top_k
+) {
+    const u32 row = blockIdx.x * blockDim.y + threadIdx.y;
+    const u32 pair = blockIdx.y;
+    const u32 which = blockIdx.z;
+    const u32 lane = threadIdx.x;
+    if (row >= out_dim || (u64)pair >= (u64)n_cols * (u64)top_k || which > 1u || top_k == 0u) return;
+    const u32 nb = in_dim / 256u;
+    const u64 y_row_bytes = (u64)(in_dim / 32u) * 36ull;
+    const u32 slot_idx = slot_indices[pair];
+    const u32 act_idx = pair / top_k;
+    const u8* gw_pinned = moe_pin_ro_ptr(gate_weights);
+    const u8* uw_pinned = moe_pin_ro_ptr(up_weights);
+    const u8* y_pinned = moe_pin_ro_ptr(y_q8_1);
+    const u8* w_base = (which == 0u) ? gw_pinned : uw_pinned;
+    const u64 stride_bytes = (which == 0u) ? gate_stride_bytes : up_stride_bytes;
+    float* out_base = (which == 0u) ? gate_out : up_out;
+    const u8* row_ptr = w_base + (u64)slot_idx * stride_bytes + (u64)row * (u64)nb * 74ull;
+    const u8* y_row = y_pinned + (u64)act_idx * y_row_bytes;
+    float acc[1];
+    moe_dot_iq2_xs_k<1>(row_ptr, iq2_grid, y_row, 0ull, nb, lane, acc);
+    const float s = fwe_warp_reduce_sum_xor_f32(acc[0]);
+    if (lane == 0u) out_base[(u64)pair * (u64)out_dim + (u64)row] = s;
+}
+
+extern "C" __global__ void fwe_glm_moe_gemv_gate_up_iq3_xxs(
+    const u8* __restrict__ gate_weights,
+    const u8* __restrict__ up_weights,
+    const u32* __restrict__ iq3_grid,
+    const u32* __restrict__ slot_indices,
+    const u8* __restrict__ y_q8_1,
+    float* __restrict__ gate_out,
+    float* __restrict__ up_out,
+    u64 gate_stride_bytes,
+    u64 up_stride_bytes,
+    u32 in_dim,
+    u32 out_dim,
+    u32 n_cols,
+    u32 top_k
+) {
+    const u32 row = blockIdx.x * blockDim.y + threadIdx.y;
+    const u32 pair = blockIdx.y;
+    const u32 which = blockIdx.z;
+    const u32 lane = threadIdx.x;
+    if (row >= out_dim || (u64)pair >= (u64)n_cols * (u64)top_k || which > 1u || top_k == 0u) return;
+    const u32 nb = in_dim / 256u;
+    const u64 y_row_bytes = (u64)(in_dim / 32u) * 36ull;
+    const u32 slot_idx = slot_indices[pair];
+    const u32 act_idx = pair / top_k;
+    const u8* gw_pinned = moe_pin_ro_ptr(gate_weights);
+    const u8* uw_pinned = moe_pin_ro_ptr(up_weights);
+    const u8* y_pinned = moe_pin_ro_ptr(y_q8_1);
+    const u8* w_base = (which == 0u) ? gw_pinned : uw_pinned;
+    const u64 stride_bytes = (which == 0u) ? gate_stride_bytes : up_stride_bytes;
+    float* out_base = (which == 0u) ? gate_out : up_out;
+    const u8* row_ptr = w_base + (u64)slot_idx * stride_bytes + (u64)row * (u64)nb * 98ull;
+    const u8* y_row = y_pinned + (u64)act_idx * y_row_bytes;
+    float acc[1];
+    moe_dot_iq3_xxs_k<1>(row_ptr, iq3_grid, y_row, 0ull, nb, lane, acc);
+    const float s = fwe_warp_reduce_sum_xor_f32(acc[0]);
+    if (lane == 0u) out_base[(u64)pair * (u64)out_dim + (u64)row] = s;
+}
+
+// ---------- (A3) Per-Head Multi-Column MLA `k_b`/`v_b` GEMV (9 entry points) ----------
+// Launch: grid = (ceil_div(out_dim, WARPS_PER_BLOCK), n_heads, 1),
+//         block = (32, WARPS_PER_BLOCK, 1).
+
+#define FWE_HEAD_GEMV_RUN_COLS(Y_PTR, DOT_FN, ...) \
+    do { \
+        u32 _c_base = 0u; \
+        u32 _rem = n_cols; \
+        while (_rem >= 4u) { \
+            const u8* y_base = (Y_PTR) + ((u64)_c_base * (u64)n_heads + (u64)head) * y_row_bytes; \
+            float* out_base = output + ((u64)_c_base * (u64)n_heads + (u64)head) * (u64)out_dim; \
+            float acc[4]; \
+            DOT_FN<4>(__VA_ARGS__, acc); \
+            moe_store_strided_cols(acc, lane, row, out_col_stride, out_base); \
+            _c_base += 4u; \
+            _rem -= 4u; \
+        } \
+        if (_rem >= 2u) { \
+            const u8* y_base = (Y_PTR) + ((u64)_c_base * (u64)n_heads + (u64)head) * y_row_bytes; \
+            float* out_base = output + ((u64)_c_base * (u64)n_heads + (u64)head) * (u64)out_dim; \
+            float acc[2]; \
+            DOT_FN<2>(__VA_ARGS__, acc); \
+            moe_store_strided_cols(acc, lane, row, out_col_stride, out_base); \
+            _c_base += 2u; \
+            _rem -= 2u; \
+        } \
+        if (_rem >= 1u) { \
+            const u8* y_base = (Y_PTR) + ((u64)_c_base * (u64)n_heads + (u64)head) * y_row_bytes; \
+            float* out_base = output + ((u64)_c_base * (u64)n_heads + (u64)head) * (u64)out_dim; \
+            float acc[1]; \
+            DOT_FN<1>(__VA_ARGS__, acc); \
+            moe_store_strided_cols(acc, lane, row, out_col_stride, out_base); \
+        } \
+    } while (0)
+
+#define FWE_HEAD_GEMV_ENTRY(NAME, BLOCK_ELEMS, BLOCK_BYTES, DOT_FN) \
+    extern "C" __global__ void NAME( \
+        const u8* __restrict__ weights, \
+        const u8* __restrict__ y_q8_1, \
+        float* __restrict__ output, \
+        u64 head_stride_bytes, \
+        u32 in_dim, \
+        u32 out_dim, \
+        u32 n_cols, \
+        u32 n_heads \
+    ) { \
+        const u32 row = blockIdx.x * blockDim.y + threadIdx.y; \
+        const u32 head = blockIdx.y; \
+        const u32 lane = threadIdx.x; \
+        if (row >= out_dim || head >= n_heads || n_cols == 0u) return; \
+        const u32 nb = in_dim / (u32)(BLOCK_ELEMS); \
+        const u64 y_row_bytes = (u64)(in_dim / 32u) * 36ull; \
+        const u64 y_col_stride = (u64)n_heads * y_row_bytes; \
+        const u64 out_col_stride = (u64)n_heads * (u64)out_dim; \
+        const u8* y_pinned = moe_pin_ro_ptr(y_q8_1); \
+        const u8* row_ptr = moe_pin_ro_ptr(weights) + (u64)head * head_stride_bytes \
+                          + (u64)row * (u64)nb * (u64)(BLOCK_BYTES); \
+        FWE_HEAD_GEMV_RUN_COLS(y_pinned, DOT_FN, row_ptr, y_base, y_col_stride, nb, lane); \
+    }
+
+FWE_HEAD_GEMV_ENTRY(fwe_glm_head_gemv_q8_0,   32,  34, moe_dot_q8_0_k)
+FWE_HEAD_GEMV_ENTRY(fwe_glm_head_gemv_q4_k,  256, 144, moe_dot_q4_k_k)
+FWE_HEAD_GEMV_ENTRY(fwe_glm_head_gemv_q5_k,  256, 176, moe_dot_q5_k_k)
+FWE_HEAD_GEMV_ENTRY(fwe_glm_head_gemv_q6_k,  256, 210, moe_dot_q6_k_k)
+FWE_HEAD_GEMV_ENTRY(fwe_glm_head_gemv_q2_k,  256,  84, moe_dot_q2_k_k)
+FWE_HEAD_GEMV_ENTRY(fwe_glm_head_gemv_q3_k,  256, 110, moe_dot_q3_k_k)
+FWE_HEAD_GEMV_ENTRY(fwe_glm_head_gemv_iq4_xs, 256, 136, moe_dot_iq4_xs_k)
+
+extern "C" __global__ void fwe_glm_head_gemv_iq2_xs(
+    const u8* __restrict__ weights,
+    const u64* __restrict__ iq2_grid,
+    const u8* __restrict__ y_q8_1,
+    float* __restrict__ output,
+    u64 head_stride_bytes,
+    u32 in_dim,
+    u32 out_dim,
+    u32 n_cols,
+    u32 n_heads
+) {
+    const u32 row = blockIdx.x * blockDim.y + threadIdx.y;
+    const u32 head = blockIdx.y;
+    const u32 lane = threadIdx.x;
+    if (row >= out_dim || head >= n_heads || n_cols == 0u) return;
+    const u32 nb = in_dim / 256u;
+    const u64 y_row_bytes = (u64)(in_dim / 32u) * 36ull;
+    const u64 y_col_stride = (u64)n_heads * y_row_bytes;
+    const u64 out_col_stride = (u64)n_heads * (u64)out_dim;
+    const u8* row_ptr = moe_pin_ro_ptr(weights) + (u64)head * head_stride_bytes + (u64)row * (u64)nb * 74ull;
+    const u8* y_pinned = moe_pin_ro_ptr(y_q8_1);
+    FWE_HEAD_GEMV_RUN_COLS(
+        y_pinned, moe_dot_iq2_xs_k, row_ptr, iq2_grid, y_base, y_col_stride, nb, lane
+    );
+}
+
+extern "C" __global__ void fwe_glm_head_gemv_iq3_xxs(
+    const u8* __restrict__ weights,
+    const u32* __restrict__ iq3_grid,
+    const u8* __restrict__ y_q8_1,
+    float* __restrict__ output,
+    u64 head_stride_bytes,
+    u32 in_dim,
+    u32 out_dim,
+    u32 n_cols,
+    u32 n_heads
+) {
+    const u32 row = blockIdx.x * blockDim.y + threadIdx.y;
+    const u32 head = blockIdx.y;
+    const u32 lane = threadIdx.x;
+    if (row >= out_dim || head >= n_heads || n_cols == 0u) return;
+    const u32 nb = in_dim / 256u;
+    const u64 y_row_bytes = (u64)(in_dim / 32u) * 36ull;
+    const u64 y_col_stride = (u64)n_heads * y_row_bytes;
+    const u64 out_col_stride = (u64)n_heads * (u64)out_dim;
+    const u8* row_ptr = moe_pin_ro_ptr(weights) + (u64)head * head_stride_bytes + (u64)row * (u64)nb * 98ull;
+    const u8* y_pinned = moe_pin_ro_ptr(y_q8_1);
+    FWE_HEAD_GEMV_RUN_COLS(
+        y_pinned, moe_dot_iq3_xxs_k, row_ptr, iq3_grid, y_base, y_col_stride, nb, lane
+    );
 }
 
 // ============================================================================================
 // (B) Universal `IeeeInt8Tile` (`ieee-int8-tile@v1`) Hardware `INT8 x INT8 -> INT32` Prefill
-//     GEMM Across All 9 `IeeeDotWeight` Formats
-//
-// Launch geometry:
-//   blockDim = (32, 4, 1)  (4 warps = 2 x 2 tiles of 16x16 = 32 rows x 32 cols per CTA)
-//   gridDim  = (ceil_div(out_dim, 32u), ceil_div(n_cols, 32u), 1)
-//
-// Handles arbitrary `out_dim >= 1` and `n_cols >= 1` (edge tiles zero-padded in shared memory
-// and masked on store). Output layout is column-major `[col * out_dim + row]`.
+//     GEMM Across All 9 `IeeeDotWeight` Formats:
+//       - Dense: `fwe_glm_int8_tile_*`
+//       - Per-Head MLA: `fwe_glm_head_int8_tile_*`
+//       - Indirect Expert-Bucketed MoE: `fwe_glm_moe_build_tile_buckets` + `fwe_glm_moe_int8_tile_*`
 // ============================================================================================
 
-template <bool NEED_SUMY>
+struct TileColMapDense {
+    u32 col_cta;
+    u32 n_cols;
+    __device__ __forceinline__ bool valid(u32 c_loc) const {
+        return (col_cta + c_loc) < n_cols;
+    }
+    __device__ __forceinline__ u64 act_row(u32 c_loc) const {
+        return (u64)(col_cta + c_loc);
+    }
+    __device__ __forceinline__ u64 out_col(u32 c_loc) const {
+        return (u64)(col_cta + c_loc);
+    }
+};
+
+struct TileColMapHead {
+    u32 col_cta;
+    u32 n_cols;
+    u32 head;
+    u32 n_heads;
+    __device__ __forceinline__ bool valid(u32 c_loc) const {
+        return (col_cta + c_loc) < n_cols;
+    }
+    __device__ __forceinline__ u64 act_row(u32 c_loc) const {
+        return (u64)(col_cta + c_loc) * (u64)n_heads + (u64)head;
+    }
+    __device__ __forceinline__ u64 out_col(u32 c_loc) const {
+        return (u64)(col_cta + c_loc) * (u64)n_heads + (u64)head;
+    }
+};
+
+struct TileColMapBucket {
+    const u32* sm_act_idx;
+    const u32* sm_pairs;
+    u32 b_len;
+    __device__ __forceinline__ bool valid(u32 c_loc) const {
+        return c_loc < b_len;
+    }
+    __device__ __forceinline__ u64 act_row(u32 c_loc) const {
+        return (u64)sm_act_idx[c_loc];
+    }
+    __device__ __forceinline__ u64 out_col(u32 c_loc) const {
+        return (u64)sm_pairs[c_loc];
+    }
+};
+
+template <bool NEED_SUMY, typename ColMap>
 __device__ __forceinline__ void tile_load_y_q8_1_subblock(
     const u8* __restrict__ y_q8_1,
     u64 y_row_bytes,
-    u32 col_cta,
-    u32 n_cols,
+    ColMap col_map,
     u32 y_block_idx,
     u32 tid_lin,
     int sm_y[32][9],
@@ -536,11 +1019,10 @@ __device__ __forceinline__ void tile_load_y_q8_1_subblock(
 ) {
     const u32 c_loc = tid_lin / 4u;
     const u32 q_lane = tid_lin % 4u;
-    const u32 c_gl = col_cta + c_loc;
     int y0 = 0;
     int y1 = 0;
-    if (c_gl < n_cols) {
-        const u8* yb = y_q8_1 + (u64)c_gl * y_row_bytes + (u64)y_block_idx * 36ull;
+    if (col_map.valid(c_loc)) {
+        const u8* yb = y_q8_1 + col_map.act_row(c_loc) * y_row_bytes + (u64)y_block_idx * 36ull;
         y0 = moe_load_i32_le(yb + 4u + 8u * q_lane);
         y1 = moe_load_i32_le(yb + 4u + 8u * q_lane + 4u);
         if (q_lane == 0u) {
@@ -568,34 +1050,36 @@ __device__ __forceinline__ void tile_load_y_q8_1_subblock(
     }
 }
 
+template <typename ColMap>
 __device__ __forceinline__ void tile_store_16x16(
     const float acc[8],
     float* __restrict__ output,
     u32 row_tile,
-    u32 col_tile,
+    u32 wn_off,
     u32 out_dim,
-    u32 n_cols,
+    ColMap col_map,
     u32 lane
 ) {
     #pragma unroll
     for (int l = 0; l < 8; ++l) {
         const u32 r_out = row_tile + fwe_mma_c_row(lane, l);
-        const u32 c_out = col_tile + fwe_mma_c_col(lane, l);
-        if (r_out < out_dim && c_out < n_cols) {
-            output[(u64)c_out * (u64)out_dim + (u64)r_out] = acc[l];
+        const u32 c_loc = wn_off + fwe_mma_c_col(lane, l);
+        if (r_out < out_dim && col_map.valid(c_loc)) {
+            output[col_map.out_col(c_loc) * (u64)out_dim + (u64)r_out] = acc[l];
         }
     }
 }
 
-// ---------- Q8_0 (`k = 32` full tile) ----------
+// ---------- Q8_0 core (`k = 32` full tile) ----------
 
-extern "C" __global__ void fwe_glm_int8_tile_q8_0(
+template <typename ColMap>
+__device__ __forceinline__ void tile_q8_0_core(
     const u8* __restrict__ weights,
     const u8* __restrict__ y_q8_1,
     float* __restrict__ output,
     u32 in_dim,
     u32 out_dim,
-    u32 n_cols
+    ColMap col_map
 ) {
     __shared__ int sm_w[32][9];
     __shared__ int sm_y[32][9];
@@ -608,7 +1092,6 @@ extern "C" __global__ void fwe_glm_int8_tile_q8_0(
     const u32 wm = warp_id / 2u;
     const u32 wn = warp_id % 2u;
     const u32 row_cta = blockIdx.x * 32u;
-    const u32 col_cta = blockIdx.y * 32u;
     const u32 nb = in_dim / 32u;
     const u64 y_row_bytes = (u64)nb * 36ull;
     const u32 r_loc = tid_lin / 4u;
@@ -629,7 +1112,7 @@ extern "C" __global__ void fwe_glm_int8_tile_q8_0(
             if (q_lane == 0u) sm_dw[r_loc] = 0.0f;
         }
         tile_load_y_q8_1_subblock<false>(
-            y_q8_1, y_row_bytes, col_cta, n_cols, b, tid_lin, sm_y, sm_dy, nullptr, nullptr, nullptr
+            y_q8_1, y_row_bytes, col_map, b, tid_lin, sm_y, sm_dy, nullptr, nullptr, nullptr
         );
         __syncthreads();
 
@@ -645,19 +1128,19 @@ extern "C" __global__ void fwe_glm_int8_tile_q8_0(
         __syncthreads();
     }
 
-    tile_store_16x16(acc, output, row_cta + wm * 16u, col_cta + wn * 16u, out_dim, n_cols, lane);
+    tile_store_16x16(acc, output, row_cta + wm * 16u, wn * 16u, out_dim, col_map, lane);
 }
 
-// ---------- Q4_K / Q5_K (`k = 32` full tile) ----------
+// ---------- Q4_K / Q5_K core (`k = 32` full tile) ----------
 
-template <u32 BLOCK_BYTES, u32 QS_OFF, bool HAS_HIGH>
-__device__ __forceinline__ void tile_q45_k_impl(
+template <u32 BLOCK_BYTES, u32 QS_OFF, bool HAS_HIGH, typename ColMap>
+__device__ __forceinline__ void tile_q45_k_core(
     const u8* __restrict__ weights,
     const u8* __restrict__ y_q8_1,
     float* __restrict__ output,
     u32 in_dim,
     u32 out_dim,
-    u32 n_cols
+    ColMap col_map
 ) {
     __shared__ int sm_w[32][9];
     __shared__ int sm_y[32][9];
@@ -676,7 +1159,6 @@ __device__ __forceinline__ void tile_q45_k_impl(
     const u32 wm = warp_id / 2u;
     const u32 wn = warp_id % 2u;
     const u32 row_cta = blockIdx.x * 32u;
-    const u32 col_cta = blockIdx.y * 32u;
     const u32 nb = in_dim / 256u;
     const u64 y_row_bytes = (u64)nb * 8ull * 36ull;
     const u32 r_loc = tid_lin / 4u;
@@ -691,8 +1173,9 @@ __device__ __forceinline__ void tile_q45_k_impl(
             : nullptr;
         if (q_lane == 0u) {
             if (wb != nullptr) {
-                sm_d[r_loc] = moe_f16_le(wb);
-                sm_dmin[r_loc] = moe_f16_le(wb + 2);
+                const u32 dm_bits = moe_load_u32_le(wb);
+                sm_d[r_loc] = fwe_f16_to_f32((u16)(dm_bits & 0xffffu));
+                sm_dmin[r_loc] = fwe_f16_to_f32((u16)(dm_bits >> 16));
             } else {
                 sm_d[r_loc] = 0.0f;
                 sm_dmin[r_loc] = 0.0f;
@@ -731,7 +1214,7 @@ __device__ __forceinline__ void tile_q45_k_impl(
                 }
             }
             tile_load_y_q8_1_subblock<true>(
-                y_q8_1, y_row_bytes, col_cta, n_cols, 8u * kbx + s, tid_lin,
+                y_q8_1, y_row_bytes, col_map, 8u * kbx + s, tid_lin,
                 sm_y, sm_dy, sm_sumy0, sm_sumy1, sm_sumy32
             );
             __syncthreads();
@@ -758,40 +1241,43 @@ __device__ __forceinline__ void tile_q45_k_impl(
         __syncthreads();
     }
 
-    tile_store_16x16(acc, output, row_cta + wm * 16u, col_cta + wn * 16u, out_dim, n_cols, lane);
+    tile_store_16x16(acc, output, row_cta + wm * 16u, wn * 16u, out_dim, col_map, lane);
 }
 
-extern "C" __global__ void fwe_glm_int8_tile_q4_k(
+template <typename ColMap>
+__device__ __forceinline__ void tile_q4_k_core(
     const u8* __restrict__ weights,
     const u8* __restrict__ y_q8_1,
     float* __restrict__ output,
     u32 in_dim,
     u32 out_dim,
-    u32 n_cols
+    ColMap col_map
 ) {
-    tile_q45_k_impl<144u, 16u, false>(weights, y_q8_1, output, in_dim, out_dim, n_cols);
+    tile_q45_k_core<144u, 16u, false>(weights, y_q8_1, output, in_dim, out_dim, col_map);
 }
 
-extern "C" __global__ void fwe_glm_int8_tile_q5_k(
+template <typename ColMap>
+__device__ __forceinline__ void tile_q5_k_core(
     const u8* __restrict__ weights,
     const u8* __restrict__ y_q8_1,
     float* __restrict__ output,
     u32 in_dim,
     u32 out_dim,
-    u32 n_cols
+    ColMap col_map
 ) {
-    tile_q45_k_impl<176u, 48u, true>(weights, y_q8_1, output, in_dim, out_dim, n_cols);
+    tile_q45_k_core<176u, 48u, true>(weights, y_q8_1, output, in_dim, out_dim, col_map);
 }
 
-// ---------- Q2_K (`k = 32` full tile via exact `wq * sc in [0, 45]` i8 pre-scaling) ----------
+// ---------- Q2_K core (`k = 32` full tile via exact `wq * sc in [0, 45]` i8 pre-scaling) ----------
 
-extern "C" __global__ void fwe_glm_int8_tile_q2_k(
+template <typename ColMap>
+__device__ __forceinline__ void tile_q2_k_core(
     const u8* __restrict__ weights,
     const u8* __restrict__ y_q8_1,
     float* __restrict__ output,
     u32 in_dim,
     u32 out_dim,
-    u32 n_cols
+    ColMap col_map
 ) {
     __shared__ int sm_w[32][9];
     __shared__ int sm_y[32][9];
@@ -810,7 +1296,6 @@ extern "C" __global__ void fwe_glm_int8_tile_q2_k(
     const u32 wm = warp_id / 2u;
     const u32 wn = warp_id % 2u;
     const u32 row_cta = blockIdx.x * 32u;
-    const u32 col_cta = blockIdx.y * 32u;
     const u32 nb = in_dim / 256u;
     const u64 y_row_bytes = (u64)nb * 8ull * 36ull;
     const u32 r_loc = tid_lin / 4u;
@@ -825,8 +1310,9 @@ extern "C" __global__ void fwe_glm_int8_tile_q2_k(
             : nullptr;
         if (q_lane == 0u) {
             if (wb != nullptr) {
-                sm_d[r_loc] = moe_f16_le(wb + 80);
-                sm_dmin[r_loc] = moe_f16_le(wb + 82);
+                const u32 dm_bits = moe_load_u32_le(wb + 80u);
+                sm_d[r_loc] = fwe_f16_to_f32((u16)(dm_bits & 0xffffu));
+                sm_dmin[r_loc] = fwe_f16_to_f32((u16)(dm_bits >> 16));
             } else {
                 sm_d[r_loc] = 0.0f;
                 sm_dmin[r_loc] = 0.0f;
@@ -845,10 +1331,11 @@ extern "C" __global__ void fwe_glm_int8_tile_q2_k(
                 const u8 sc_byte = wb[2u * s + sub16];
                 const u32 sc = (u32)(sc_byte & 0x0fu);
                 const u32 q_lo = (moe_load_u32_le(qs_half + 8u * q_lane) >> shift) & 0x03030303u;
-                const u32 q_hi = (moe_load_u32_le(qs_half + 8u * q_lane + 4u) >> shift) & 0x03030303u;
+                const u32 q_hi =
+                    (moe_load_u32_le(qs_half + 8u * q_lane + 4u) >> shift) & 0x03030303u;
                 // Each byte of `q_lo`/`q_hi` is in `[0, 3]` and `sc in [0, 15]`, so multiplying
                 // the packed word by `sc` produces exact per-byte values in `[0, 45]` with zero
-                // inter-byte carry!
+                // inter-byte carry.
                 sm_w[r_loc][2u * q_lane + 0u] = (int)(q_lo * sc);
                 sm_w[r_loc][2u * q_lane + 1u] = (int)(q_hi * sc);
                 if (q_lane == 0u) {
@@ -864,7 +1351,7 @@ extern "C" __global__ void fwe_glm_int8_tile_q2_k(
                 }
             }
             tile_load_y_q8_1_subblock<true>(
-                y_q8_1, y_row_bytes, col_cta, n_cols, 8u * kbx + s, tid_lin,
+                y_q8_1, y_row_bytes, col_map, 8u * kbx + s, tid_lin,
                 sm_y, sm_dy, sm_sumy0, sm_sumy1, sm_sumy32
             );
             __syncthreads();
@@ -892,18 +1379,19 @@ extern "C" __global__ void fwe_glm_int8_tile_q2_k(
         __syncthreads();
     }
 
-    tile_store_16x16(acc, output, row_cta + wm * 16u, col_cta + wn * 16u, out_dim, n_cols, lane);
+    tile_store_16x16(acc, output, row_cta + wm * 16u, wn * 16u, out_dim, col_map, lane);
 }
 
-// ---------- Q3_K (`2 x k = 16` sub-tiles) ----------
+// ---------- Q3_K core (`2 x k = 16` sub-tiles) ----------
 
-extern "C" __global__ void fwe_glm_int8_tile_q3_k(
+template <typename ColMap>
+__device__ __forceinline__ void tile_q3_k_core(
     const u8* __restrict__ weights,
     const u8* __restrict__ y_q8_1,
     float* __restrict__ output,
     u32 in_dim,
     u32 out_dim,
-    u32 n_cols
+    ColMap col_map
 ) {
     __shared__ int sm_w[32][9];
     __shared__ int sm_y[32][9];
@@ -917,7 +1405,6 @@ extern "C" __global__ void fwe_glm_int8_tile_q3_k(
     const u32 wm = warp_id / 2u;
     const u32 wn = warp_id % 2u;
     const u32 row_cta = blockIdx.x * 32u;
-    const u32 col_cta = blockIdx.y * 32u;
     const u32 nb = in_dim / 256u;
     const u64 y_row_bytes = (u64)nb * 8ull * 36ull;
     const u32 r_loc = tid_lin / 4u;
@@ -949,21 +1436,22 @@ extern "C" __global__ void fwe_glm_int8_tile_q3_k(
                 const u32 shift = 2u * j;
                 const u8* hm = wb + 8u * q_lane;
                 const u8* qs = wb + 32u + 32u * half_128 + 8u * q_lane;
-                i8 w8[8];
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    const int low = (int)((qs[k] >> shift) & 0x03u);
-                    const int hsub = ((hm[k] >> s) & 0x01u) != 0u ? 0 : 4;
-                    w8[k] = (i8)(low - hsub);
-                }
-                sm_w[r_loc][2u * q_lane + 0u] = moe_pack_i8x4(w8[0], w8[1], w8[2], w8[3]);
-                sm_w[r_loc][2u * q_lane + 1u] = moe_pack_i8x4(w8[4], w8[5], w8[6], w8[7]);
+                const u32 hm0 = moe_load_u32_le(hm);
+                const u32 hm1 = moe_load_u32_le(hm + 4u);
+                const u32 qs0 = moe_load_u32_le(qs);
+                const u32 qs1 = moe_load_u32_le(qs + 4u);
+                const u32 lo0 = (qs0 >> shift) & 0x03030303u;
+                const u32 lo1 = (qs1 >> shift) & 0x03030303u;
+                const u32 neg0 = ((~(hm0 >> s)) & 0x01010101u) * 0xfcu;
+                const u32 neg1 = ((~(hm1 >> s)) & 0x01010101u) * 0xfcu;
+                sm_w[r_loc][2u * q_lane + 0u] = (int)(lo0 | neg0);
+                sm_w[r_loc][2u * q_lane + 1u] = (int)(lo1 | neg1);
             } else {
                 sm_w[r_loc][2u * q_lane + 0u] = 0;
                 sm_w[r_loc][2u * q_lane + 1u] = 0;
             }
             tile_load_y_q8_1_subblock<false>(
-                y_q8_1, y_row_bytes, col_cta, n_cols, 8u * kbx + s, tid_lin,
+                y_q8_1, y_row_bytes, col_map, 8u * kbx + s, tid_lin,
                 sm_y, sm_dy, nullptr, nullptr, nullptr
             );
             __syncthreads();
@@ -991,18 +1479,19 @@ extern "C" __global__ void fwe_glm_int8_tile_q3_k(
         __syncthreads();
     }
 
-    tile_store_16x16(acc, output, row_cta + wm * 16u, col_cta + wn * 16u, out_dim, n_cols, lane);
+    tile_store_16x16(acc, output, row_cta + wm * 16u, wn * 16u, out_dim, col_map, lane);
 }
 
-// ---------- Q6_K (`2 x k = 16` sub-tiles) ----------
+// ---------- Q6_K core (`2 x k = 16` sub-tiles, vectorized bitwise sign-extension) ----------
 
-extern "C" __global__ void fwe_glm_int8_tile_q6_k(
+template <typename ColMap>
+__device__ __forceinline__ void tile_q6_k_core(
     const u8* __restrict__ weights,
     const u8* __restrict__ y_q8_1,
     float* __restrict__ output,
     u32 in_dim,
     u32 out_dim,
-    u32 n_cols
+    ColMap col_map
 ) {
     __shared__ int sm_w[32][9];
     __shared__ int sm_y[32][9];
@@ -1017,7 +1506,6 @@ extern "C" __global__ void fwe_glm_int8_tile_q6_k(
     const u32 wm = warp_id / 2u;
     const u32 wn = warp_id % 2u;
     const u32 row_cta = blockIdx.x * 32u;
-    const u32 col_cta = blockIdx.y * 32u;
     const u32 nb = in_dim / 256u;
     const u64 y_row_bytes = (u64)nb * 8ull * 36ull;
     const u32 r_loc = tid_lin / 4u;
@@ -1044,15 +1532,20 @@ extern "C" __global__ void fwe_glm_int8_tile_q6_k(
                 const u32 qh_shift = 2u * (s % 4u);
                 const u8* ql = wb + 64u * half_128 + 32u * q_pair + 8u * q_lane;
                 const u8* qh = wb + 128u + 32u * half_128 + 8u * q_lane;
-                i8 w8[8];
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    const u32 low = (ql[k] >> ql_shift) & 0x0fu;
-                    const u32 high = (qh[k] >> qh_shift) & 0x03u;
-                    w8[k] = (i8)((int)(low | (high << 4)) - 32);
-                }
-                sm_w[r_loc][2u * q_lane + 0u] = moe_pack_i8x4(w8[0], w8[1], w8[2], w8[3]);
-                sm_w[r_loc][2u * q_lane + 1u] = moe_pack_i8x4(w8[4], w8[5], w8[6], w8[7]);
+                const u32 ql0 = moe_load_u32_le(ql);
+                const u32 ql1 = moe_load_u32_le(ql + 4u);
+                const u32 qh0 = moe_load_u32_le(qh);
+                const u32 qh1 = moe_load_u32_le(qh + 4u);
+                const u32 u0 =
+                    ((ql0 >> ql_shift) & 0x0f0f0f0fu) | (((qh0 >> qh_shift) & 0x03030303u) << 4);
+                const u32 u1 =
+                    ((ql1 >> ql_shift) & 0x0f0f0f0fu) | (((qh1 >> qh_shift) & 0x03030303u) << 4);
+                const u32 neg0 = (~u0) & 0x20202020u;
+                const u32 neg1 = (~u1) & 0x20202020u;
+                sm_w[r_loc][2u * q_lane + 0u] =
+                    (int)((u0 & 0x1f1f1f1fu) | neg0 | (neg0 << 1) | (neg0 << 2));
+                sm_w[r_loc][2u * q_lane + 1u] =
+                    (int)((u1 & 0x1f1f1f1fu) | neg1 | (neg1 << 1) | (neg1 << 2));
                 if (q_lane == 0u) {
                     sm_sc0[r_loc] = (int)(i8)wb[192u + 2u * s + 0u];
                     sm_sc1[r_loc] = (int)(i8)wb[192u + 2u * s + 1u];
@@ -1066,7 +1559,7 @@ extern "C" __global__ void fwe_glm_int8_tile_q6_k(
                 }
             }
             tile_load_y_q8_1_subblock<false>(
-                y_q8_1, y_row_bytes, col_cta, n_cols, 8u * kbx + s, tid_lin,
+                y_q8_1, y_row_bytes, col_map, 8u * kbx + s, tid_lin,
                 sm_y, sm_dy, nullptr, nullptr, nullptr
             );
             __syncthreads();
@@ -1092,19 +1585,20 @@ extern "C" __global__ void fwe_glm_int8_tile_q6_k(
         __syncthreads();
     }
 
-    tile_store_16x16(acc, output, row_cta + wm * 16u, col_cta + wn * 16u, out_dim, n_cols, lane);
+    tile_store_16x16(acc, output, row_cta + wm * 16u, wn * 16u, out_dim, col_map, lane);
 }
 
-// ---------- IQ2_XS (`2 x k = 16` sub-tiles) ----------
+// ---------- IQ2_XS core (`2 x k = 16` sub-tiles) ----------
 
-extern "C" __global__ void fwe_glm_int8_tile_iq2_xs(
+template <typename ColMap>
+__device__ __forceinline__ void tile_iq2_xs_core(
     const u8* __restrict__ weights,
     const u64* __restrict__ iq2_grid,
     const u8* __restrict__ y_q8_1,
     float* __restrict__ output,
     u32 in_dim,
     u32 out_dim,
-    u32 n_cols
+    ColMap col_map
 ) {
     __shared__ int sm_w[32][9];
     __shared__ int sm_y[32][9];
@@ -1119,7 +1613,6 @@ extern "C" __global__ void fwe_glm_int8_tile_iq2_xs(
     const u32 wm = warp_id / 2u;
     const u32 wn = warp_id % 2u;
     const u32 row_cta = blockIdx.x * 32u;
-    const u32 col_cta = blockIdx.y * 32u;
     const u32 nb = in_dim / 256u;
     const u64 y_row_bytes = (u64)nb * 8ull * 36ull;
     const u32 r_loc = tid_lin / 4u;
@@ -1139,16 +1632,12 @@ extern "C" __global__ void fwe_glm_int8_tile_iq2_xs(
         for (u32 s = 0u; s < 8u; ++s) {
             if (wb != nullptr) {
                 const u16 code = moe_load_u16_le(wb + 2u + 8u * s + 2u * q_lane);
-                const u64 grid = iq2_grid[code & 511u];
+                const u64 grid = fwe_ldg(iq2_grid + (code & 511u));
                 const u8 signs = fwe_iq_signs_parity((u8)(code >> 9));
-                i8 w8[8];
-                #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    const i8 g = (i8)((grid >> (8 * j)) & 0xffu);
-                    w8[j] = ((signs & (u8)(1u << j)) != 0u) ? (i8)(-g) : g;
-                }
-                sm_w[r_loc][2u * q_lane + 0u] = moe_pack_i8x4(w8[0], w8[1], w8[2], w8[3]);
-                sm_w[r_loc][2u * q_lane + 1u] = moe_pack_i8x4(w8[4], w8[5], w8[6], w8[7]);
+                sm_w[r_loc][2u * q_lane + 0u] =
+                    moe_apply_signs4((u32)(grid & 0xffffffffull), (u8)(signs & 0x0fu));
+                sm_w[r_loc][2u * q_lane + 1u] =
+                    moe_apply_signs4((u32)(grid >> 32), (u8)(signs >> 4));
                 if (q_lane == 0u) {
                     const u8 sc_byte = wb[66u + s];
                     sm_ls0[r_loc] = 2 * (int)(sc_byte & 0x0fu) + 1;
@@ -1163,7 +1652,7 @@ extern "C" __global__ void fwe_glm_int8_tile_iq2_xs(
                 }
             }
             tile_load_y_q8_1_subblock<false>(
-                y_q8_1, y_row_bytes, col_cta, n_cols, 8u * kbx + s, tid_lin,
+                y_q8_1, y_row_bytes, col_map, 8u * kbx + s, tid_lin,
                 sm_y, sm_dy, nullptr, nullptr, nullptr
             );
             __syncthreads();
@@ -1184,19 +1673,20 @@ extern "C" __global__ void fwe_glm_int8_tile_iq2_xs(
         }
     }
 
-    tile_store_16x16(acc, output, row_cta + wm * 16u, col_cta + wn * 16u, out_dim, n_cols, lane);
+    tile_store_16x16(acc, output, row_cta + wm * 16u, wn * 16u, out_dim, col_map, lane);
 }
 
-// ---------- IQ3_XXS (`k = 32` full tile) ----------
+// ---------- IQ3_XXS core (`k = 32` full tile) ----------
 
-extern "C" __global__ void fwe_glm_int8_tile_iq3_xxs(
+template <typename ColMap>
+__device__ __forceinline__ void tile_iq3_xxs_core(
     const u8* __restrict__ weights,
     const u32* __restrict__ iq3_grid,
     const u8* __restrict__ y_q8_1,
     float* __restrict__ output,
     u32 in_dim,
     u32 out_dim,
-    u32 n_cols
+    ColMap col_map
 ) {
     __shared__ int sm_w[32][9];
     __shared__ int sm_y[32][9];
@@ -1210,7 +1700,6 @@ extern "C" __global__ void fwe_glm_int8_tile_iq3_xxs(
     const u32 wm = warp_id / 2u;
     const u32 wn = warp_id % 2u;
     const u32 row_cta = blockIdx.x * 32u;
-    const u32 col_cta = blockIdx.y * 32u;
     const u32 nb = in_dim / 256u;
     const u64 y_row_bytes = (u64)nb * 8ull * 36ull;
     const u32 r_loc = tid_lin / 4u;
@@ -1232,18 +1721,10 @@ extern "C" __global__ void fwe_glm_int8_tile_iq3_xxs(
                 const u8* qs = wb + 2u + 8u * s;
                 const u32 aux32 = moe_load_u32_le(wb + 66u + 4u * s);
                 const u8 signs = fwe_iq_signs_parity((u8)((aux32 >> (7u * q_lane)) & 127u));
-                const u32 grid1 = iq3_grid[qs[2u * q_lane]];
-                const u32 grid2 = iq3_grid[qs[2u * q_lane + 1u]];
-                i8 w8[8];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const i8 g1 = (i8)((grid1 >> (8 * j)) & 0xffu);
-                    const i8 g2 = (i8)((grid2 >> (8 * j)) & 0xffu);
-                    w8[j] = ((signs & (u8)(1u << j)) != 0u) ? (i8)(-g1) : g1;
-                    w8[4 + j] = ((signs & (u8)(1u << (j + 4))) != 0u) ? (i8)(-g2) : g2;
-                }
-                sm_w[r_loc][2u * q_lane + 0u] = moe_pack_i8x4(w8[0], w8[1], w8[2], w8[3]);
-                sm_w[r_loc][2u * q_lane + 1u] = moe_pack_i8x4(w8[4], w8[5], w8[6], w8[7]);
+                const u32 grid1 = fwe_ldg(iq3_grid + qs[2u * q_lane]);
+                const u32 grid2 = fwe_ldg(iq3_grid + qs[2u * q_lane + 1u]);
+                sm_w[r_loc][2u * q_lane + 0u] = moe_apply_signs4(grid1, (u8)(signs & 0x0fu));
+                sm_w[r_loc][2u * q_lane + 1u] = moe_apply_signs4(grid2, (u8)(signs >> 4));
                 if (q_lane == 0u) {
                     sm_ls[r_loc] = 2 * (int)(aux32 >> 28) + 1;
                 }
@@ -1253,7 +1734,7 @@ extern "C" __global__ void fwe_glm_int8_tile_iq3_xxs(
                 if (q_lane == 0u) sm_ls[r_loc] = 0;
             }
             tile_load_y_q8_1_subblock<false>(
-                y_q8_1, y_row_bytes, col_cta, n_cols, 8u * kbx + s, tid_lin,
+                y_q8_1, y_row_bytes, col_map, 8u * kbx + s, tid_lin,
                 sm_y, sm_dy, nullptr, nullptr, nullptr
             );
             __syncthreads();
@@ -1272,18 +1753,19 @@ extern "C" __global__ void fwe_glm_int8_tile_iq3_xxs(
         }
     }
 
-    tile_store_16x16(acc, output, row_cta + wm * 16u, col_cta + wn * 16u, out_dim, n_cols, lane);
+    tile_store_16x16(acc, output, row_cta + wm * 16u, wn * 16u, out_dim, col_map, lane);
 }
 
-// ---------- IQ4_XS (`k = 32` full tile) ----------
+// ---------- IQ4_XS core (`k = 32` full tile) ----------
 
-extern "C" __global__ void fwe_glm_int8_tile_iq4_xs(
+template <typename ColMap>
+__device__ __forceinline__ void tile_iq4_xs_core(
     const u8* __restrict__ weights,
     const u8* __restrict__ y_q8_1,
     float* __restrict__ output,
     u32 in_dim,
     u32 out_dim,
-    u32 n_cols
+    ColMap col_map
 ) {
     __shared__ int sm_w[32][9];
     __shared__ int sm_y[32][9];
@@ -1297,7 +1779,6 @@ extern "C" __global__ void fwe_glm_int8_tile_iq4_xs(
     const u32 wm = warp_id / 2u;
     const u32 wn = warp_id % 2u;
     const u32 row_cta = blockIdx.x * 32u;
-    const u32 col_cta = blockIdx.y * 32u;
     const u32 nb = in_dim / 256u;
     const u64 y_row_bytes = (u64)nb * 8ull * 36ull;
     const u32 r_loc = tid_lin / 4u;
@@ -1318,16 +1799,21 @@ extern "C" __global__ void fwe_glm_int8_tile_iq4_xs(
             if (wb != nullptr) {
                 const u8* qs_sub = wb + 8u + 16u * s;
                 const u32 byte_base = (8u * q_lane) & 15u;
-                const bool use_hi = (q_lane >= 2u);
-                i8 w8[8];
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    const u8 b = qs_sub[byte_base + (u32)k];
-                    const u8 idx = use_hi ? (u8)(b >> 4) : (u8)(b & 0x0fu);
-                    w8[k] = MOE_KVALUES_IQ4NL[idx];
-                }
-                sm_w[r_loc][2u * q_lane + 0u] = moe_pack_i8x4(w8[0], w8[1], w8[2], w8[3]);
-                sm_w[r_loc][2u * q_lane + 1u] = moe_pack_i8x4(w8[4], w8[5], w8[6], w8[7]);
+                const u32 sh = (q_lane >= 2u) ? 4u : 0u;
+                const u32 q4_0 = moe_load_u32_le(qs_sub + byte_base);
+                const u32 q4_1 = moe_load_u32_le(qs_sub + byte_base + 4u);
+                sm_w[r_loc][2u * q_lane + 0u] = moe_pack_i8x4(
+                    MOE_KVALUES_IQ4NL[(q4_0 >> sh) & 0x0fu],
+                    MOE_KVALUES_IQ4NL[(q4_0 >> (8u + sh)) & 0x0fu],
+                    MOE_KVALUES_IQ4NL[(q4_0 >> (16u + sh)) & 0x0fu],
+                    MOE_KVALUES_IQ4NL[(q4_0 >> (24u + sh)) & 0x0fu]
+                );
+                sm_w[r_loc][2u * q_lane + 1u] = moe_pack_i8x4(
+                    MOE_KVALUES_IQ4NL[(q4_1 >> sh) & 0x0fu],
+                    MOE_KVALUES_IQ4NL[(q4_1 >> (8u + sh)) & 0x0fu],
+                    MOE_KVALUES_IQ4NL[(q4_1 >> (16u + sh)) & 0x0fu],
+                    MOE_KVALUES_IQ4NL[(q4_1 >> (24u + sh)) & 0x0fu]
+                );
                 if (q_lane == 0u) {
                     const u16 scales_h = moe_load_u16_le(wb + 2);
                     const u8* scales_l = wb + 4;
@@ -1343,7 +1829,7 @@ extern "C" __global__ void fwe_glm_int8_tile_iq4_xs(
                 if (q_lane == 0u) sm_sub_scale[r_loc] = 0;
             }
             tile_load_y_q8_1_subblock<false>(
-                y_q8_1, y_row_bytes, col_cta, n_cols, 8u * kbx + s, tid_lin,
+                y_q8_1, y_row_bytes, col_map, 8u * kbx + s, tid_lin,
                 sm_y, sm_dy, nullptr, nullptr, nullptr
             );
             __syncthreads();
@@ -1362,5 +1848,303 @@ extern "C" __global__ void fwe_glm_int8_tile_iq4_xs(
         }
     }
 
-    tile_store_16x16(acc, output, row_cta + wm * 16u, col_cta + wn * 16u, out_dim, n_cols, lane);
+    tile_store_16x16(acc, output, row_cta + wm * 16u, wn * 16u, out_dim, col_map, lane);
+}
+
+// ---------- (B1) Dense `IeeeInt8Tile` Prefill GEMM (9 entry points) ----------
+// Launch: grid = (ceil_div(out_dim, 32), ceil_div(n_cols, 32), 1), block = (32, 4, 1).
+
+#define FWE_DENSE_TILE_ENTRY(NAME, CORE_FN) \
+    extern "C" __global__ void NAME( \
+        const u8* __restrict__ weights, \
+        const u8* __restrict__ y_q8_1, \
+        float* __restrict__ output, \
+        u32 in_dim, \
+        u32 out_dim, \
+        u32 n_cols \
+    ) { \
+        TileColMapDense col_map{blockIdx.y * 32u, n_cols}; \
+        CORE_FN(weights, y_q8_1, output, in_dim, out_dim, col_map); \
+    }
+
+FWE_DENSE_TILE_ENTRY(fwe_glm_int8_tile_q8_0,   tile_q8_0_core)
+FWE_DENSE_TILE_ENTRY(fwe_glm_int8_tile_q4_k,   tile_q4_k_core)
+FWE_DENSE_TILE_ENTRY(fwe_glm_int8_tile_q5_k,   tile_q5_k_core)
+FWE_DENSE_TILE_ENTRY(fwe_glm_int8_tile_q6_k,   tile_q6_k_core)
+FWE_DENSE_TILE_ENTRY(fwe_glm_int8_tile_q2_k,   tile_q2_k_core)
+FWE_DENSE_TILE_ENTRY(fwe_glm_int8_tile_q3_k,   tile_q3_k_core)
+FWE_DENSE_TILE_ENTRY(fwe_glm_int8_tile_iq4_xs, tile_iq4_xs_core)
+
+extern "C" __global__ void fwe_glm_int8_tile_iq2_xs(
+    const u8* __restrict__ weights,
+    const u64* __restrict__ iq2_grid,
+    const u8* __restrict__ y_q8_1,
+    float* __restrict__ output,
+    u32 in_dim,
+    u32 out_dim,
+    u32 n_cols
+) {
+    TileColMapDense col_map{blockIdx.y * 32u, n_cols};
+    tile_iq2_xs_core(weights, iq2_grid, y_q8_1, output, in_dim, out_dim, col_map);
+}
+
+extern "C" __global__ void fwe_glm_int8_tile_iq3_xxs(
+    const u8* __restrict__ weights,
+    const u32* __restrict__ iq3_grid,
+    const u8* __restrict__ y_q8_1,
+    float* __restrict__ output,
+    u32 in_dim,
+    u32 out_dim,
+    u32 n_cols
+) {
+    TileColMapDense col_map{blockIdx.y * 32u, n_cols};
+    tile_iq3_xxs_core(weights, iq3_grid, y_q8_1, output, in_dim, out_dim, col_map);
+}
+
+// ---------- (B2) Per-Head MLA `k_b`/`v_b` `IeeeInt8Tile` Prefill GEMM (9 entry points) ----------
+// Launch: grid = (ceil_div(out_dim, 32), ceil_div(n_cols, 32), n_heads), block = (32, 4, 1).
+
+#define FWE_HEAD_TILE_ENTRY(NAME, CORE_FN) \
+    extern "C" __global__ void NAME( \
+        const u8* __restrict__ weights, \
+        const u8* __restrict__ y_q8_1, \
+        float* __restrict__ output, \
+        u64 head_stride_bytes, \
+        u32 in_dim, \
+        u32 out_dim, \
+        u32 n_cols, \
+        u32 n_heads \
+    ) { \
+        const u32 head = blockIdx.z; \
+        if (head >= n_heads) return; \
+        const u8* weights_h = moe_pin_ro_ptr(weights) + (u64)head * head_stride_bytes; \
+        TileColMapHead col_map{blockIdx.y * 32u, n_cols, head, n_heads}; \
+        CORE_FN(weights_h, moe_pin_ro_ptr(y_q8_1), output, in_dim, out_dim, col_map); \
+    }
+
+FWE_HEAD_TILE_ENTRY(fwe_glm_head_int8_tile_q8_0,   tile_q8_0_core)
+FWE_HEAD_TILE_ENTRY(fwe_glm_head_int8_tile_q4_k,   tile_q4_k_core)
+FWE_HEAD_TILE_ENTRY(fwe_glm_head_int8_tile_q5_k,   tile_q5_k_core)
+FWE_HEAD_TILE_ENTRY(fwe_glm_head_int8_tile_q6_k,   tile_q6_k_core)
+FWE_HEAD_TILE_ENTRY(fwe_glm_head_int8_tile_q2_k,   tile_q2_k_core)
+FWE_HEAD_TILE_ENTRY(fwe_glm_head_int8_tile_q3_k,   tile_q3_k_core)
+FWE_HEAD_TILE_ENTRY(fwe_glm_head_int8_tile_iq4_xs, tile_iq4_xs_core)
+
+extern "C" __global__ void fwe_glm_head_int8_tile_iq2_xs(
+    const u8* __restrict__ weights,
+    const u64* __restrict__ iq2_grid,
+    const u8* __restrict__ y_q8_1,
+    float* __restrict__ output,
+    u64 head_stride_bytes,
+    u32 in_dim,
+    u32 out_dim,
+    u32 n_cols,
+    u32 n_heads
+) {
+    const u32 head = blockIdx.z;
+    if (head >= n_heads) return;
+    const u8* weights_h = moe_pin_ro_ptr(weights) + (u64)head * head_stride_bytes;
+    TileColMapHead col_map{blockIdx.y * 32u, n_cols, head, n_heads};
+    tile_iq2_xs_core(weights_h, iq2_grid, moe_pin_ro_ptr(y_q8_1), output, in_dim, out_dim, col_map);
+}
+
+extern "C" __global__ void fwe_glm_head_int8_tile_iq3_xxs(
+    const u8* __restrict__ weights,
+    const u32* __restrict__ iq3_grid,
+    const u8* __restrict__ y_q8_1,
+    float* __restrict__ output,
+    u64 head_stride_bytes,
+    u32 in_dim,
+    u32 out_dim,
+    u32 n_cols,
+    u32 n_heads
+) {
+    const u32 head = blockIdx.z;
+    if (head >= n_heads) return;
+    const u8* weights_h = moe_pin_ro_ptr(weights) + (u64)head * head_stride_bytes;
+    TileColMapHead col_map{blockIdx.y * 32u, n_cols, head, n_heads};
+    tile_iq3_xxs_core(weights_h, iq3_grid, moe_pin_ro_ptr(y_q8_1), output, in_dim, out_dim, col_map);
+}
+
+// ---------- (B3) Indirect Expert-Bucketed MoE `IeeeInt8Tile` Prefill GEMM ----------
+// Bucket builder launch: grid = (1, 1, 1), block = (256, 1, 1). Supports `n_experts <= 512`.
+
+extern "C" __global__ void fwe_glm_moe_build_tile_buckets(
+    const u32* __restrict__ slot_indices,
+    u32* __restrict__ bucket_pairs,
+    u32* __restrict__ tile_expert,
+    u32* __restrict__ tile_start,
+    u32* __restrict__ tile_count,
+    u32* __restrict__ total_tiles_out,
+    u32 n_pairs,
+    u32 n_experts,
+    u32 max_tiles
+) {
+    __shared__ u32 sm_counts[512];
+    __shared__ u32 sm_offsets[513];
+    __shared__ u32 sm_tile_offs[513];
+
+    const u32 tid = threadIdx.y * blockDim.x + threadIdx.x;
+    const u32 n_threads = blockDim.x * blockDim.y;
+    const u32 ne = (n_experts <= 512u) ? n_experts : 512u;
+
+    if (ne == 0u || n_pairs == 0u) {
+        if (tid == 0u) *total_tiles_out = 0u;
+        return;
+    }
+
+    for (u32 e = tid; e < ne; e += n_threads) {
+        sm_counts[e] = 0u;
+    }
+    __syncthreads();
+
+    for (u32 p = tid; p < n_pairs; p += n_threads) {
+        const u32 e = slot_indices[p];
+        if (e < ne) {
+            atomicAdd(&sm_counts[e], 1u);
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        u32 pair_off = 0u;
+        u32 tile_off = 0u;
+        for (u32 e = 0u; e < ne; ++e) {
+            const u32 cnt = sm_counts[e];
+            sm_offsets[e] = pair_off;
+            sm_tile_offs[e] = tile_off;
+            pair_off += cnt;
+            tile_off += (cnt + 31u) / 32u;
+        }
+        sm_offsets[ne] = pair_off;
+        sm_tile_offs[ne] = tile_off;
+        *total_tiles_out = (tile_off < max_tiles) ? tile_off : max_tiles;
+    }
+    __syncthreads();
+
+    for (u32 e = tid; e < ne; e += n_threads) {
+        const u32 cnt = sm_counts[e];
+        const u32 base_pair = sm_offsets[e];
+        const u32 base_tile = sm_tile_offs[e];
+        const u32 n_tiles_e = (cnt + 31u) / 32u;
+        for (u32 t = 0u; t < n_tiles_e; ++t) {
+            const u32 tile_idx = base_tile + t;
+            if (tile_idx < max_tiles) {
+                const u32 start = base_pair + t * 32u;
+                const u32 rem = cnt - t * 32u;
+                tile_expert[tile_idx] = e;
+                tile_start[tile_idx] = start;
+                tile_count[tile_idx] = (rem < 32u) ? rem : 32u;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Deterministic ascending `pair` emission per expert bucket.
+    if (tid == 0u) {
+        for (u32 p = 0u; p < n_pairs; ++p) {
+            const u32 e = slot_indices[p];
+            if (e < ne) {
+                const u32 dst = sm_offsets[e];
+                sm_offsets[e] = dst + 1u;
+                bucket_pairs[dst] = p;
+            }
+        }
+    }
+}
+
+// Indirect MoE tile launch: grid = (ceil_div(out_dim, 32), max_tiles, 1), block = (32, 4, 1).
+
+#define FWE_MOE_TILE_PROLOGUE() \
+    const u32 tile_id = blockIdx.y; \
+    if (tile_id >= *total_tiles) return; \
+    const u32 expert = tile_expert[tile_id]; \
+    const u32 b_start = tile_start[tile_id]; \
+    const u32 b_len_raw = tile_count[tile_id]; \
+    const u32 b_len = (b_len_raw > 32u) ? 32u : b_len_raw; \
+    if (b_len == 0u || (act_per_slot == 0u && top_k == 0u)) return; \
+    __shared__ u32 sm_pairs[32]; \
+    __shared__ u32 sm_act_idx[32]; \
+    const u32 tid_lin = threadIdx.y * 32u + threadIdx.x; \
+    if (tid_lin < 32u) { \
+        if (tid_lin < b_len) { \
+            const u32 pair = bucket_pairs[b_start + tid_lin]; \
+            sm_pairs[tid_lin] = pair; \
+            sm_act_idx[tid_lin] = (act_per_slot != 0u) ? pair : (pair / top_k); \
+        } else { \
+            sm_pairs[tid_lin] = 0u; \
+            sm_act_idx[tid_lin] = 0u; \
+        } \
+    } \
+    __syncthreads(); \
+    const u8* weights_e = moe_pin_ro_ptr(weights) + (u64)expert * slot_stride_bytes; \
+    const u8* y_pinned = moe_pin_ro_ptr(y_q8_1); \
+    TileColMapBucket col_map{sm_act_idx, sm_pairs, b_len};
+
+#define FWE_MOE_TILE_ENTRY(NAME, CORE_FN) \
+    extern "C" __global__ void NAME( \
+        const u8* __restrict__ weights, \
+        const u8* __restrict__ y_q8_1, \
+        const u32* __restrict__ bucket_pairs, \
+        const u32* __restrict__ tile_expert, \
+        const u32* __restrict__ tile_start, \
+        const u32* __restrict__ tile_count, \
+        const u32* __restrict__ total_tiles, \
+        float* __restrict__ output, \
+        u64 slot_stride_bytes, \
+        u32 in_dim, \
+        u32 out_dim, \
+        u32 top_k, \
+        u32 act_per_slot \
+    ) { \
+        FWE_MOE_TILE_PROLOGUE() \
+        CORE_FN(weights_e, y_pinned, output, in_dim, out_dim, col_map); \
+    }
+
+FWE_MOE_TILE_ENTRY(fwe_glm_moe_int8_tile_q8_0,   tile_q8_0_core)
+FWE_MOE_TILE_ENTRY(fwe_glm_moe_int8_tile_q4_k,   tile_q4_k_core)
+FWE_MOE_TILE_ENTRY(fwe_glm_moe_int8_tile_q5_k,   tile_q5_k_core)
+FWE_MOE_TILE_ENTRY(fwe_glm_moe_int8_tile_q6_k,   tile_q6_k_core)
+FWE_MOE_TILE_ENTRY(fwe_glm_moe_int8_tile_q2_k,   tile_q2_k_core)
+FWE_MOE_TILE_ENTRY(fwe_glm_moe_int8_tile_q3_k,   tile_q3_k_core)
+FWE_MOE_TILE_ENTRY(fwe_glm_moe_int8_tile_iq4_xs, tile_iq4_xs_core)
+
+extern "C" __global__ void fwe_glm_moe_int8_tile_iq2_xs(
+    const u8* __restrict__ weights,
+    const u64* __restrict__ iq2_grid,
+    const u8* __restrict__ y_q8_1,
+    const u32* __restrict__ bucket_pairs,
+    const u32* __restrict__ tile_expert,
+    const u32* __restrict__ tile_start,
+    const u32* __restrict__ tile_count,
+    const u32* __restrict__ total_tiles,
+    float* __restrict__ output,
+    u64 slot_stride_bytes,
+    u32 in_dim,
+    u32 out_dim,
+    u32 top_k,
+    u32 act_per_slot
+) {
+    FWE_MOE_TILE_PROLOGUE()
+    tile_iq2_xs_core(weights_e, iq2_grid, y_pinned, output, in_dim, out_dim, col_map);
+}
+
+extern "C" __global__ void fwe_glm_moe_int8_tile_iq3_xxs(
+    const u8* __restrict__ weights,
+    const u32* __restrict__ iq3_grid,
+    const u8* __restrict__ y_q8_1,
+    const u32* __restrict__ bucket_pairs,
+    const u32* __restrict__ tile_expert,
+    const u32* __restrict__ tile_start,
+    const u32* __restrict__ tile_count,
+    const u32* __restrict__ total_tiles,
+    float* __restrict__ output,
+    u64 slot_stride_bytes,
+    u32 in_dim,
+    u32 out_dim,
+    u32 top_k,
+    u32 act_per_slot
+) {
+    FWE_MOE_TILE_PROLOGUE()
+    tile_iq3_xxs_core(weights_e, iq3_grid, y_pinned, output, in_dim, out_dim, col_map);
 }

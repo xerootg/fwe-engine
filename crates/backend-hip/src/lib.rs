@@ -48,7 +48,9 @@ use fwe_core::tensor::{DeviceKind, WeightFormat};
 pub const REFERENCE_ORDER: ReferenceOrder = ReferenceOrder::IeeeLane32;
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
-use crate::code_object::{HipParamSpec, pack_hip_kernel_args, parse_code_object_kernels};
+use crate::code_object::{
+    HipParamSpec, MAX_KERNARG_BYTES, pack_hip_kernel_args_into, parse_code_object_kernels,
+};
 use crate::hiprtc::{DEFAULT_HIP_SHARED_BYTES, GfxArch, HipTarget, HiprtcCompiler};
 pub use crate::memory_plan::{DEFAULT_WEIGHT_ARENA_ALIGN, HipMemoryPlan};
 #[cfg(all(feature = "hip", target_os = "linux"))]
@@ -264,6 +266,20 @@ fn reduce_partials_xor(partials: &[u8]) -> u64 {
     acc
 }
 
+#[cfg(any(test, all(feature = "hip", target_os = "linux")))]
+fn sorted_ranges_contain<T>(
+    sorted: &[T],
+    start: u64,
+    end: u64,
+    range_of: impl Fn(&T) -> (u64, usize),
+) -> bool {
+    let idx = sorted.partition_point(|item| range_of(item).0 <= start);
+    idx > 0 && {
+        let (base, cap) = range_of(&sorted[idx - 1]);
+        range_contains(base, cap, start, end)
+    }
+}
+
 #[cfg(all(feature = "hip", target_os = "linux"))]
 #[derive(Debug)]
 struct LoadedHipModule {
@@ -277,6 +293,7 @@ struct ResolvedHipFunction {
     module_index: usize,
     raw: HipFunction,
     param_specs: Vec<HipParamSpec>,
+    kernarg_bytes: usize,
 }
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
@@ -926,39 +943,42 @@ impl HipBackend {
             .ok_or(BackendError::InvalidCapability(
                 "HIP device pointer range overflow",
             ))?;
-        let in_device = self
-            .live
-            .device_buffers
-            .iter()
-            .any(|b| range_contains(b.device_ptr(), b.byte_len(), start, end));
-        let in_mapped_host = self
+        // Read-only weight-arena slices are restricted strictly to the populated prefix
+        // `[base, base + layout.used_bytes())`, rejecting unallocated tail capacity, post-reset /
+        // post-rollback stale slices, and writable `DevicePtr` forgery.
+        if ptr.is_read_only()
+            && (self
+                .live
+                .weight_arena
+                .as_ref()
+                .is_some_and(|(arena, layout)| {
+                    weight_arena_range_matches(arena.base_device_ptr(), layout.used_bytes(), ptr)
+                })
+                || self
+                    .live
+                    .registered_regions
+                    .iter()
+                    .any(|r| registered_range_matches(r.device_ptr(), ptr)))
+        {
+            return Ok(());
+        }
+        if sorted_ranges_contain(&self.live.device_buffers, start, end, |b| {
+            (b.device_ptr(), b.byte_len())
+        }) {
+            return Ok(());
+        }
+        if self
             .live
             .host_buffers
             .iter()
             .filter_map(|(_, h)| h.mapped_device_ptr())
-            .any(|dp| range_contains(dp.raw(), dp.byte_len(), start, end));
-        // Read-only weight-arena slices are restricted strictly to the populated prefix
-        // `[base, base + layout.used_bytes())`, rejecting unallocated tail capacity, post-reset /
-        // post-rollback stale slices, and writable `DevicePtr` forgery.
-        let in_weight_arena = self
-            .live
-            .weight_arena
-            .as_ref()
-            .is_some_and(|(arena, layout)| {
-                weight_arena_range_matches(arena.base_device_ptr(), layout.used_bytes(), ptr)
-            });
-        let in_registered = self
-            .live
-            .registered_regions
-            .iter()
-            .any(|r| registered_range_matches(r.device_ptr(), ptr));
-        if in_device || in_mapped_host || in_weight_arena || in_registered {
-            Ok(())
-        } else {
-            Err(BackendError::InvalidCapability(
-                "device pointer does not belong to a live HIP allocation",
-            ))
+            .any(|dp| range_contains(dp.raw(), dp.byte_len(), start, end))
+        {
+            return Ok(());
         }
+        Err(BackendError::InvalidCapability(
+            "device pointer does not belong to a live HIP allocation",
+        ))
     }
 
     /// Copies exactly `dst.len()` bytes from a live device allocation into `dst`.
@@ -1012,7 +1032,23 @@ impl DeviceAllocator for HipBackend {
                     ));
                 }
             };
-            self.live.device_buffers.push(buf);
+            let insert_idx = match self
+                .live
+                .device_buffers
+                .binary_search_by_key(&buf.device_ptr(), HipBuffer::device_ptr)
+            {
+                Err(idx) => idx,
+                Ok(_) => {
+                    drop(buf);
+                    return Err(rollback_error_or(
+                        BackendError::HardwareUnavailable(
+                            "hipMalloc returned a duplicate live device pointer",
+                        ),
+                        self.memory_plan.release_device(bytes_u64),
+                    ));
+                }
+            };
+            self.live.device_buffers.insert(insert_idx, buf);
             Ok(ptr)
         }
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
@@ -1176,13 +1212,14 @@ impl DeviceAllocator for HipBackend {
             let pos = self
                 .live
                 .device_buffers
-                .iter()
-                .position(|b| b.device_ptr() == ptr.raw() && b.byte_len() == ptr.byte_len())
+                .binary_search_by_key(&ptr.raw(), HipBuffer::device_ptr)
+                .ok()
+                .filter(|&idx| self.live.device_buffers[idx].byte_len() == ptr.byte_len())
                 .ok_or(BackendError::InvalidCapability(
                     "free_device called with unknown or sub-sliced HIP DevicePtr",
                 ))?;
             let sync_res = self.live.stream.synchronize();
-            let removed = self.live.device_buffers.swap_remove(pos);
+            let removed = self.live.device_buffers.remove(pos);
             let release_res = self.memory_plan.release_device(removed.byte_len() as u64);
             match sync_res {
                 Ok(()) => release_res,
@@ -1301,11 +1338,13 @@ impl Launch for HipBackend {
                         "HIP kernel symbol missing from AMDGPU code-object metadata",
                     ))?;
             let raw = loaded.module.get_function(name)?;
+            let kernarg_bytes = param_specs.iter().map(|s| s.end()).max().unwrap_or(0);
             let idx = self.live.functions.len();
             self.live.functions.push(ResolvedHipFunction {
                 module_index: module.index(),
                 raw,
                 param_specs,
+                kernarg_bytes,
             });
             Ok(FnHandle::new(idx))
         }
@@ -1344,7 +1383,13 @@ impl Launch for HipBackend {
                 .ok_or(BackendError::InvalidCapability("invalid HIP FnHandle"))?;
             let mod_idx = resolved.module_index;
             let raw_fn = resolved.raw;
-            let mut packed = pack_hip_kernel_args(args, &resolved.param_specs)?;
+            let kernarg_bytes = resolved.kernarg_bytes;
+            let mut packed = [0u8; MAX_KERNARG_BYTES];
+            let written = pack_hip_kernel_args_into(
+                args,
+                &resolved.param_specs,
+                &mut packed[..kernarg_bytes],
+            )?;
             let loaded = self
                 .live
                 .modules
@@ -1352,8 +1397,9 @@ impl Launch for HipBackend {
                 .ok_or(BackendError::InvalidCapability(
                     "HIP module handle out of bounds",
                 ))?;
-            // SAFETY: `raw_fn` belongs to live `loaded.module`, `packed` matches its AMDHSA kernarg
-            // layout, and every `DevPtr` in `args` was validated against live allocations in `self`.
+            // SAFETY: `raw_fn` belongs to live `loaded.module`, `packed[..written]` matches its
+            // pre-validated AMDHSA kernarg layout, and every `DevPtr` in `args` was validated
+            // against live allocations in `self`.
             unsafe {
                 loaded.module.launch_3d_packed(
                     raw_fn,
@@ -1361,7 +1407,7 @@ impl Launch for HipBackend {
                     block,
                     shared_bytes,
                     &self.live.stream,
-                    &mut packed,
+                    &mut packed[..written],
                 )
             }
         }
@@ -1644,6 +1690,19 @@ mod tests {
         assert!(!weight_arena_range_matches(reg_ro, 128, forged_rw));
         assert!(range_contains(0x4000, 128, 0x4020, 0x4060));
         assert!(HipBackend::initialize_with_budget(0, 0).is_err());
+
+        // Verify `O(log N)` binary-search live device buffer range lookup.
+        let empty: &[(u64, usize)] = &[];
+        assert!(!sorted_ranges_contain(empty, 0x1000, 0x1010, |&r| r));
+        let sorted = [(0x1000_u64, 0x100_usize), (0x2000, 0x200), (0x5000, 0x400)];
+        assert!(!sorted_ranges_contain(&sorted, 0x0f00, 0x0ff0, |&r| r));
+        assert!(sorted_ranges_contain(&sorted, 0x1000, 0x1100, |&r| r));
+        assert!(sorted_ranges_contain(&sorted, 0x1040, 0x1080, |&r| r));
+        assert!(!sorted_ranges_contain(&sorted, 0x1080, 0x1101, |&r| r));
+        assert!(!sorted_ranges_contain(&sorted, 0x1100, 0x1200, |&r| r));
+        assert!(sorted_ranges_contain(&sorted, 0x2000, 0x2200, |&r| r));
+        assert!(sorted_ranges_contain(&sorted, 0x5100, 0x5400, |&r| r));
+        assert!(!sorted_ranges_contain(&sorted, 0x5100, 0x5401, |&r| r));
         Ok(())
     }
 

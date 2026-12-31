@@ -20,6 +20,74 @@ __device__ __forceinline__ float glm_silu_f32(float x) {
     return fwe_ieee_mul_f32(x, glm_sigmoid_f32(x));
 }
 
+__device__ __forceinline__ i8 glm_small_ieee_round_ties_even_i8(float v) {
+    const u32 u = fwe_float_as_uint(v);
+    const u32 abs_u = u & 0x7fffffffu;
+    const bool neg = (u >> 31) != 0u;
+    if (abs_u > 0x7f800000u) return 0;
+    const int exp = (int)(abs_u >> 23) - 127;
+    if (exp < -1) return 0;
+    if (exp >= 7) return neg ? (i8)(-127) : (i8)127;
+    const u32 mant = (abs_u & 0x007fffffu) | 0x00800000u;
+    const u32 shift = (u32)(23 - exp);
+    const u32 int_part = (shift == 24u) ? 0u : (mant >> shift);
+    const u32 rem = (shift == 24u) ? mant : (mant & ((1u << shift) - 1u));
+    const u32 tie = 1u << (shift - 1u);
+    const bool round_up = (rem > tie) || ((rem == tie) && ((int_part & 1u) != 0u));
+    u32 mag = int_part + (round_up ? 1u : 0u);
+    if (mag > 127u) mag = 127u;
+    return neg ? (i8)(-(int)mag) : (i8)(int)mag;
+}
+
+__device__ __forceinline__ void glm_quantize_q8_1_warp(float v, u8* dst_block, u32 lane) {
+    const bool any_non_finite =
+        fwe_ballot_sync(FWE_FULL_MASK, fwe_isfinite_f32(v) ? 0 : 1) != 0ull;
+
+    const float abs_v = fwe_uint_as_float(fwe_float_as_uint(v) & 0x7fffffffu);
+    const float amax = fwe_warp_reduce_max_xor_f32(abs_v);
+    const float sum = fwe_warp_reduce_sum_xor_f32(v);
+
+    const float inv_127 = fwe_uint_as_float(0x3c010204u);
+    const float q0 = fwe_ieee_mul_f32(amax, inv_127);
+    const float rem = fwe_fma_f32(-127.0f, q0, amax);
+    const float d = fwe_fma_f32(rem, inv_127, q0);
+    const u16 d_f16 = fwe_f32_to_f16(d);
+
+    if (any_non_finite || ((d_f16 & 0x7c00u) == 0x7c00u)) {
+        if (lane == 0u) {
+            dst_block[0] = 0x00u;
+            dst_block[1] = 0x7eu;
+            dst_block[2] = 0x00u;
+            dst_block[3] = 0x7eu;
+        }
+        dst_block[4u + lane] = 0u;
+        return;
+    }
+
+    const u16 s_f16 = fwe_f32_to_f16(sum);
+    if (lane == 0u) {
+        dst_block[0] = (u8)(d_f16 & 0xffu);
+        dst_block[1] = (u8)(d_f16 >> 8);
+        dst_block[2] = (u8)(s_f16 & 0xffu);
+        dst_block[3] = (u8)(s_f16 >> 8);
+    }
+
+    i8 q = 0;
+    if (d != 0.0f) {
+        if (fwe_float_as_uint(d) < 0x00800000u) {
+            const float prescale = fwe_uint_as_float(0x4b800000u);
+            const float inv_d = fwe_ieee_rcp_f32(fwe_ieee_mul_f32(d, prescale));
+            q = glm_small_ieee_round_ties_even_i8(
+                fwe_ieee_mul_f32(fwe_ieee_mul_f32(v, prescale), inv_d)
+            );
+        } else {
+            const float inv_d = fwe_ieee_rcp_f32(d);
+            q = glm_small_ieee_round_ties_even_i8(fwe_ieee_mul_f32(v, inv_d));
+        }
+    }
+    dst_block[4u + lane] = (u8)q;
+}
+
 __device__ __forceinline__ float glm_sum_squares_row_f32(
     const float* __restrict__ x_row,
     u32 n,
@@ -324,27 +392,20 @@ __device__ __forceinline__ void glm_sinkhorn_norm_rows(
     }
 }
 
-extern "C" __global__ void fwe_glm_hc_coefficients_f32(
-    const float* __restrict__ mixes,
+__device__ __forceinline__ void glm_hc_coefficients_col_f32(
+    const float* __restrict__ m_col,
     const float* __restrict__ scale,
     const float* __restrict__ base,
-    float* __restrict__ pre_out,
-    float* __restrict__ post_out,
-    float* __restrict__ comb_out,
-    u32 cols,
+    float* pre_col,
+    float* post_col,
+    float* comb_col,
     float hc_eps,
     u32 sinkhorn_iterations
 ) {
-    const u64 col = (u64)blockIdx.x * (u64)blockDim.x + (u64)threadIdx.x;
-    if (col >= (u64)cols || sinkhorn_iterations == 0u) return;
-
-    const float* m_col = mixes + col * (u64)GLM_HC_MIX;
     const float s0 = fwe_ldg(scale + 0);
     const float s1 = fwe_ldg(scale + 1);
     const float s2 = fwe_ldg(scale + 2);
 
-    float* pre_col = pre_out + col * (u64)GLM_HC_STREAMS;
-    float* post_col = post_out + col * (u64)GLM_HC_STREAMS;
     #pragma unroll
     for (u32 i = 0u; i < GLM_HC_STREAMS; ++i) {
         const float aff_pre = fwe_ieee_add_f32(
@@ -394,7 +455,6 @@ extern "C" __global__ void fwe_glm_hc_coefficients_f32(
         glm_sinkhorn_norm_cols(comb, hc_eps);
     }
 
-    float* comb_col = comb_out + col * (u64)(GLM_HC_STREAMS * GLM_HC_STREAMS);
     #pragma unroll
     for (u32 s = 0u; s < GLM_HC_STREAMS; ++s) {
         #pragma unroll
@@ -402,6 +462,32 @@ extern "C" __global__ void fwe_glm_hc_coefficients_f32(
             comb_col[s * GLM_HC_STREAMS + d] = comb[s][d];
         }
     }
+}
+
+extern "C" __global__ void fwe_glm_hc_coefficients_f32(
+    const float* __restrict__ mixes,
+    const float* __restrict__ scale,
+    const float* __restrict__ base,
+    float* __restrict__ pre_out,
+    float* __restrict__ post_out,
+    float* __restrict__ comb_out,
+    u32 cols,
+    float hc_eps,
+    u32 sinkhorn_iterations
+) {
+    const u64 col = (u64)blockIdx.x * (u64)blockDim.x + (u64)threadIdx.x;
+    if (col >= (u64)cols || sinkhorn_iterations == 0u) return;
+
+    glm_hc_coefficients_col_f32(
+        mixes + col * (u64)GLM_HC_MIX,
+        scale,
+        base,
+        pre_out + col * (u64)GLM_HC_STREAMS,
+        post_out + col * (u64)GLM_HC_STREAMS,
+        comb_out + col * (u64)(GLM_HC_STREAMS * GLM_HC_STREAMS),
+        hc_eps,
+        sinkhorn_iterations
+    );
 }
 
 extern "C" __global__ void fwe_glm_hc_collapse_f32(
@@ -678,4 +764,167 @@ extern "C" __global__ void fwe_glm_gemv_f32_scaled(
     if (lane == 0u) {
         out[col * (u64)out_dim + row] = fwe_ieee_mul_f32(sum, scale);
     }
+}
+
+// ---------- Fused RMSNorm + Q8_1 quantization: 1 CTA of 8 warps per row ----------
+// Launch: grid = (n_rows, 1, 1), block = (32, 8, 1). `n` is a positive multiple of 32.
+
+extern "C" __global__ void fwe_glm_rms_norm_q8_1(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    float* __restrict__ normed_out,
+    u8* __restrict__ y_q8_1,
+    u32 n,
+    u32 n_rows,
+    float eps,
+    u32 has_weight,
+    u32 write_normed
+) {
+    const u64 row = (u64)blockIdx.x;
+    const u32 lane = threadIdx.x;
+    const u32 warp = threadIdx.y;
+    if (row >= (u64)n_rows || n == 0u) return;
+
+    __shared__ float sm_scale;
+    const float* x_row = x + row * (u64)n;
+
+    if (warp == 0u) {
+        const float sum_sq = glm_sum_squares_row_f32(x_row, n, lane);
+        const float inv_n = fwe_ieee_rcp_f32((float)n);
+        const float mean = fwe_ieee_mul_f32(sum_sq, inv_n);
+        const float scale = fwe_ieee_rsqrt_f32(fwe_ieee_add_f32(mean, eps));
+        if (lane == 0u) sm_scale = scale;
+    }
+    __syncthreads();
+
+    const float scale = sm_scale;
+    const u32 nb = n / 32u;
+    u8* y_row = y_q8_1 + row * (u64)nb * 36ull;
+    for (u32 blk = warp; blk < nb; blk += blockDim.y) {
+        const u32 i = blk * 32u + lane;
+        float v = fwe_ieee_mul_f32(fwe_ldg(x_row + i), scale);
+        if (has_weight != 0u) {
+            v = fwe_ieee_mul_f32(v, fwe_ldg(weight + i));
+        }
+        if (write_normed != 0u) {
+            normed_out[row * (u64)n + (u64)i] = v;
+        }
+        glm_quantize_q8_1_warp(v, y_row + (u64)blk * 36ull, lane);
+    }
+}
+
+// ---------- Fused mHC Sinkhorn coefficients + stream collapse + RMSNorm + Q8_1 ----------
+// Launch: grid = (cols, 1, 1), block = (32, 8, 1), dynamic shared bytes = `hidden * sizeof(float)`.
+
+extern "C" __global__ void fwe_glm_hc_pre_norm_q8_1(
+    const float* __restrict__ streams_cur,
+    const float* __restrict__ mixes,
+    const float* __restrict__ hc_scale,
+    const float* __restrict__ hc_base,
+    const float* __restrict__ norm_weight,
+    float* __restrict__ post_out,
+    float* __restrict__ comb_out,
+    float* __restrict__ normed_out,
+    u8* __restrict__ y_q8_1,
+    u32 hidden,
+    u32 cols,
+    float hc_eps,
+    u32 sinkhorn_iterations,
+    float rms_eps
+) {
+    const u64 col = (u64)blockIdx.x;
+    const u32 lane = threadIdx.x;
+    const u32 warp = threadIdx.y;
+    if (col >= (u64)cols || hidden == 0u || sinkhorn_iterations == 0u) return;
+
+    extern __shared__ float sm_collapsed[];
+    __shared__ float sm_pre[GLM_HC_STREAMS];
+    __shared__ float sm_inv_rms;
+
+    if (warp == 0u && lane == 0u) {
+        glm_hc_coefficients_col_f32(
+            mixes + col * (u64)GLM_HC_MIX,
+            hc_scale,
+            hc_base,
+            sm_pre,
+            post_out + col * (u64)GLM_HC_STREAMS,
+            comb_out + col * (u64)(GLM_HC_STREAMS * GLM_HC_STREAMS),
+            hc_eps,
+            sinkhorn_iterations
+        );
+    }
+    __syncthreads();
+
+    const u32 tid = warp * FWE_WARP + lane;
+    const u32 stride = blockDim.y * FWE_WARP;
+    const float* st_col = streams_cur + col * (u64)GLM_HC_STREAMS * (u64)hidden;
+    const float p0 = sm_pre[0];
+    const float p1 = sm_pre[1];
+    const float p2 = sm_pre[2];
+    const float p3 = sm_pre[3];
+    for (u32 elem = tid; elem < hidden; elem += stride) {
+        float sum = 0.0f;
+        sum = fwe_fma_f32(fwe_ldg(st_col + 0ull * (u64)hidden + elem), p0, sum);
+        sum = fwe_fma_f32(fwe_ldg(st_col + 1ull * (u64)hidden + elem), p1, sum);
+        sum = fwe_fma_f32(fwe_ldg(st_col + 2ull * (u64)hidden + elem), p2, sum);
+        sum = fwe_fma_f32(fwe_ldg(st_col + 3ull * (u64)hidden + elem), p3, sum);
+        sm_collapsed[elem] = sum;
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        float acc = 0.0f;
+        for (u32 i = lane; i < hidden; i += FWE_WARP) {
+            const float v = sm_collapsed[i];
+            acc = fwe_fma_f32(v, v, acc);
+        }
+        const float sum_sq = fwe_warp_reduce_sum_xor_f32(acc);
+        const float inv_n = fwe_ieee_rcp_f32((float)hidden);
+        const float mean = fwe_ieee_mul_f32(sum_sq, inv_n);
+        const float inv_rms = fwe_ieee_rsqrt_f32(fwe_ieee_add_f32(mean, rms_eps));
+        if (lane == 0u) sm_inv_rms = inv_rms;
+    }
+    __syncthreads();
+
+    const float inv_rms = sm_inv_rms;
+    const u32 nb = hidden / 32u;
+    float* out_col = normed_out + col * (u64)hidden;
+    u8* y_col = y_q8_1 + col * (u64)nb * 36ull;
+    for (u32 blk = warp; blk < nb; blk += blockDim.y) {
+        const u32 i = blk * 32u + lane;
+        const float normed = fwe_ieee_mul_f32(sm_collapsed[i], inv_rms);
+        const float v = fwe_ieee_mul_f32(normed, fwe_ldg(norm_weight + i));
+        out_col[i] = v;
+        glm_quantize_q8_1_warp(v, y_col + (u64)blk * 36ull, lane);
+    }
+}
+
+// ---------- Fused Clamped SwiGLU + Q8_1 quantization: 1 warp per 32-element block ----------
+// Launch: block = (32, 4, 1), grid = (ceil_div((inter / 32) * cols, 4), 1, 1).
+
+extern "C" __global__ void fwe_glm_swiglu_clamp_q8_1(
+    const float* __restrict__ gate,
+    const float* __restrict__ up,
+    u8* __restrict__ y_q8_1,
+    u32 inter,
+    u32 cols,
+    float limit
+) {
+    const u32 nb = inter / 32u;
+    const u64 total_blocks = (u64)nb * (u64)cols;
+    const u64 warp_idx = (u64)blockIdx.x * (u64)blockDim.y + (u64)threadIdx.y;
+    const u32 lane = threadIdx.x;
+    if (warp_idx >= total_blocks || nb == 0u) return;
+
+    const u64 col = warp_idx / (u64)nb;
+    const u64 blk = warp_idx - col * (u64)nb;
+    const u64 idx = col * (u64)inter + blk * 32ull + (u64)lane;
+
+    const float g_in = fwe_ldg(gate + idx);
+    const float u_in = fwe_ldg(up + idx);
+    const float neg_limit = -limit;
+    const float g = (limit < g_in) ? limit : g_in;
+    const float u = (u_in < neg_limit) ? neg_limit : ((limit < u_in) ? limit : u_in);
+    const float v = fwe_ieee_mul_f32(glm_silu_f32(g), u);
+    glm_quantize_q8_1_warp(v, y_q8_1 + warp_idx * 36ull, lane);
 }

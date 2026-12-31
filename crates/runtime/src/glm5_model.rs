@@ -148,6 +148,10 @@ pub trait Glm5GpuTrunk {
     /// Runs multi-token prefill on `slot_id` starting at `start_pos` from host-embedded
     /// `embeddings` (`[tokens * hidden]`), writing post-`output_norm` hidden states into
     /// `trunk_out` and the final column's pre-norm `hc_mean` into `last_hc_mean`.
+    ///
+    /// When `last_logits_out` is `Some`, projects the final column's `lm_head` logits directly on
+    /// device under `IeeeLane32Only` and downloads them in the same readback.
+    #[allow(clippy::too_many_arguments)]
     fn forward_prefill_slot(
         &mut self,
         slot_id: u32,
@@ -155,6 +159,7 @@ pub trait Glm5GpuTrunk {
         embeddings: &[f32],
         trunk_out: &mut [f32],
         last_hc_mean: &mut [f32],
+        last_logits_out: Option<&mut [f32]>,
         stage_out: Option<&mut Vec<(StageId, u64)>>,
     ) -> Result<(u64, u64), Glm5RunnerError>;
 
@@ -3313,6 +3318,11 @@ impl ModelRunner for Glm5Runner {
             } else {
                 None
             };
+            let logits_opt = if compute_last_logits {
+                Some(self.scratch.logits.as_mut())
+            } else {
+                None
+            };
             let run_res = if let Some(gpu) = weights.gpu_trunk_mut() {
                 gpu.forward_prefill_slot(
                     slot_id,
@@ -3320,6 +3330,7 @@ impl ModelRunner for Glm5Runner {
                     &self.scratch.normed_cols[..k * hidden],
                     &mut self.scratch.trunk_out_cols[..k * hidden],
                     &mut self.seq.cache_mut().last_hc_mean,
+                    logits_opt,
                     stage_opt,
                 )
             } else {
@@ -3352,19 +3363,6 @@ impl ModelRunner for Glm5Runner {
                 return Ok(None);
             }
             let last_col = &self.seq.trunk().buffer()[(k - 1) * hidden..k * hidden];
-            let lm_res = if let Some(gpu) = weights.gpu_trunk_mut() {
-                gpu.project_lm_head_gpu(last_col, &mut self.scratch.logits)
-            } else {
-                return Err(Glm5RunnerError::AccelStateMismatch);
-            };
-            if let Err(err) = lm_res {
-                self.seq.cache_mut().poisoned = true;
-                self.seq.cache_mut().has_last_hc_mean = false;
-                self.seq.trunk_mut().clear();
-                self.seq.draft_mut().clear();
-                self.stage_digests.clear();
-                return Err(err);
-            }
             if self.stage_digests_enabled {
                 self.stage_digests
                     .push((StageId::FinalNorm, fork_fnv1a64_f32(last_col)));
@@ -3775,6 +3773,7 @@ impl ModelRunner for Glm5Runner {
                         &self.scratch.normed_cols[col * hidden..(col + 1) * hidden],
                         &mut self.scratch.trunk_out_cols[col * hidden..(col + 1) * hidden],
                         &mut self.seq.cache_mut().last_hc_mean,
+                        None,
                         stage_opt,
                     )
                 } else {

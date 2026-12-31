@@ -88,7 +88,7 @@ impl HipParamSpec {
     }
 
     #[must_use]
-    const fn end(self) -> usize {
+    pub const fn end(self) -> usize {
         self.offset + self.size
     }
 }
@@ -218,6 +218,56 @@ pub fn parse_code_object_kernels(
     Ok(out)
 }
 
+/// Packs typed [`KernelArg`] values into `dst` matching pre-validated `expected` AMDHSA
+/// parameter specifications (as returned by [`parse_code_object_kernels`], which already enforces
+/// non-overlapping offsets and `<= MAX_KERNARG_BYTES`), returning the packed byte length.
+///
+/// Zero-fills `dst[..total_bytes]` before writing each argument so alignment padding between
+/// parameters is deterministic even when callers reuse a stack or scratch buffer.
+pub fn pack_hip_kernel_args_into(
+    args: &[KernelArg],
+    expected: &[HipParamSpec],
+    dst: &mut [u8],
+) -> Result<usize, BackendError> {
+    if args.len() != expected.len() {
+        return Err(BackendError::InvalidCapability(
+            "HIP kernel launch argument count does not match compiled function signature",
+        ));
+    }
+    let mut total_bytes = 0usize;
+    for (&arg, &spec) in args.iter().zip(expected.iter()) {
+        validate_arg_against_spec(arg, spec)?;
+        let end = spec.end();
+        if end > MAX_KERNARG_BYTES {
+            return Err(BackendError::InvalidCapability(
+                "HIP kernel parameter exceeds MAX_KERNARG_BYTES",
+            ));
+        }
+        total_bytes = total_bytes.max(end);
+    }
+    if total_bytes > dst.len() {
+        return Err(BackendError::BufferBoundsExceeded {
+            buffer_len: dst.len(),
+            offset: 0,
+            len: total_bytes,
+        });
+    }
+    dst[..total_bytes].fill(0);
+    for (&arg, &spec) in args.iter().zip(expected.iter()) {
+        let slot = &mut dst[spec.offset()..spec.end()];
+        match arg {
+            KernelArg::DevPtr(p) => slot.copy_from_slice(&p.raw().to_ne_bytes()),
+            KernelArg::NullDevPtr => slot.copy_from_slice(&0u64.to_ne_bytes()),
+            KernelArg::U32(v) => slot.copy_from_slice(&v.to_ne_bytes()),
+            KernelArg::I32(v) => slot.copy_from_slice(&v.to_ne_bytes()),
+            KernelArg::U64(v) => slot.copy_from_slice(&v.to_ne_bytes()),
+            KernelArg::I64(v) => slot.copy_from_slice(&v.to_ne_bytes()),
+            KernelArg::F32(v) => slot.copy_from_slice(&v.to_ne_bytes()),
+        }
+    }
+    Ok(total_bytes)
+}
+
 /// Packs typed [`KernelArg`] values into a zero-initialized kernarg buffer matching `expected`
 /// AMDHSA metadata for `HIP_LAUNCH_PARAM_BUFFER_POINTER` + `HIP_LAUNCH_PARAM_BUFFER_SIZE`.
 pub fn pack_hip_kernel_args(
@@ -230,8 +280,7 @@ pub fn pack_hip_kernel_args(
         ));
     }
     let mut total_bytes = 0usize;
-    for (idx, (&arg, &spec)) in args.iter().zip(expected.iter()).enumerate() {
-        validate_arg_against_spec(arg, spec)?;
+    for (idx, &spec) in expected.iter().enumerate() {
         if spec.end() > MAX_KERNARG_BYTES {
             return Err(BackendError::InvalidCapability(
                 "HIP kernel parameter exceeds MAX_KERNARG_BYTES",
@@ -248,18 +297,8 @@ pub fn pack_hip_kernel_args(
         total_bytes = total_bytes.max(spec.end());
     }
     let mut buf = vec![0u8; total_bytes];
-    for (&arg, &spec) in args.iter().zip(expected.iter()) {
-        let dst = &mut buf[spec.offset()..spec.end()];
-        match arg {
-            KernelArg::DevPtr(p) => dst.copy_from_slice(&p.raw().to_ne_bytes()),
-            KernelArg::NullDevPtr => dst.copy_from_slice(&0u64.to_ne_bytes()),
-            KernelArg::U32(v) => dst.copy_from_slice(&v.to_ne_bytes()),
-            KernelArg::I32(v) => dst.copy_from_slice(&v.to_ne_bytes()),
-            KernelArg::U64(v) => dst.copy_from_slice(&v.to_ne_bytes()),
-            KernelArg::I64(v) => dst.copy_from_slice(&v.to_ne_bytes()),
-            KernelArg::F32(v) => dst.copy_from_slice(&v.to_ne_bytes()),
-        }
-    }
+    let written = pack_hip_kernel_args_into(args, expected, &mut buf)?;
+    debug_assert_eq!(written, total_bytes);
     Ok(buf)
 }
 
@@ -794,6 +833,34 @@ mod tests {
             specs,
         )?;
         assert_eq!(packed.len(), 20);
+
+        // Zero-allocation `pack_hip_kernel_args_into` reproduces identical bytes, clears dirty
+        // padding bytes, and rejects undersized destination buffers.
+        let mut stack_buf = [0xff_u8; 32];
+        let written = pack_hip_kernel_args_into(
+            &[
+                KernelArg::DevPtr(ro_ptr),
+                KernelArg::DevPtr(rw_ptr),
+                KernelArg::U32(9),
+            ],
+            specs,
+            &mut stack_buf[..20],
+        )?;
+        assert_eq!(written, 20);
+        assert_eq!(&stack_buf[..written], packed.as_slice());
+        let mut short_buf = [0_u8; 19];
+        assert!(matches!(
+            pack_hip_kernel_args_into(
+                &[
+                    KernelArg::DevPtr(ro_ptr),
+                    KernelArg::DevPtr(rw_ptr),
+                    KernelArg::U32(9),
+                ],
+                specs,
+                &mut short_buf,
+            ),
+            Err(BackendError::BufferBoundsExceeded { .. })
+        ));
 
         // Passing read-only registered memory to write_only arg 1 must be rejected!
         assert!(

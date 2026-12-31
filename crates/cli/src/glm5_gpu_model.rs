@@ -214,6 +214,19 @@ impl<'a, B: GpuDeviceBackend> WeightPlacer<'a, B> {
     }
 }
 
+/// Pre-configured GPU weight placement prepared during backend initialization.
+#[cfg(any(feature = "cuda", feature = "hip"))]
+#[cfg_attr(not(feature = "hip"), allow(dead_code))]
+pub(crate) enum PreconfiguredWeightPlacement {
+    /// Quantized GGUF shards are already zero-copy pinned via `hipHostRegister`; `WeightPlacer`
+    /// resolves read-only pointers directly into `registered` (`weight_budget_bytes = 0`), while
+    /// materialized `F32` precision-island tensors upload into the compact coarse-grain arena.
+    ZeroCopyRegisteredShards { registered: RegisteredGgufShards },
+    /// All quantized and `F32` weights fit inside a pre-allocated coarse-grain weight arena of
+    /// `arena_cap_bytes`.
+    CoarseWeightArena { arena_cap_bytes: u64 },
+}
+
 /// GLM-5.3-Flash model executing on any [`GpuDeviceBackend`] (`CudaBackend` or `HipBackend`).
 #[cfg(any(feature = "cuda", feature = "hip"))]
 pub(crate) struct Glm5GpuModel<B: GpuDeviceBackend> {
@@ -265,13 +278,43 @@ impl<B: GpuDeviceBackend> Glm5GpuModel<B> {
         max_seq_len: usize,
         initial_slots: usize,
         explicit_vram_budget: u64,
-        weight_arena_bytes: Option<u64>,
+        weight_arena_bytes: Option<PreconfiguredWeightPlacement>,
         policy: Glm5GpuPrefillPolicy,
     ) -> Result<Self, String> {
-        let kernels =
-            Glm5GpuKernels::compile_and_load(&mut dev, &GLM_KERNEL_UNITS).map_err(|err| {
-                format!("failed to compile/load GLM GPU kernels on {backend_label}: {err}")
-            })?;
+        let (mut pre_registered, weight_budget_bytes) = match weight_arena_bytes {
+            Some(PreconfiguredWeightPlacement::ZeroCopyRegisteredShards { registered }) => {
+                (Some(registered), 0)
+            }
+            Some(PreconfiguredWeightPlacement::CoarseWeightArena { arena_cap_bytes }) => {
+                (None, arena_cap_bytes)
+            }
+            None => {
+                let device_cap = dev.capabilities().memory_bytes();
+                let effective_budget = if explicit_vram_budget > 0 {
+                    explicit_vram_budget
+                } else {
+                    (device_cap / 10).saturating_mul(8)
+                };
+                let state_and_scratch_reserve =
+                    estimate_arena_and_scratch_bytes(host.config(), max_seq_len, initial_slots);
+                (
+                    None,
+                    effective_budget.saturating_sub(state_and_scratch_reserve),
+                )
+            }
+        };
+
+        let kernels = match Glm5GpuKernels::compile_and_load(&mut dev, &GLM_KERNEL_UNITS) {
+            Ok(k) => k,
+            Err(err) => {
+                if let Some(reg) = pre_registered.take() {
+                    let _ = reg.unregister(&mut dev);
+                }
+                return Err(format!(
+                    "failed to compile/load GLM GPU kernels on {backend_label}: {err}"
+                ));
+            }
+        };
 
         let store = host.weight_store();
         let config = store.config.clone();
@@ -280,24 +323,6 @@ impl<B: GpuDeviceBackend> Glm5GpuModel<B> {
         let kda = config.kda();
         let mla = config.mla();
         let idx = config.indexer();
-
-        // Reserve headroom for multi-slot state arenas and activation scratch before choosing how
-        // many weight bytes to copy into VRAM vs zero-copy register via `register_shards`.
-        // When HIP `UnifiedWithCarveOut` has already allocated a coarse-grain weight arena, match
-        // the weight placement ceiling directly to that arena capacity.
-        let weight_budget_bytes = if let Some(arena_cap) = weight_arena_bytes {
-            arena_cap
-        } else {
-            let device_cap = dev.capabilities().memory_bytes();
-            let effective_budget = if explicit_vram_budget > 0 {
-                explicit_vram_budget
-            } else {
-                (device_cap / 10).saturating_mul(8)
-            };
-            let state_and_scratch_reserve =
-                estimate_arena_and_scratch_bytes(&config, max_seq_len, initial_slots);
-            effective_budget.saturating_sub(state_and_scratch_reserve)
-        };
 
         // Register shared host `BankRegion` once if any MoE layer is backed by `--expert-store`.
         let first_bank_layer = store.layers.iter().find_map(|lw| match &lw.ffn {
@@ -309,19 +334,33 @@ impl<B: GpuDeviceBackend> Glm5GpuModel<B> {
         });
         let mut registered_bank_ptr: Option<DevicePtr> = None;
         if let Some(bank_layer) = first_bank_layer {
-            let pin = bank_layer
-                .shared_host_pin()
-                .map_err(|err| format!("failed to pin ExpertBank BankRegion: {err}"))?;
-            let ptr = dev
-                .register_host(pin)
-                .map_err(|err| format!("failed to register ExpertBank BankRegion on GPU: {err}"))?;
+            let pin = match bank_layer.shared_host_pin() {
+                Ok(pin) => pin,
+                Err(err) => {
+                    if let Some(reg) = pre_registered.take() {
+                        let _ = reg.unregister(&mut dev);
+                    }
+                    return Err(format!("failed to pin ExpertBank BankRegion: {err}"));
+                }
+            };
+            let ptr = match dev.register_host(pin) {
+                Ok(ptr) => ptr,
+                Err(err) => {
+                    if let Some(reg) = pre_registered.take() {
+                        let _ = reg.unregister(&mut dev);
+                    }
+                    return Err(format!(
+                        "failed to register ExpertBank BankRegion on GPU: {err}"
+                    ));
+                }
+            };
             registered_bank_ptr = Some(ptr);
         }
 
         let mut placer = WeightPlacer {
             dev: &mut dev,
             map: &store.map,
-            registered: None,
+            registered: pre_registered.take(),
             weight_budget_bytes,
             vram_weight_bytes: 0,
             registered_weight_bytes: 0,
@@ -941,17 +980,26 @@ impl<B: GpuDeviceBackend> RunnerTelemetry<Glm5GpuModel<B>> for Glm5Runner {
     }
 }
 
-/// Helper to initialize a `HipBackend` and optionally configure its coarse-grain weight arena on
-/// unified APUs when the checkpoint weights fit inside the arena ceiling.
-///
-/// Returns `(backend, initialized_weight_arena_bytes)`.
+/// Helper to initialize a `HipBackend` and configure unified-APU weight placement when the
+/// checkpoint weights fit inside the memory budget:
+/// 1. Prefers zero-copy `ShardedGgufMap::register_shards` (`hipHostRegister` direct KFD GTT
+///    pinning of the read-only GGUF `mmap`) paired with a compact coarse-grain arena for
+///    materialized `F32` precision-island tensors.
+/// 2. Falls back cleanly to a full coarse-grain weight arena when `register_shards` is
+///    unavailable or fails.
 #[cfg(feature = "hip")]
 pub(crate) fn init_hip_for_glm5(
     host: &Glm5GgufModel,
     vram_budget_bytes: u64,
     max_seq_len: usize,
     initial_slots: usize,
-) -> Result<(fwe_backend_hip::HipBackend, Option<u64>), String> {
+) -> Result<
+    (
+        fwe_backend_hip::HipBackend,
+        Option<PreconfiguredWeightPlacement>,
+    ),
+    String,
+> {
     let mut hip = if vram_budget_bytes > 0 {
         fwe_backend_hip::HipBackend::initialize_with_budget(0, vram_budget_bytes)
             .map_err(|err| format!("HIP initialization failed: {err}"))?
@@ -960,26 +1008,40 @@ pub(crate) fn init_hip_for_glm5(
             .map_err(|err| format!("HIP initialization failed: {err}"))?
     };
 
-    let mut arena_cap_bytes = None;
+    let mut placement = None;
     if hip.capabilities().memory_topology() == MemoryTopology::UnifiedWithCarveOut {
         let reserve = estimate_arena_and_scratch_bytes(host.config(), max_seq_len, initial_slots);
         let mapped_bytes = host.mapped_weight_bytes();
         let f32_bytes = host.f32_island_bytes() as u64;
-        let needed = mapped_bytes
-            .saturating_add(f32_bytes)
-            .saturating_add(64 * 1024 * 1024);
-        let avail = hip
-            .memory_plan()
-            .pool_capacity_bytes()
-            .saturating_sub(reserve);
-        if needed <= avail
-            && let Ok(cap_usize) = usize::try_from(needed)
-            && hip.init_weight_arena(cap_usize).is_ok()
+        let avail = hip.memory_plan().budget_bytes().saturating_sub(reserve);
+
+        let f32_arena_needed = f32_bytes.saturating_add(32 * 1024 * 1024);
+        if mapped_bytes > 0
+            && mapped_bytes.saturating_add(f32_arena_needed) <= avail
+            && let Ok(reg) = host.weight_store().map.register_shards(&mut hip)
         {
-            arena_cap_bytes = Some(needed);
+            if let Ok(f32_cap_usize) = usize::try_from(f32_arena_needed) {
+                let _ = hip.init_weight_arena(f32_cap_usize);
+            }
+            placement =
+                Some(PreconfiguredWeightPlacement::ZeroCopyRegisteredShards { registered: reg });
+        }
+
+        if placement.is_none() {
+            let needed = mapped_bytes
+                .saturating_add(f32_bytes)
+                .saturating_add(64 * 1024 * 1024);
+            if needed <= avail
+                && let Ok(cap_usize) = usize::try_from(needed)
+                && hip.init_weight_arena(cap_usize).is_ok()
+            {
+                placement = Some(PreconfiguredWeightPlacement::CoarseWeightArena {
+                    arena_cap_bytes: needed,
+                });
+            }
         }
     }
-    Ok((hip, arena_cap_bytes))
+    Ok((hip, placement))
 }
 
 /// Helper to initialize a `CudaBackend` under strict `IeeeLane32` arithmetic probe verification.
@@ -1406,7 +1468,7 @@ pub(crate) enum OpenedGpuBackend {
     #[cfg(feature = "hip")]
     Hip {
         dev: Box<fwe_backend_hip::HipBackend>,
-        weight_arena_bytes: Option<u64>,
+        weight_arena_bytes: Option<PreconfiguredWeightPlacement>,
     },
 }
 
