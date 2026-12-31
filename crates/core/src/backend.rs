@@ -306,15 +306,30 @@ pub trait KernelBundle: fmt::Debug + Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompileOptions {
     fast_math: bool,
+    fp_contract: bool,
     prelude: String,
 }
 
 impl CompileOptions {
-    /// Engine compile profile: exact floating-point rules (`fast_math = false`), empty prelude.
+    /// Engine compile profile: exact IEEE rounding without fast-math approximations
+    /// (`fast_math = false`, `fp_contract = true`), empty prelude.
     #[must_use]
     pub const fn engine() -> Self {
         Self {
             fast_math: false,
+            fp_contract: true,
+            prelude: String::new(),
+        }
+    }
+
+    /// Strict `IeeeLane32` compile profile: exact IEEE rounding, subnormals preserved, and
+    /// implicit floating-point contraction disabled (`fast_math = false`, `fp_contract = false`),
+    /// empty prelude.
+    #[must_use]
+    pub const fn ieee_lane32() -> Self {
+        Self {
+            fast_math: false,
+            fp_contract: false,
             prelude: String::new(),
         }
     }
@@ -323,6 +338,14 @@ impl CompileOptions {
     #[must_use]
     pub fn with_fast_math(mut self) -> Self {
         self.fast_math = true;
+        self.fp_contract = true;
+        self
+    }
+
+    /// Controls whether the device compiler may implicitly contract raw `a * b + c` into FMA.
+    #[must_use]
+    pub const fn with_fp_contract(mut self, allow: bool) -> Self {
+        self.fp_contract = allow;
         self
     }
 
@@ -336,6 +359,11 @@ impl CompileOptions {
     #[must_use]
     pub const fn fast_math(&self) -> bool {
         self.fast_math
+    }
+
+    #[must_use]
+    pub const fn fp_contract(&self) -> bool {
+        self.fp_contract
     }
 
     #[must_use]
@@ -1327,7 +1355,14 @@ mod tests {
         assert_eq!(compiler.targets()?, vec!["synthetic_32"]);
         let opts = CompileOptions::engine().with_prelude(bundle.prelude(&target));
         assert!(!opts.fast_math());
+        assert!(opts.fp_contract());
         assert!(opts.clone().with_fast_math().fast_math());
+        assert!(opts.clone().with_fast_math().fp_contract());
+        let ieee_opts = CompileOptions::ieee_lane32();
+        assert!(!ieee_opts.fast_math());
+        assert!(!ieee_opts.fp_contract());
+        assert!(ieee_opts.clone().with_fp_contract(true).fp_contract());
+        assert!(ieee_opts.with_fast_math().fp_contract());
         let compiled = compiler.compile(&bundle.units()[0], target.id(), &opts)?;
 
         let mut dev = SyntheticDevice::default();

@@ -1347,7 +1347,7 @@ fn lanes_iq4_xs<const WAVE_LANES: usize>(
 mod tests {
     use super::*;
     use crate::digest::fork_fnv1a64_bytes;
-    use crate::ggml_quant::dequantize_row;
+    use crate::ggml_quant::{dequantize_row, write_block_scale_headers};
     use crate::quant::QK_K;
 
     fn ftz_f32(x: f32) -> f32 {
@@ -1382,36 +1382,6 @@ mod tests {
             }
         }
         Ok(lanes16[0])
-    }
-
-    fn write_block_scale_headers(
-        weight: IeeeDotWeight,
-        blk: &mut [u8],
-        scale_bits: u16,
-        min_bits: u16,
-    ) {
-        match weight {
-            IeeeDotWeight::Q8_0
-            | IeeeDotWeight::Iq2Xs
-            | IeeeDotWeight::Iq3Xxs
-            | IeeeDotWeight::Iq4Xs => {
-                blk[0..2].copy_from_slice(&scale_bits.to_le_bytes());
-            }
-            IeeeDotWeight::Q2K => {
-                blk[80..82].copy_from_slice(&scale_bits.to_le_bytes());
-                blk[82..84].copy_from_slice(&min_bits.to_le_bytes());
-            }
-            IeeeDotWeight::Q3K => {
-                blk[108..110].copy_from_slice(&scale_bits.to_le_bytes());
-            }
-            IeeeDotWeight::Q4K | IeeeDotWeight::Q5K => {
-                blk[0..2].copy_from_slice(&scale_bits.to_le_bytes());
-                blk[2..4].copy_from_slice(&min_bits.to_le_bytes());
-            }
-            IeeeDotWeight::Q6K => {
-                blk[208..210].copy_from_slice(&scale_bits.to_le_bytes());
-            }
-        }
     }
 
     fn flush_weight_subnormal_headers(weight: IeeeDotWeight, row: &mut [u8]) {
@@ -1521,7 +1491,7 @@ mod tests {
             }
             let scale_bits = f32_to_f16(0.03125_f32 + ((b_idx % 19) as f32) * 0.0078125_f32);
             let min_bits = f32_to_f16(0.015625_f32 + ((b_idx % 11) as f32) * 0.00390625_f32);
-            write_block_scale_headers(weight, blk, scale_bits, min_bits);
+            write_block_scale_headers(qtype, blk, scale_bits, min_bits);
         }
         out
     }
@@ -1889,7 +1859,7 @@ mod tests {
             let mut row = synth_weight_bytes(weight, 1, sub_cols);
             let bb = weight.quant_type().block_bytes();
             for blk in row.chunks_exact_mut(bb) {
-                write_block_scale_headers(weight, blk, 0x0001, 0x0000);
+                write_block_scale_headers(weight.quant_type(), blk, 0x0001, 0x0000);
             }
             let mut good_out = [0.0_f32; 1];
             mat_vec_ieee_lane32(weight, &row, &x_f16_sub, &mut good_out)?;

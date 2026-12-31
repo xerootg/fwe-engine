@@ -3593,7 +3593,7 @@ mod device_tests {
             TEST_MAX_STAGING_DIM,
         )?;
 
-        let opts = CompileOptions::engine().with_prelude(CUDA_PRELUDE);
+        let opts = CompileOptions::ieee_lane32().with_prelude(CUDA_PRELUDE);
         let compiled = NvrtcCompiler.compile(&DEVICE_PROBE_UNIT, cuda.target().id(), &opts)?;
         let module = cuda.load_module(&compiled)?;
         let raw_mad_fn = cuda.function(module, c"fwe_device_probe_raw_mad")?;
@@ -3703,7 +3703,7 @@ mod device_tests {
             TEST_MAX_STAGING_DIM,
         )?;
 
-        let opts = CompileOptions::engine().with_prelude(CUDA_PRELUDE);
+        let opts = CompileOptions::ieee_lane32().with_prelude(CUDA_PRELUDE);
         let compiled = NvrtcCompiler.compile(&GLM_MMVQ_UNIT, cuda.target().id(), &opts)?;
         let module = cuda.load_module(&compiled)?;
         let quantize_fn = cuda.function(module, c"fwe_glm_quantize_q8_1")?;
