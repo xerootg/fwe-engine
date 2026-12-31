@@ -392,6 +392,137 @@ __device__ __forceinline__ void glm_sinkhorn_norm_rows(
     }
 }
 
+__device__ __forceinline__ float glm_sinkhorn_warp_norm_cols(
+    float val,
+    float hc_eps,
+    u32 col_d
+) {
+    const float v0 = fwe_shfl_sync(FWE_FULL_MASK, val, (int)(0u + col_d));
+    const float v1 = fwe_shfl_sync(FWE_FULL_MASK, val, (int)(4u + col_d));
+    const float v2 = fwe_shfl_sync(FWE_FULL_MASK, val, (int)(8u + col_d));
+    const float v3 = fwe_shfl_sync(FWE_FULL_MASK, val, (int)(12u + col_d));
+    float sum = hc_eps;
+    sum = fwe_ieee_add_f32(sum, v0);
+    sum = fwe_ieee_add_f32(sum, v1);
+    sum = fwe_ieee_add_f32(sum, v2);
+    sum = fwe_ieee_add_f32(sum, v3);
+    const float inv = fwe_ieee_rcp_f32(sum);
+    return fwe_ieee_mul_f32(val, inv);
+}
+
+__device__ __forceinline__ float glm_sinkhorn_warp_norm_rows(
+    float val,
+    float hc_eps,
+    u32 row_base4
+) {
+    const float v0 = fwe_shfl_sync(FWE_FULL_MASK, val, (int)(row_base4 + 0u));
+    const float v1 = fwe_shfl_sync(FWE_FULL_MASK, val, (int)(row_base4 + 1u));
+    const float v2 = fwe_shfl_sync(FWE_FULL_MASK, val, (int)(row_base4 + 2u));
+    const float v3 = fwe_shfl_sync(FWE_FULL_MASK, val, (int)(row_base4 + 3u));
+    float sum = hc_eps;
+    sum = fwe_ieee_add_f32(sum, v0);
+    sum = fwe_ieee_add_f32(sum, v1);
+    sum = fwe_ieee_add_f32(sum, v2);
+    sum = fwe_ieee_add_f32(sum, v3);
+    const float inv = fwe_ieee_rcp_f32(sum);
+    return fwe_ieee_mul_f32(val, inv);
+}
+
+// Warp-parallel 4-stream mHC Sinkhorn coefficient computation executed by all 32 lanes of a warp.
+// Computes all 24 exponentials in one warp-wide `fwe_ieee_exp_f32`, all 12 reciprocals in one
+// warp-wide `fwe_ieee_rcp_f32`, and all 4x4 Sinkhorn column/row normalizations in parallel via
+// warp-uniform shuffles, matching `glm_hc_coefficients_col_f32` bit-for-bit.
+__device__ __forceinline__ void glm_hc_coefficients_warp_f32(
+    const float* __restrict__ m_col,
+    const float* __restrict__ scale,
+    const float* __restrict__ base,
+    float* pre_col,
+    float* post_col,
+    float* comb_col,
+    float hc_eps,
+    u32 sinkhorn_iterations,
+    u32 lane
+) {
+    const float s0 = fwe_ldg(scale + 0);
+    const float s1 = fwe_ldg(scale + 1);
+    const float s2 = fwe_ldg(scale + 2);
+
+    float lane_val = 0.0f;
+    if (lane < GLM_HC_STREAMS) {
+        lane_val = fwe_ieee_add_f32(
+            fwe_ieee_mul_f32(fwe_ldg(m_col + lane), s0),
+            fwe_ldg(base + lane)
+        );
+    } else if (lane < 2u * GLM_HC_STREAMS) {
+        lane_val = fwe_ieee_add_f32(
+            fwe_ieee_mul_f32(fwe_ldg(m_col + lane), s1),
+            fwe_ldg(base + lane)
+        );
+    } else if (lane < GLM_HC_MIX) {
+        lane_val = fwe_fma_f32(fwe_ldg(m_col + lane), s2, fwe_ldg(base + lane));
+    }
+
+    const u32 comb_row = (lane >= 8u && lane < GLM_HC_MIX) ? ((lane - 8u) >> 2u) : 0u;
+    const u32 row_base = 8u + (comb_row << 2u);
+    const float c0 = fwe_shfl_sync(FWE_FULL_MASK, lane_val, (int)(row_base + 0u));
+    const float c1 = fwe_shfl_sync(FWE_FULL_MASK, lane_val, (int)(row_base + 1u));
+    const float c2 = fwe_shfl_sync(FWE_FULL_MASK, lane_val, (int)(row_base + 2u));
+    const float c3 = fwe_shfl_sync(FWE_FULL_MASK, lane_val, (int)(row_base + 3u));
+
+    float max_v = fwe_uint_as_float(0xff800000u);
+    max_v = fwe_ieee_max_f32(max_v, c0);
+    max_v = fwe_ieee_max_f32(max_v, c1);
+    max_v = fwe_ieee_max_f32(max_v, c2);
+    max_v = fwe_ieee_max_f32(max_v, c3);
+
+    float exp_arg = 0.0f;
+    if (lane < 2u * GLM_HC_STREAMS) {
+        exp_arg = -lane_val;
+    } else if (lane < GLM_HC_MIX) {
+        exp_arg = fwe_ieee_sub_f32(lane_val, max_v);
+    }
+    const float exp_val = fwe_ieee_exp_f32(exp_arg);
+
+    const float e0 = fwe_shfl_sync(FWE_FULL_MASK, exp_val, (int)(row_base + 0u));
+    const float e1 = fwe_shfl_sync(FWE_FULL_MASK, exp_val, (int)(row_base + 1u));
+    const float e2 = fwe_shfl_sync(FWE_FULL_MASK, exp_val, (int)(row_base + 2u));
+    const float e3 = fwe_shfl_sync(FWE_FULL_MASK, exp_val, (int)(row_base + 3u));
+
+    float rcp_arg = 1.0f;
+    if (lane < 2u * GLM_HC_STREAMS) {
+        rcp_arg = fwe_ieee_add_f32(1.0f, exp_val);
+    } else if (lane < GLM_HC_MIX) {
+        float sum = 0.0f;
+        sum = fwe_ieee_add_f32(sum, e0);
+        sum = fwe_ieee_add_f32(sum, e1);
+        sum = fwe_ieee_add_f32(sum, e2);
+        sum = fwe_ieee_add_f32(sum, e3);
+        rcp_arg = sum;
+    }
+    const float rcp_val = fwe_ieee_rcp_f32(rcp_arg);
+
+    if (lane < GLM_HC_STREAMS) {
+        pre_col[lane] = fwe_ieee_add_f32(rcp_val, hc_eps);
+    } else if (lane < 2u * GLM_HC_STREAMS) {
+        post_col[lane - GLM_HC_STREAMS] = fwe_ieee_mul_f32(2.0f, rcp_val);
+    }
+    const float comb_init = fwe_fma_f32(exp_val, rcp_val, hc_eps);
+
+    float val = fwe_shfl_sync(FWE_FULL_MASK, comb_init, (int)(8u + (lane & 15u)));
+    const u32 col_d = lane & 3u;
+    const u32 row_base4 = lane & 12u;
+
+    val = glm_sinkhorn_warp_norm_cols(val, hc_eps, col_d);
+    for (u32 it = 1u; it < sinkhorn_iterations; ++it) {
+        val = glm_sinkhorn_warp_norm_rows(val, hc_eps, row_base4);
+        val = glm_sinkhorn_warp_norm_cols(val, hc_eps, col_d);
+    }
+
+    if (lane < GLM_HC_STREAMS * GLM_HC_STREAMS) {
+        comb_col[lane] = val;
+    }
+}
+
 __device__ __forceinline__ void glm_hc_coefficients_col_f32(
     const float* __restrict__ m_col,
     const float* __restrict__ scale,
@@ -785,11 +916,32 @@ extern "C" __global__ void fwe_glm_rms_norm_q8_1(
     const u32 warp = threadIdx.y;
     if (row >= (u64)n_rows || n == 0u) return;
 
+    __shared__ float sm_tile[2048];
     __shared__ float sm_scale;
     const float* x_row = x + row * (u64)n;
+    const u32 tid = warp * FWE_WARP + lane;
+    const u32 stride = blockDim.y * FWE_WARP;
+
+    float acc = 0.0f;
+    for (u32 base = 0u; base < n; base += 2048u) {
+        const u32 tile_len = ((n - base) < 2048u) ? (n - base) : 2048u;
+        #pragma unroll 8
+        for (u32 off = tid; off < tile_len; off += stride) {
+            sm_tile[off] = fwe_ldg(x_row + base + off);
+        }
+        __syncthreads();
+        if (warp == 0u) {
+            #pragma unroll 8
+            for (u32 off = lane; off < tile_len; off += FWE_WARP) {
+                const float v = sm_tile[off];
+                acc = fwe_fma_f32(v, v, acc);
+            }
+        }
+        __syncthreads();
+    }
 
     if (warp == 0u) {
-        const float sum_sq = glm_sum_squares_row_f32(x_row, n, lane);
+        const float sum_sq = fwe_warp_reduce_sum_xor_f32(acc);
         const float inv_n = fwe_ieee_rcp_f32((float)n);
         const float mean = fwe_ieee_mul_f32(sum_sq, inv_n);
         const float scale = fwe_ieee_rsqrt_f32(fwe_ieee_add_f32(mean, eps));
@@ -841,8 +993,8 @@ extern "C" __global__ void fwe_glm_hc_pre_norm_q8_1(
     __shared__ float sm_pre[GLM_HC_STREAMS];
     __shared__ float sm_inv_rms;
 
-    if (warp == 0u && lane == 0u) {
-        glm_hc_coefficients_col_f32(
+    if (warp == 0u) {
+        glm_hc_coefficients_warp_f32(
             mixes + col * (u64)GLM_HC_MIX,
             hc_scale,
             hc_base,
@@ -850,7 +1002,8 @@ extern "C" __global__ void fwe_glm_hc_pre_norm_q8_1(
             post_out + col * (u64)GLM_HC_STREAMS,
             comb_out + col * (u64)(GLM_HC_STREAMS * GLM_HC_STREAMS),
             hc_eps,
-            sinkhorn_iterations
+            sinkhorn_iterations,
+            lane
         );
     }
     __syncthreads();
@@ -874,6 +1027,7 @@ extern "C" __global__ void fwe_glm_hc_pre_norm_q8_1(
 
     if (warp == 0u) {
         float acc = 0.0f;
+        #pragma unroll 8
         for (u32 i = lane; i < hidden; i += FWE_WARP) {
             const float v = sm_collapsed[i];
             acc = fwe_fma_f32(v, v, acc);

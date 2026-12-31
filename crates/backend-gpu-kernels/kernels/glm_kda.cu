@@ -14,13 +14,24 @@
 //      `o_j = dot(S_j, q) * rsqrt(head_dim)`).
 //   5. Per-head RMSNorm (`rms_eps`) times `norm_w` gated by `sigmoid(out_gate_proj)`.
 //
-// Every `(column, head)` (decode) or `head` (prefill) runs in one 32-lane warp with zero shared
-// memory and coalesced single-read / single-write access to `S`. Inactive lanes (`lane >= head_dim`
-// when `head_dim < 32`) contribute `+0.0f` to the 32-lane xor butterfly reduction.
+// Every `(column, head)` (decode) or `head` (prefill) owns one multi-warp CTA
+// (`block = (32, blockDim.y, 1)` for `1 <= blockDim.y <= 8`, `__launch_bounds__(256)`). Warp 0
+// runs Steps 1-3 and Step 5 in exact lane order, while all `blockDim.y` warps parallelize the
+// independent value-channel rows `j = 0..head_dim` of Step 4. During multi-token prefill, when
+// `head_dim <= 128` and each warp owns at most 16 rows (`(head_dim + blockDim.y - 1) / blockDim.y
+// <= 16`), the recurrent state `S` stays 100% on-chip across the entire token sequence (up to 8
+// rows/warp in registers `s_reg` plus up to 8 rows/warp in `32 KiB` shared memory `sm_s_hi`: one
+// global load before `tok = 0` and one global store after `tok = n_tokens - 1`). Inactive lanes
+// (`lane >= head_dim` when `head_dim < 32`) contribute `+0.0f` to the 32-lane xor butterfly
+// reduction.
 
 #define GLM_KDA_CONV_HISTORY 3u
 #define GLM_KDA_CONV_KERNEL 4u
 #define GLM_KDA_MAX_HEAD_DIM 256u
+#define GLM_KDA_MAX_WARPS 8u
+#define GLM_KDA_ONCHIP_MAX_DIM 128u
+#define GLM_KDA_REG_MAX_ROWS 8u
+#define GLM_KDA_SMEM_MAX_ROWS 8u
 
 __device__ __forceinline__ float glm_kda_l2_eps() {
     return fwe_uint_as_float(0x358637bdu); // 1e-6f exact IEEE binary32
@@ -54,28 +65,28 @@ __device__ __forceinline__ float glm_kda_conv_silu_channel(
 }
 
 template <u32 CHUNKS>
-__device__ __forceinline__ void glm_kda_head_token_step(
+__device__ __forceinline__ void glm_kda_warp0_prep(
     float* __restrict__ conv_slot,
-    float* __restrict__ state_head,
     const float* __restrict__ q_proj_tok,
     const float* __restrict__ k_proj_tok,
     const float* __restrict__ v_proj_tok,
     const float* __restrict__ f_proj_tok,
     const float* __restrict__ beta_proj_tok,
-    const float* __restrict__ out_gate_tok,
     const float* __restrict__ q_conv_w,
     const float* __restrict__ k_conv_w,
     const float* __restrict__ v_conv_w,
     const float* __restrict__ dt_bias,
     const float* __restrict__ ssm_a,
-    const float* __restrict__ norm_w,
-    float* __restrict__ gated_out_tok,
     u32 head,
     u32 head_dim,
     u32 inner,
     float gate_bound,
-    float rms_eps,
-    u32 lane
+    u32 lane,
+    float* sm_q,
+    float* sm_k,
+    float* sm_v,
+    float* sm_decay,
+    float* sm_scalars
 ) {
     const u64 conv_proj_stride = (u64)inner * (u64)GLM_KDA_CONV_HISTORY;
     float* conv_q_all = conv_slot;
@@ -86,10 +97,6 @@ __device__ __forceinline__ void glm_kda_head_token_step(
 
     float q_r[CHUNKS];
     float k_r[CHUNKS];
-    float v_r[CHUNKS];
-    float decay_r[CHUNKS];
-    float o_r[CHUNKS];
-
     float q_sq = 0.0f;
     float k_sq = 0.0f;
 
@@ -114,7 +121,7 @@ __device__ __forceinline__ void glm_kda_head_token_step(
 
             q_r[r] = qc;
             k_r[r] = kc;
-            v_r[r] = vc;
+            sm_v[i] = vc;
             q_sq = fwe_fma_f32(qc, qc, q_sq);
             k_sq = fwe_fma_f32(kc, kc, k_sq);
 
@@ -122,14 +129,11 @@ __device__ __forceinline__ void glm_kda_head_token_step(
                 fwe_ieee_add_f32(f_proj_tok[c], dt_bias[c]), ssm_a_h
             );
             const float g_c = fwe_ieee_mul_f32(glm_kda_sigmoid(-t), gate_bound);
-            decay_r[r] = fwe_ieee_exp_f32(g_c);
+            sm_decay[i] = fwe_ieee_exp_f32(g_c);
         } else {
             q_r[r] = 0.0f;
             k_r[r] = 0.0f;
-            v_r[r] = 0.0f;
-            decay_r[r] = 0.0f;
         }
-        o_r[r] = 0.0f;
     }
 
     // 2. Per-head L2 normalization on Q and K.
@@ -143,58 +147,40 @@ __device__ __forceinline__ void glm_kda_head_token_step(
     for (u32 r = 0u; r < CHUNKS; ++r) {
         const u32 i = r * FWE_WARP + lane;
         if (i < head_dim) {
-            q_r[r] = fwe_ieee_mul_f32(q_r[r], q_inv);
-            k_r[r] = fwe_ieee_mul_f32(k_r[r], k_inv);
+            sm_q[i] = fwe_ieee_mul_f32(q_r[r], q_inv);
+            sm_k[i] = fwe_ieee_mul_f32(k_r[r], k_inv);
         }
     }
 
     // 3. Per-head beta sigmoid and query scale.
-    const float beta_h = glm_kda_sigmoid(beta_proj_tok[head]);
-    const float q_scale = fwe_ieee_rsqrt_f32((float)head_dim);
+    if (lane == 0u) {
+        sm_scalars[0] = glm_kda_sigmoid(beta_proj_tok[head]);
+        sm_scalars[1] = fwe_ieee_rsqrt_f32((float)head_dim);
+    }
+}
 
-    // 4. Value-channel major recurrent delta rule: S[j][0..head_dim].
+template <u32 CHUNKS>
+__device__ __forceinline__ void glm_kda_warp0_out(
+    const float* __restrict__ out_gate_tok,
+    const float* __restrict__ norm_w,
+    float* __restrict__ gated_out_tok,
+    u32 head,
+    u32 head_dim,
+    float rms_eps,
+    u32 lane,
+    const float* sm_o
+) {
+    float o_r[CHUNKS];
     float o_sq = 0.0f;
+    #pragma unroll
     for (u32 rc = 0u; rc < CHUNKS; ++rc) {
-        const u32 j_base = rc * FWE_WARP;
-        if (j_base >= head_dim) break;
-        const u32 j_count = (head_dim - j_base < FWE_WARP) ? (head_dim - j_base) : FWE_WARP;
-        for (u32 jl = 0u; jl < j_count; ++jl) {
-            const u32 j = j_base + jl;
-            const float v_j = fwe_shfl_sync(FWE_FULL_MASK, v_r[rc], (int)jl);
-            float* s_row = state_head + (u64)j * (u64)head_dim;
-
-            float s_tmp[CHUNKS];
-            float dot_k_part = 0.0f;
-            #pragma unroll
-            for (u32 r = 0u; r < CHUNKS; ++r) {
-                const u32 i = r * FWE_WARP + lane;
-                if (i < head_dim) {
-                    const float s_val = fwe_ieee_mul_f32(s_row[i], decay_r[r]);
-                    s_tmp[r] = s_val;
-                    dot_k_part = fwe_fma_f32(s_val, k_r[r], dot_k_part);
-                } else {
-                    s_tmp[r] = 0.0f;
-                }
-            }
-            const float dot_k = fwe_warp_reduce_sum_xor_f32(dot_k_part);
-            const float delta_j = fwe_ieee_mul_f32(fwe_ieee_sub_f32(v_j, dot_k), beta_h);
-
-            float dot_q_part = 0.0f;
-            #pragma unroll
-            for (u32 r = 0u; r < CHUNKS; ++r) {
-                const u32 i = r * FWE_WARP + lane;
-                if (i < head_dim) {
-                    const float s_new = fwe_fma_f32(k_r[r], delta_j, s_tmp[r]);
-                    s_row[i] = s_new;
-                    dot_q_part = fwe_fma_f32(s_new, q_r[r], dot_q_part);
-                }
-            }
-            const float dot_q = fwe_warp_reduce_sum_xor_f32(dot_q_part);
-            const float o_j = fwe_ieee_mul_f32(dot_q, q_scale);
-            if (lane == jl) {
-                o_r[rc] = o_j;
-                o_sq = fwe_fma_f32(o_j, o_j, o_sq);
-            }
+        const u32 j = rc * FWE_WARP + lane;
+        if (j < head_dim) {
+            const float oj = sm_o[j];
+            o_r[rc] = oj;
+            o_sq = fwe_fma_f32(oj, oj, o_sq);
+        } else {
+            o_r[rc] = 0.0f;
         }
     }
 
@@ -204,12 +190,14 @@ __device__ __forceinline__ void glm_kda_head_token_step(
     const float mean = fwe_ieee_mul_f32(o_sum_sq, inv_d);
     const float inv_rms = fwe_ieee_rsqrt_f32(fwe_ieee_add_f32(mean, rms_eps));
 
+    const u32 head_base = head * head_dim;
     #pragma unroll
     for (u32 r = 0u; r < CHUNKS; ++r) {
         const u32 i = r * FWE_WARP + lane;
         if (i < head_dim) {
             const u32 c = head_base + i;
-            const float normed = fwe_ieee_mul_f32(fwe_ieee_mul_f32(o_r[r], inv_rms), norm_w[i]);
+            const float normed =
+                fwe_ieee_mul_f32(fwe_ieee_mul_f32(o_r[r], inv_rms), norm_w[i]);
             const float sig_z = glm_kda_sigmoid(out_gate_tok[c]);
             gated_out_tok[c] = fwe_ieee_mul_f32(normed, sig_z);
         }
@@ -217,7 +205,138 @@ __device__ __forceinline__ void glm_kda_head_token_step(
 }
 
 template <u32 CHUNKS>
-__device__ __forceinline__ void glm_kda_head_prefill_loop(
+__device__ __forceinline__ void glm_kda_head_token_step_cta(
+    float* __restrict__ conv_slot,
+    float* __restrict__ state_head,
+    const float* __restrict__ q_proj_tok,
+    const float* __restrict__ k_proj_tok,
+    const float* __restrict__ v_proj_tok,
+    const float* __restrict__ f_proj_tok,
+    const float* __restrict__ beta_proj_tok,
+    const float* __restrict__ out_gate_tok,
+    const float* __restrict__ q_conv_w,
+    const float* __restrict__ k_conv_w,
+    const float* __restrict__ v_conv_w,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ norm_w,
+    float* __restrict__ gated_out_tok,
+    u32 head,
+    u32 head_dim,
+    u32 inner,
+    float gate_bound,
+    float rms_eps,
+    u32 lane,
+    u32 warp,
+    u32 n_warps,
+    float* sm_q,
+    float* sm_k,
+    float* sm_v,
+    float* sm_decay,
+    float* sm_o,
+    float* sm_scalars
+) {
+    if (warp == 0u) {
+        glm_kda_warp0_prep<CHUNKS>(
+            conv_slot,
+            q_proj_tok,
+            k_proj_tok,
+            v_proj_tok,
+            f_proj_tok,
+            beta_proj_tok,
+            q_conv_w,
+            k_conv_w,
+            v_conv_w,
+            dt_bias,
+            ssm_a,
+            head,
+            head_dim,
+            inner,
+            gate_bound,
+            lane,
+            sm_q,
+            sm_k,
+            sm_v,
+            sm_decay,
+            sm_scalars
+        );
+    }
+    __syncthreads();
+
+    const float beta_h = sm_scalars[0];
+    const float q_scale = sm_scalars[1];
+    float q_r[CHUNKS];
+    float k_r[CHUNKS];
+    float decay_r[CHUNKS];
+    #pragma unroll
+    for (u32 r = 0u; r < CHUNKS; ++r) {
+        const u32 i = r * FWE_WARP + lane;
+        if (i < head_dim) {
+            q_r[r] = sm_q[i];
+            k_r[r] = sm_k[i];
+            decay_r[r] = sm_decay[i];
+        } else {
+            q_r[r] = 0.0f;
+            k_r[r] = 0.0f;
+            decay_r[r] = 0.0f;
+        }
+    }
+
+    // 4. Value-channel major recurrent delta rule: S[j][0..head_dim] split across all warps.
+    for (u32 j = warp; j < head_dim; j += n_warps) {
+        const float v_j = sm_v[j];
+        float* s_row = state_head + (u64)j * (u64)head_dim;
+
+        float s_tmp[CHUNKS];
+        float dot_k_part = 0.0f;
+        #pragma unroll
+        for (u32 r = 0u; r < CHUNKS; ++r) {
+            const u32 i = r * FWE_WARP + lane;
+            if (i < head_dim) {
+                const float s_val = fwe_ieee_mul_f32(s_row[i], decay_r[r]);
+                s_tmp[r] = s_val;
+                dot_k_part = fwe_fma_f32(s_val, k_r[r], dot_k_part);
+            } else {
+                s_tmp[r] = 0.0f;
+            }
+        }
+        const float dot_k = fwe_warp_reduce_sum_xor_f32(dot_k_part);
+        const float delta_j = fwe_ieee_mul_f32(fwe_ieee_sub_f32(v_j, dot_k), beta_h);
+
+        float dot_q_part = 0.0f;
+        #pragma unroll
+        for (u32 r = 0u; r < CHUNKS; ++r) {
+            const u32 i = r * FWE_WARP + lane;
+            if (i < head_dim) {
+                const float s_new = fwe_fma_f32(k_r[r], delta_j, s_tmp[r]);
+                s_row[i] = s_new;
+                dot_q_part = fwe_fma_f32(s_new, q_r[r], dot_q_part);
+            }
+        }
+        const float dot_q = fwe_warp_reduce_sum_xor_f32(dot_q_part);
+        const float o_j = fwe_ieee_mul_f32(dot_q, q_scale);
+        if (lane == 0u) {
+            sm_o[j] = o_j;
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0u) {
+        glm_kda_warp0_out<CHUNKS>(
+            out_gate_tok,
+            norm_w,
+            gated_out_tok,
+            head,
+            head_dim,
+            rms_eps,
+            lane,
+            sm_o
+        );
+    }
+}
+
+template <u32 CHUNKS>
+__device__ __forceinline__ void glm_kda_head_prefill_loop_cta(
     float* __restrict__ conv_slot,
     float* __restrict__ state_head,
     const float* __restrict__ q_proj,
@@ -240,12 +359,236 @@ __device__ __forceinline__ void glm_kda_head_prefill_loop(
     u32 n_tokens,
     float gate_bound,
     float rms_eps,
-    u32 lane
+    u32 lane,
+    u32 warp,
+    u32 n_warps,
+    float* sm_q,
+    float* sm_k,
+    float* sm_v,
+    float* sm_decay,
+    float* sm_o,
+    float* sm_scalars,
+    float* sm_s_hi
 ) {
+    if constexpr (CHUNKS <= 4u) {
+        const u32 rows_per_warp = (head_dim + n_warps - 1u) / n_warps;
+        if (rows_per_warp <= (GLM_KDA_REG_MAX_ROWS + GLM_KDA_SMEM_MAX_ROWS)) {
+            float s_reg[GLM_KDA_REG_MAX_ROWS][CHUNKS];
+            #pragma unroll
+            for (u32 r_slot = 0u; r_slot < GLM_KDA_REG_MAX_ROWS; ++r_slot) {
+                const u32 j = warp + r_slot * n_warps;
+                if (j < head_dim) {
+                    const float* s_row = state_head + (u64)j * (u64)head_dim;
+                    #pragma unroll
+                    for (u32 r = 0u; r < CHUNKS; ++r) {
+                        const u32 i = r * FWE_WARP + lane;
+                        s_reg[r_slot][r] = (i < head_dim) ? s_row[i] : 0.0f;
+                    }
+                } else {
+                    #pragma unroll
+                    for (u32 r = 0u; r < CHUNKS; ++r) {
+                        s_reg[r_slot][r] = 0.0f;
+                    }
+                }
+            }
+            for (u32 hi_slot = 0u; hi_slot < GLM_KDA_SMEM_MAX_ROWS; ++hi_slot) {
+                const u32 j = warp + (GLM_KDA_REG_MAX_ROWS + hi_slot) * n_warps;
+                if (j >= head_dim) break;
+                const float* s_row = state_head + (u64)j * (u64)head_dim;
+                float* sm_row = sm_s_hi + (hi_slot * n_warps + warp) * GLM_KDA_ONCHIP_MAX_DIM;
+                #pragma unroll
+                for (u32 r = 0u; r < CHUNKS; ++r) {
+                    const u32 i = r * FWE_WARP + lane;
+                    if (i < head_dim) {
+                        sm_row[i] = s_row[i];
+                    }
+                }
+            }
+
+            for (u32 tok = 0u; tok < n_tokens; ++tok) {
+                const u64 tok_inner_off = (u64)tok * (u64)inner;
+                const u64 tok_heads_off = (u64)tok * (u64)heads;
+                if (warp == 0u) {
+                    glm_kda_warp0_prep<CHUNKS>(
+                        conv_slot,
+                        q_proj + tok_inner_off,
+                        k_proj + tok_inner_off,
+                        v_proj + tok_inner_off,
+                        f_proj + tok_inner_off,
+                        beta_proj + tok_heads_off,
+                        q_conv_w,
+                        k_conv_w,
+                        v_conv_w,
+                        dt_bias,
+                        ssm_a,
+                        head,
+                        head_dim,
+                        inner,
+                        gate_bound,
+                        lane,
+                        sm_q,
+                        sm_k,
+                        sm_v,
+                        sm_decay,
+                        sm_scalars
+                    );
+                }
+                __syncthreads();
+
+                const float beta_h = sm_scalars[0];
+                const float q_scale = sm_scalars[1];
+                float q_r[CHUNKS];
+                float k_r[CHUNKS];
+                float decay_r[CHUNKS];
+                #pragma unroll
+                for (u32 r = 0u; r < CHUNKS; ++r) {
+                    const u32 i = r * FWE_WARP + lane;
+                    if (i < head_dim) {
+                        q_r[r] = sm_q[i];
+                        k_r[r] = sm_k[i];
+                        decay_r[r] = sm_decay[i];
+                    } else {
+                        q_r[r] = 0.0f;
+                        k_r[r] = 0.0f;
+                        decay_r[r] = 0.0f;
+                    }
+                }
+
+                #pragma unroll
+                for (u32 r_slot = 0u; r_slot < GLM_KDA_REG_MAX_ROWS; ++r_slot) {
+                    const u32 j = warp + r_slot * n_warps;
+                    if (j >= head_dim) break;
+                    const float v_j = sm_v[j];
+
+                    float s_tmp[CHUNKS];
+                    float dot_k_part = 0.0f;
+                    #pragma unroll
+                    for (u32 r = 0u; r < CHUNKS; ++r) {
+                        const u32 i = r * FWE_WARP + lane;
+                        if (i < head_dim) {
+                            const float s_val = fwe_ieee_mul_f32(s_reg[r_slot][r], decay_r[r]);
+                            s_tmp[r] = s_val;
+                            dot_k_part = fwe_fma_f32(s_val, k_r[r], dot_k_part);
+                        } else {
+                            s_tmp[r] = 0.0f;
+                        }
+                    }
+                    const float dot_k = fwe_warp_reduce_sum_xor_f32(dot_k_part);
+                    const float delta_j =
+                        fwe_ieee_mul_f32(fwe_ieee_sub_f32(v_j, dot_k), beta_h);
+
+                    float dot_q_part = 0.0f;
+                    #pragma unroll
+                    for (u32 r = 0u; r < CHUNKS; ++r) {
+                        const u32 i = r * FWE_WARP + lane;
+                        if (i < head_dim) {
+                            const float s_new = fwe_fma_f32(k_r[r], delta_j, s_tmp[r]);
+                            s_reg[r_slot][r] = s_new;
+                            dot_q_part = fwe_fma_f32(s_new, q_r[r], dot_q_part);
+                        }
+                    }
+                    const float dot_q = fwe_warp_reduce_sum_xor_f32(dot_q_part);
+                    const float o_j = fwe_ieee_mul_f32(dot_q, q_scale);
+                    if (lane == 0u) {
+                        sm_o[j] = o_j;
+                    }
+                }
+
+                for (u32 hi_slot = 0u; hi_slot < GLM_KDA_SMEM_MAX_ROWS; ++hi_slot) {
+                    const u32 j = warp + (GLM_KDA_REG_MAX_ROWS + hi_slot) * n_warps;
+                    if (j >= head_dim) break;
+                    const float v_j = sm_v[j];
+                    float* sm_row = sm_s_hi + (hi_slot * n_warps + warp) * GLM_KDA_ONCHIP_MAX_DIM;
+
+                    float s_tmp[CHUNKS];
+                    float dot_k_part = 0.0f;
+                    #pragma unroll
+                    for (u32 r = 0u; r < CHUNKS; ++r) {
+                        const u32 i = r * FWE_WARP + lane;
+                        if (i < head_dim) {
+                            const float s_val = fwe_ieee_mul_f32(sm_row[i], decay_r[r]);
+                            s_tmp[r] = s_val;
+                            dot_k_part = fwe_fma_f32(s_val, k_r[r], dot_k_part);
+                        } else {
+                            s_tmp[r] = 0.0f;
+                        }
+                    }
+                    const float dot_k = fwe_warp_reduce_sum_xor_f32(dot_k_part);
+                    const float delta_j =
+                        fwe_ieee_mul_f32(fwe_ieee_sub_f32(v_j, dot_k), beta_h);
+
+                    float dot_q_part = 0.0f;
+                    #pragma unroll
+                    for (u32 r = 0u; r < CHUNKS; ++r) {
+                        const u32 i = r * FWE_WARP + lane;
+                        if (i < head_dim) {
+                            const float s_new = fwe_fma_f32(k_r[r], delta_j, s_tmp[r]);
+                            sm_row[i] = s_new;
+                            dot_q_part = fwe_fma_f32(s_new, q_r[r], dot_q_part);
+                        }
+                    }
+                    const float dot_q = fwe_warp_reduce_sum_xor_f32(dot_q_part);
+                    const float o_j = fwe_ieee_mul_f32(dot_q, q_scale);
+                    if (lane == 0u) {
+                        sm_o[j] = o_j;
+                    }
+                }
+                __syncthreads();
+
+                if (warp == 0u) {
+                    glm_kda_warp0_out<CHUNKS>(
+                        out_gate_proj + tok_inner_off,
+                        norm_w,
+                        gated_out + tok_inner_off,
+                        head,
+                        head_dim,
+                        rms_eps,
+                        lane,
+                        sm_o
+                    );
+                }
+                if (tok + 1u < n_tokens) {
+                    __syncthreads();
+                }
+            }
+
+            if (n_tokens > 0u) {
+                #pragma unroll
+                for (u32 r_slot = 0u; r_slot < GLM_KDA_REG_MAX_ROWS; ++r_slot) {
+                    const u32 j = warp + r_slot * n_warps;
+                    if (j >= head_dim) break;
+                    float* s_row = state_head + (u64)j * (u64)head_dim;
+                    #pragma unroll
+                    for (u32 r = 0u; r < CHUNKS; ++r) {
+                        const u32 i = r * FWE_WARP + lane;
+                        if (i < head_dim) {
+                            s_row[i] = s_reg[r_slot][r];
+                        }
+                    }
+                }
+                for (u32 hi_slot = 0u; hi_slot < GLM_KDA_SMEM_MAX_ROWS; ++hi_slot) {
+                    const u32 j = warp + (GLM_KDA_REG_MAX_ROWS + hi_slot) * n_warps;
+                    if (j >= head_dim) break;
+                    float* s_row = state_head + (u64)j * (u64)head_dim;
+                    const float* sm_row =
+                        sm_s_hi + (hi_slot * n_warps + warp) * GLM_KDA_ONCHIP_MAX_DIM;
+                    #pragma unroll
+                    for (u32 r = 0u; r < CHUNKS; ++r) {
+                        const u32 i = r * FWE_WARP + lane;
+                        if (i < head_dim) {
+                            s_row[i] = sm_row[i];
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     for (u32 tok = 0u; tok < n_tokens; ++tok) {
         const u64 tok_inner_off = (u64)tok * (u64)inner;
         const u64 tok_heads_off = (u64)tok * (u64)heads;
-        glm_kda_head_token_step<CHUNKS>(
+        glm_kda_head_token_step_cta<CHUNKS>(
             conv_slot,
             state_head,
             q_proj + tok_inner_off,
@@ -266,8 +609,19 @@ __device__ __forceinline__ void glm_kda_head_prefill_loop(
             inner,
             gate_bound,
             rms_eps,
-            lane
+            lane,
+            warp,
+            n_warps,
+            sm_q,
+            sm_k,
+            sm_v,
+            sm_decay,
+            sm_o,
+            sm_scalars
         );
+        if (tok + 1u < n_tokens) {
+            __syncthreads();
+        }
     }
 }
 
@@ -286,12 +640,14 @@ __device__ __forceinline__ void glm_kda_head_prefill_loop(
 
 // Batched multi-sequence single-token decode (`ColumnPlan`).
 //
-// Launch: block=(32, warps_per_block, 1), grid=(ceil(k_cols * heads / warps_per_block), 1, 1).
-// Each warp owns one `(col, head)` pair and updates state slot `slot = slot_ids[col]` in
-// `conv_arena` (`[n_slots][3][inner][3]`) and `state_arena` (`[n_slots][heads][head_dim][head_dim]`).
+// Launch: block=(32, warps_per_block, 1) (`1 <= warps_per_block <= 8`, e.g. 8),
+//         grid=(k_cols * heads, 1, 1).
+// Each CTA owns one `(col, head)` pair (`work_id = blockIdx.x`) and updates state slot
+// `slot = slot_ids[col]` in `conv_arena` (`[n_slots][3][inner][3]`) and `state_arena`
+// (`[n_slots][heads][head_dim][head_dim]`).
 // Precondition (host-enforced): `slot_ids[0..k_cols]` must be pairwise distinct and strictly
-// `< n_slots` so concurrent warps never race on the same slot state.
-extern "C" __global__ void fwe_glm_kda_step_batch(
+// `< n_slots` so concurrent CTAs never race on the same slot state.
+extern "C" __global__ __launch_bounds__(256) void fwe_glm_kda_step_batch(
     float* __restrict__ conv_arena,
     float* __restrict__ state_arena,
     const u32* __restrict__ slot_ids,
@@ -314,12 +670,25 @@ extern "C" __global__ void fwe_glm_kda_step_batch(
     float gate_bound,
     float rms_eps
 ) {
+    if (blockDim.x != FWE_WARP || blockDim.y == 0u || blockDim.y > GLM_KDA_MAX_WARPS || blockDim.z != 1u) {
+        return;
+    }
     const u32 lane = threadIdx.x;
-    const u32 work_id = blockIdx.x * blockDim.y + threadIdx.y;
+    const u32 warp = threadIdx.y;
+    const u32 n_warps = blockDim.y;
+    const u32 work_id = blockIdx.x;
     const u64 total_work = (u64)k_cols * (u64)heads;
     if ((u64)work_id >= total_work || heads == 0u || head_dim == 0u || head_dim > GLM_KDA_MAX_HEAD_DIM) {
         return;
     }
+
+    __shared__ float sm_q[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_k[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_v[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_decay[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_o[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_scalars[2];
+
     const u32 col = work_id / heads;
     const u32 head = work_id - col * heads;
     const u32 slot = slot_ids[col];
@@ -338,7 +707,7 @@ extern "C" __global__ void fwe_glm_kda_step_batch(
 
     GLM_KDA_DISPATCH_CHUNKS(
         head_dim,
-        glm_kda_head_token_step,
+        glm_kda_head_token_step_cta,
         conv_slot,
         state_head,
         q_proj + tok_inner_off,
@@ -359,17 +728,26 @@ extern "C" __global__ void fwe_glm_kda_step_batch(
         inner,
         gate_bound,
         rms_eps,
-        lane
+        lane,
+        warp,
+        n_warps,
+        sm_q,
+        sm_k,
+        sm_v,
+        sm_decay,
+        sm_o,
+        sm_scalars
     );
 }
 
 // Multi-token sequence prefill on one sequence slot (`slot_id`).
 //
-// Launch: block=(32, warps_per_block, 1), grid=(ceil(heads / warps_per_block), 1, 1).
-// Each warp owns one `head` of `slot_id`, advancing its convolution windows and recurrent state
-// `S` sequentially across `t = 0..n_tokens` through the exact same per-token path as
-// `fwe_glm_kda_step_batch`.
-extern "C" __global__ void fwe_glm_kda_prefill_seq(
+// Launch: block=(32, warps_per_block, 1) (`1 <= warps_per_block <= 8`, e.g. 8 for on-chip
+//         register + shared-memory `head_dim = 128` state), grid=(heads, 1, 1).
+// Each CTA owns one `head` of `slot_id` (`head = blockIdx.x`), advancing its convolution windows
+// and recurrent state `S` sequentially across `t = 0..n_tokens` through the exact same arithmetic
+// order as `fwe_glm_kda_step_batch`.
+extern "C" __global__ __launch_bounds__(256) void fwe_glm_kda_prefill_seq(
     float* __restrict__ conv_arena,
     float* __restrict__ state_arena,
     u32 slot_id,
@@ -392,11 +770,25 @@ extern "C" __global__ void fwe_glm_kda_prefill_seq(
     float gate_bound,
     float rms_eps
 ) {
+    if (blockDim.x != FWE_WARP || blockDim.y == 0u || blockDim.y > GLM_KDA_MAX_WARPS || blockDim.z != 1u) {
+        return;
+    }
     const u32 lane = threadIdx.x;
-    const u32 head = blockIdx.x * blockDim.y + threadIdx.y;
+    const u32 warp = threadIdx.y;
+    const u32 n_warps = blockDim.y;
+    const u32 head = blockIdx.x;
     if (head >= heads || n_tokens == 0u || head_dim == 0u || head_dim > GLM_KDA_MAX_HEAD_DIM) {
         return;
     }
+
+    __shared__ float sm_s_hi[GLM_KDA_SMEM_MAX_ROWS * GLM_KDA_MAX_WARPS * GLM_KDA_ONCHIP_MAX_DIM];
+    __shared__ float sm_q[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_k[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_v[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_decay[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_o[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_scalars[2];
+
     const u32 inner = heads * head_dim;
     const u64 conv_slot_stride = 3ull * (u64)inner * (u64)GLM_KDA_CONV_HISTORY;
     const u64 head_state_stride = (u64)head_dim * (u64)head_dim;
@@ -408,7 +800,7 @@ extern "C" __global__ void fwe_glm_kda_prefill_seq(
 
     GLM_KDA_DISPATCH_CHUNKS(
         head_dim,
-        glm_kda_head_prefill_loop,
+        glm_kda_head_prefill_loop_cta,
         conv_slot,
         state_head,
         q_proj,
@@ -431,6 +823,15 @@ extern "C" __global__ void fwe_glm_kda_prefill_seq(
         n_tokens,
         gate_bound,
         rms_eps,
-        lane
+        lane,
+        warp,
+        n_warps,
+        sm_q,
+        sm_k,
+        sm_v,
+        sm_decay,
+        sm_o,
+        sm_scalars,
+        sm_s_hi
     );
 }

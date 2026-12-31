@@ -2477,7 +2477,7 @@ impl StepContext<'_> {
             if self.cancel.load(Ordering::Acquire) {
                 return Err("request cancelled during prefill".to_owned());
             }
-            let chunk_len = (suffix_len - idx).min(MAX_BATCH_COLUMNS);
+            let chunk_len = (suffix_len - idx).min(engine.max_prefill_columns().max(1));
             let chunk_start_pos = cache_n + idx;
             let chunk = &generation.prompt_tokens[chunk_start_pos..chunk_start_pos + chunk_len];
             let is_last_chunk = idx + chunk_len == suffix_len;
