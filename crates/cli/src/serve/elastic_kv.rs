@@ -361,8 +361,15 @@ mod tests {
         assert_eq!(
             admission_cells(10, None, &p, 4096),
             11 + 256,
-            "within the floor the generation reserve is added and capped at it"
+            "within the floor a modest generation reserve is added"
         );
+        p.gen_reserve = 2048;
+        assert_eq!(
+            admission_cells(10, None, &p, 4096),
+            1024,
+            "within the floor a large generation reserve caps at floor_cells, not slot_n_ctx"
+        );
+        p.gen_reserve = 256;
         assert_eq!(
             admission_cells(2000, Some(500), &p, 4096),
             2001 + 500,
@@ -450,9 +457,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let mut p = policy(true, true);
         p.floor_bytes = 1024;
-        let avail = Mutex::new(Some(2048_u64));
+        // target_cells(512, 0, 1000) = 768 cells -> grow = 768 * 8 = 6144 B;
+        // required = 6144 + 1024 = 7168 B. Pick `avail = 6656` strictly between `grow`
+        // and `grow + floor_bytes` so ignoring `floor_bytes` wrongly permits the growth.
+        let avail = Mutex::new(Some(6656_u64));
         let _committed = Mutex::new(0_usize);
-        // grow = 512 cells * 8 B = 4096; required = 4096 + 1024 = 5120 > 2048.
         let err = check_and_commit(
             GrowthCheck {
                 policy: &p,
@@ -530,9 +539,11 @@ mod tests {
         p.floor_cells = 512;
         p.floor_bytes = 1024;
         p.margin = 0;
-        let avail = Mutex::new(Some(4096_u64));
-        // Burst to 1024 cells = 8192 B growth. Other slot's deficit: (512 - 0) * 8 = 4096 B.
-        // required = 8192 + 4096 + 1024 = 13312 > 4096 -> refused.
+        // target_cells(1024, 0, 4096) = 1280 cells -> grow = 1280 * 8 = 10240 B.
+        // Without `other_floor_deficit_bytes` (4096 B), `grow + floor_bytes = 11264 B`;
+        // with it, `required = 15360 B`. Pick `avail = 13312` strictly in between so
+        // zeroing `other_floor_deficit_bytes` wrongly permits the burst.
+        let avail = Mutex::new(Some(13312_u64));
         let err = check_and_commit(
             GrowthCheck {
                 policy: &p,

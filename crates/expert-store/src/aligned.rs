@@ -125,7 +125,7 @@ impl AlignedBytes {
 /// Maps `map_len` bytes (a multiple of `page`) at an address that is a multiple of `alignment`.
 /// Up to the page size the mapping is aligned by itself; beyond it the mapping over-reserves
 /// and the edges are released.
-pub(crate) fn map_anonymous(
+fn map_anonymous(
     map_len: usize,
     alignment: usize,
     page: usize,

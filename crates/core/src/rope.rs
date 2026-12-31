@@ -8,7 +8,7 @@ use crate::config::RopeSpec;
 ///
 /// For pure text decoding all three axes hold the same token position.
 ///
-/// The representation is pinned (`#[repr(C)]`, three little-endian `u32`s) so an
+/// The representation is pinned (`#[repr(C)]`, three native-endian `u32`s) so an
 /// all-zero byte pattern is exactly [`Self::text(0)`][Self::text]: elastic storage
 /// backed by uncommitted zero pages reads as valid `text(0)` positions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

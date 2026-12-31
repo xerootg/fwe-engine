@@ -16,18 +16,17 @@ use fwe_core::rope::MropePosition;
 
 use crate::aligned::page_size;
 
-/// The slice [`VirtualElasticAllocator`] hands out on Unix: `capacity` elements of
-/// address space reserved as one anonymous mapping with no access rights, so a large
-/// reservation costs no resident memory. [`ElasticSlice::commit_to`] makes pages
-/// readable/writable (and faults them in), [`ElasticSlice::shrink_to`] drops their
-/// contents (`MADV_DONTNEED`) and takes the rights back.
+/// The slice [`VirtualElasticAllocator`] hands out: `capacity` elements of address space
+/// reserved as one anonymous mapping with no access rights, so a large reservation costs
+/// no resident memory. [`ElasticSlice::commit_to`] makes pages readable/writable (and
+/// faults them in), [`ElasticSlice::shrink_to`] drops their contents (`MADV_DONTNEED`)
+/// and takes the rights back.
 ///
 /// The base address never moves and every element index below `capacity` is stable for
 /// the slice's lifetime. Pages the kernel has not committed read as zero once committed
 /// (anonymous memory), which is exactly `T::default()` for every element type this
 /// workspace stores (`u8`, `u16`, `f32`, `bool`, and the `#[repr(C)]` all-zero
 /// `MropePosition::text(0)`).
-#[cfg(unix)]
 pub struct VirtualElasticSlice<T: Copy + Default + 'static> {
     /// The reservation's base. Never moves; null (dangling) only when `map_len == 0`.
     ptr: NonNull<T>,
@@ -43,7 +42,6 @@ pub struct VirtualElasticSlice<T: Copy + Default + 'static> {
     committed_len: usize,
 }
 
-#[cfg(unix)]
 impl<T: Copy + Default + 'static> core::fmt::Debug for VirtualElasticSlice<T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("VirtualElasticSlice")
@@ -55,8 +53,7 @@ impl<T: Copy + Default + 'static> core::fmt::Debug for VirtualElasticSlice<T> {
     }
 }
 
-#[cfg(unix)]
-impl<T: Copy + Default + 'static> VirtualElasticSlice<T> {
+impl<T: Copy + Default + Send + Sync + 'static> VirtualElasticSlice<T> {
     /// Reserves `capacity` elements of anonymous address space without committing any
     /// page (unless `initial_committed > 0`), then commits `initial_committed`.
     fn reserve(capacity: usize, initial_committed: usize) -> Result<Self, ElasticAllocError> {
@@ -100,10 +97,7 @@ impl<T: Copy + Default + 'static> VirtualElasticSlice<T> {
         page: usize,
     ) -> Result<(NonNull<T>, usize), ElasticAllocError> {
         debug_assert!(core::mem::align_of::<T>() <= page);
-        #[cfg(target_os = "linux")]
         let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
-        #[cfg(not(target_os = "linux"))]
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
         // SAFETY: a null address with these flags only reserves private anonymous memory,
         // of the non-zero page-multiple length `map_len`.
         let raw = unsafe { libc::mmap(ptr::null_mut(), map_len, libc::PROT_NONE, flags, -1, 0) };
@@ -147,15 +141,14 @@ impl<T: Copy + Default + 'static> VirtualElasticSlice<T> {
 }
 
 // SAFETY: the mapping is owned by this value alone and carries no references; access goes
-// through the shared and mutable slice traits, which borrow the value the usual way.
-#[cfg(unix)]
-unsafe impl<T: Copy + Default + 'static> Send for VirtualElasticSlice<T> {}
-// SAFETY: as for `Send`: the raw range is only ever reached through a borrow of the value.
-#[cfg(unix)]
-unsafe impl<T: Copy + Default + 'static> Sync for VirtualElasticSlice<T> {}
+// through the shared and mutable slice traits, which borrow the value the usual way, and
+// `T: Send` permits transferring the owned elements across threads.
+unsafe impl<T: Copy + Default + Send + 'static> Send for VirtualElasticSlice<T> {}
+// SAFETY: as for `Send`: shared references only hand out `&[T]`, which is sound when
+// `T: Sync`.
+unsafe impl<T: Copy + Default + Sync + 'static> Sync for VirtualElasticSlice<T> {}
 
-#[cfg(unix)]
-impl<T: Copy + Default + 'static> ElasticSlice<T> for VirtualElasticSlice<T> {
+impl<T: Copy + Default + Send + Sync + 'static> ElasticSlice<T> for VirtualElasticSlice<T> {
     fn capacity(&self) -> usize {
         self.capacity
     }
@@ -250,6 +243,8 @@ impl<T: Copy + Default + 'static> ElasticSlice<T> for VirtualElasticSlice<T> {
             Self::checked_next_multiple(keep_bytes, self.page)?.min(self.committed_page_bytes);
         // Zero the sub-page tail first, while its pages are still writable: the released
         // whole pages return as zero from the kernel, this tail must be zeroed by hand.
+        // (`OutOfRange` above returned without mutating; if `madvise` or `mprotect` below
+        // fails, only bytes above `keep_elems` have been zeroed.)
         if keep_bytes < keep_page_bytes {
             // SAFETY: the tail lies inside the currently committed writable pages.
             unsafe { self.zero_tail(keep_bytes, keep_page_bytes - keep_bytes) };
@@ -302,7 +297,6 @@ impl<T: Copy + Default + 'static> ElasticSlice<T> for VirtualElasticSlice<T> {
     }
 }
 
-#[cfg(unix)]
 impl<T: Copy + Default + 'static> Drop for VirtualElasticSlice<T> {
     fn drop(&mut self) {
         if self.map_len != 0 {
@@ -312,56 +306,10 @@ impl<T: Copy + Default + 'static> Drop for VirtualElasticSlice<T> {
     }
 }
 
-/// Reserves virtual address space and commits physical pages on demand
-/// (Unix), falling back to the portable [`fwe_core::elastic::ElasticHeapAllocator`]
-/// elsewhere.
+/// Reserves virtual address space and commits physical pages on demand.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VirtualElasticAllocator;
 
-#[cfg(not(unix))]
-impl fwe_core::elastic::ElasticAllocator for VirtualElasticAllocator {
-    fn alloc_u8(
-        &self,
-        capacity: usize,
-        initial_committed: usize,
-    ) -> Result<Box<dyn ElasticSlice<u8>>, ElasticAllocError> {
-        fwe_core::elastic::ElasticHeapAllocator.alloc_u8(capacity, initial_committed)
-    }
-
-    fn alloc_u16(
-        &self,
-        capacity: usize,
-        initial_committed: usize,
-    ) -> Result<Box<dyn ElasticSlice<u16>>, ElasticAllocError> {
-        fwe_core::elastic::ElasticHeapAllocator.alloc_u16(capacity, initial_committed)
-    }
-
-    fn alloc_f32(
-        &self,
-        capacity: usize,
-        initial_committed: usize,
-    ) -> Result<Box<dyn ElasticSlice<f32>>, ElasticAllocError> {
-        fwe_core::elastic::ElasticHeapAllocator.alloc_f32(capacity, initial_committed)
-    }
-
-    fn alloc_bool(
-        &self,
-        capacity: usize,
-        initial_committed: usize,
-    ) -> Result<Box<dyn ElasticSlice<bool>>, ElasticAllocError> {
-        fwe_core::elastic::ElasticHeapAllocator.alloc_bool(capacity, initial_committed)
-    }
-
-    fn alloc_mrope(
-        &self,
-        capacity: usize,
-        initial_committed: usize,
-    ) -> Result<Box<dyn ElasticSlice<MropePosition>>, ElasticAllocError> {
-        fwe_core::elastic::ElasticHeapAllocator.alloc_mrope(capacity, initial_committed)
-    }
-}
-
-#[cfg(unix)]
 impl fwe_core::elastic::ElasticAllocator for VirtualElasticAllocator {
     fn alloc_u8(
         &self,
@@ -436,50 +384,40 @@ pub fn parse_proc_mem_available_bytes(meminfo: &str) -> Option<u64> {
 
 /// The host's `MemAvailable` in bytes: reads at most the first 4096 bytes of
 /// `/proc/meminfo` into a stack buffer (the field sits near the top of the file) and
-/// parses it. `None` off Linux or on any read failure.
+/// parses it. `None` on any read or parse failure.
 pub fn host_mem_available_bytes() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut buf = [0_u8; 4096];
-        let mut file = std::fs::File::open("/proc/meminfo").ok()?;
-        let mut filled = 0_usize;
-        while filled < buf.len() {
-            let read = file.read(&mut buf[filled..]).ok()?;
-            if read == 0 {
-                break;
-            }
-            filled += read;
+    let mut buf = [0_u8; 4096];
+    let mut file = std::fs::File::open("/proc/meminfo").ok()?;
+    let mut filled = 0_usize;
+    while filled < buf.len() {
+        let read = file.read(&mut buf[filled..]).ok()?;
+        if read == 0 {
+            break;
         }
-        let text = core::str::from_utf8(&buf[..filled]).ok()?;
-        parse_proc_mem_available_bytes(text)
+        filled += read;
     }
-    #[cfg(not(target_os = "linux"))]
-    None
+    let text = core::str::from_utf8(&buf[..filled]).ok()?;
+    parse_proc_mem_available_bytes(text)
 }
 
 /// The calling process's resident set size in bytes: the second field of
-/// `/proc/self/statm` (resident pages) times the page size. `None` off Linux or on any
-/// read or parse failure.
+/// `/proc/self/statm` (resident pages) times the page size. `None` on any read or parse
+/// failure.
 pub fn process_rss_bytes() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut buf = [0_u8; 256];
-        let mut file = std::fs::File::open("/proc/self/statm").ok()?;
-        let mut filled = 0_usize;
-        while filled < buf.len() {
-            let read = file.read(&mut buf[filled..]).ok()?;
-            if read == 0 {
-                break;
-            }
-            filled += read;
+    let mut buf = [0_u8; 256];
+    let mut file = std::fs::File::open("/proc/self/statm").ok()?;
+    let mut filled = 0_usize;
+    while filled < buf.len() {
+        let read = file.read(&mut buf[filled..]).ok()?;
+        if read == 0 {
+            break;
         }
-        let text = core::str::from_utf8(&buf[..filled]).ok()?;
-        let resident_pages: u64 = text.split_whitespace().nth(1)?.parse().ok()?;
-        let page = u64::try_from(page_size().ok()?.bytes()).ok()?;
-        resident_pages.checked_mul(page)
+        filled += read;
     }
-    #[cfg(not(target_os = "linux"))]
-    None
+    let text = core::str::from_utf8(&buf[..filled]).ok()?;
+    let resident_pages: u64 = text.split_whitespace().nth(1)?.parse().ok()?;
+    let page = u64::try_from(page_size().ok()?.bytes()).ok()?;
+    resident_pages.checked_mul(page)
 }
 
 #[cfg(test)]
@@ -516,7 +454,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn reservation_costs_no_resident_memory_until_committed() -> R {
         // Sibling tests in this binary share the process's resident set, so every
@@ -569,14 +506,23 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn recommitted_pages_read_zero_and_keep_the_base_address() -> R {
         let mut slice = VirtualElasticAllocator.alloc_u16(1 << 20, 0)?;
         slice.commit_to(4096)?;
+        for i in 0..32 {
+            slice.as_mut_slice()[i] = u16::try_from(0x100 + i)?;
+        }
         slice.as_mut_slice()[100] = 0xBEEF;
         let base = slice.as_slice().as_ptr();
         slice.shrink_to(16)?;
+        let mut cloned = slice.clone_box()?;
+        assert_eq!(cloned.capacity(), 1 << 20);
+        assert_eq!(cloned.committed_len(), 16);
+        assert_eq!(cloned.as_slice()[15], 0x10F);
+        cloned.as_mut_slice()[0] = 0x7777;
+        assert_eq!(slice.as_slice()[0], 0x100, "clone_box must deep-copy");
+
         slice.commit_to(4096)?;
         assert_eq!(slice.as_slice().as_ptr(), base);
         assert_eq!(
@@ -584,15 +530,21 @@ mod tests {
             0,
             "re-committed page comes back zero"
         );
+        for i in 0..16 {
+            assert_eq!(
+                slice.as_slice()[i],
+                u16::try_from(0x100 + i)?,
+                "retained prefix [..16] stays intact"
+            );
+        }
         assert_eq!(
-            slice.as_slice()[..16],
+            slice.as_slice()[16..32],
             [0_u16; 16],
-            "retained tail is zeroed"
+            "shrunk sub-page tail [16..32] is zeroed on re-commit"
         );
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn sub_page_tail_zeroes_on_shrink_and_recommit() -> R {
         let page = page_size()?.bytes();
@@ -613,7 +565,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn commit_refuses_above_capacity_without_mutating() -> R {
         let mut slice = VirtualElasticAllocator.alloc_f32(16, 0)?;
@@ -635,7 +586,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn mrope_positions_and_bools_commit_as_zero_patterns() -> R {
         let mut pos = VirtualElasticAllocator.alloc_mrope(1024, 0)?;
@@ -647,7 +597,6 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(unix)]
     #[test]
     fn zero_capacity_reservation_maps_nothing() -> R {
         let slice = VirtualElasticAllocator.alloc_u8(0, 0)?;
@@ -659,21 +608,12 @@ mod tests {
 
     #[test]
     fn host_and_process_probes_report_when_available() {
-        // On Linux both probes must answer; elsewhere both must decline cleanly.
         let host = host_mem_available_bytes();
         let rss = process_rss_bytes();
-        #[cfg(target_os = "linux")]
-        {
-            assert!(
-                host.is_some_and(|v| v > 0),
-                "host_mem_available_bytes: {host:?}"
-            );
-            assert!(rss.is_some_and(|v| v > 0), "process_rss_bytes: {rss:?}");
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            assert_eq!(host, None);
-            assert_eq!(rss, None);
-        }
+        assert!(
+            host.is_some_and(|v| v > 0),
+            "host_mem_available_bytes: {host:?}"
+        );
+        assert!(rss.is_some_and(|v| v > 0), "process_rss_bytes: {rss:?}");
     }
 }

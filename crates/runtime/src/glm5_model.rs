@@ -5061,8 +5061,11 @@ mod tests {
 
         elastic.reserve_kv_cells(64)?;
         let reserved = elastic.committed_kv_bytes();
-        elastic.shrink_kv_cells(tokens.len())?;
-        assert!(elastic.committed_kv_bytes() <= reserved);
+        // Shrinking to `0` while `tokens.len() == 9` must clamp `MlaLatentBuffer` and
+        // `KpoolIndexerCache` to the active cursor so subsequent decode steps remain valid.
+        elastic.shrink_kv_cells(0)?;
+        assert!(elastic.committed_kv_bytes() > 0);
+        assert!(elastic.committed_kv_bytes() < reserved);
 
         let mut eager_tail = Vec::new();
         let mut elastic_tail = Vec::new();
@@ -5075,6 +5078,63 @@ mod tests {
         elastic.reset(&mut elastic_w)?;
         elastic.shrink_kv_cells(0)?;
         assert_eq!(elastic.committed_kv_bytes(), 0);
+
+        // With MTP enabled (`num_nextn_predict_layers = 1`), `kv_bytes_per_cell()` must
+        // match `committed_kv_bytes() / GLM5_KV_PAD` exactly at the `GLM5_KV_PAD` boundary
+        // (including `mtp_indexer_history`), and `shrink_kv_cells(0)` past `GLM5_KV_PAD`
+        // active tokens (`261 > 256`) must clamp both `MlaLatentBuffer` (`512` padded cells,
+        // not `256`) and `mtp_indexer_history` (`261` rows) to the live cursor.
+        let cfg_mtp = tiny_test_config(4, 2, 1)?;
+        let mut mtp_cache = Glm5Cache::new_boxed_with_allocator(
+            cfg_mtp.clone(),
+            2 * GLM5_KV_PAD,
+            KvPrecision::F16,
+            &fwe_core::elastic::ElasticHeapAllocator,
+        )?;
+        assert_eq!(mtp_cache.committed_kv_bytes(), 0);
+        mtp_cache.reserve_kv_cells(GLM5_KV_PAD)?;
+        assert_eq!(
+            mtp_cache.committed_kv_bytes(),
+            GLM5_KV_PAD * mtp_cache.kv_bytes_per_cell(),
+            "Glm5 kv_bytes_per_cell must account for trunk DSA + MTP MLA, indexer, and NextN history"
+        );
+        let d = cfg_mtp.indexer().head_dim();
+        let latent = cfg_mtp.mla().latent();
+        let active_mtp = GLM5_KV_PAD + 5;
+        for t in 0..active_mtp {
+            let lat = vec![0.05 * ((t % 17) as f32 + 1.0); latent];
+            mtp_cache
+                .mtp_mla
+                .as_mut()
+                .ok_or("missing mtp_mla")?
+                .push_latent(&lat)?;
+            let hist = mtp_cache
+                .mtp_indexer_history
+                .as_mut()
+                .ok_or("missing mtp_indexer_history")?;
+            hist.commit_to((t + 1) * 2 * d)?;
+            hist.as_mut_slice()[t * 2 * d..(t + 1) * 2 * d].fill(7);
+        }
+        mtp_cache.shrink_kv_cells(0)?;
+        assert_eq!(
+            mtp_cache
+                .mtp_indexer_history
+                .as_ref()
+                .ok_or("missing mtp_indexer_history")?
+                .committed_len(),
+            active_mtp * 2 * d,
+            "shrink_kv_cells(0) must clamp NextN history to active mtp_mla seq_len"
+        );
+        assert_eq!(
+            mtp_cache
+                .mtp_mla
+                .as_ref()
+                .ok_or("missing mtp_mla")?
+                .active_rows()
+                .len(),
+            active_mtp * latent,
+            "shrink_kv_cells(0) past GLM5_KV_PAD must clamp MlaLatentBuffer above 256 cells"
+        );
         Ok(())
     }
 

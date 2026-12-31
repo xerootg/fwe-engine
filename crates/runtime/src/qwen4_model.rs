@@ -259,7 +259,12 @@ impl Qwen4Cache {
         let mut total = self
             .mtp_kv
             .as_ref()
-            .map_or(0, LayerKvBuffer::allocated_bytes);
+            .map_or(0, LayerKvBuffer::allocated_bytes)
+            .saturating_add(
+                self.mtp_indexer
+                    .as_deref()
+                    .map_or(0, QsaIndexerCache::committed_bytes),
+            );
         for slot in &self.layers {
             if let Qwen4LayerSlot::Full { kv, indexer } = slot {
                 total = total
@@ -6733,11 +6738,20 @@ mod tests {
         assert_eq!(eager_logits, elastic_logits);
         assert!(elastic.committed_kv_bytes() > 0);
 
-        // Reserve past the sequence and shrink back to the resident length cleanly.
+        // Reserve past the sequence (`64` is a multiple of `compress_ratio == 4`, so exact
+        // committed bytes on `ElasticHeapAllocator` must equal `64 * kv_bytes_per_cell()`,
+        // including `mtp_kv` and `mtp_indexer`), then shrink with `keep_cells = 0` below
+        // `tokens.len()` to verify the live-cursor clamp across trunk and MTP buffers.
         elastic.reserve_kv_cells(64)?;
         let reserved = elastic.committed_kv_bytes();
-        elastic.shrink_kv_cells(tokens.len())?;
-        assert!(elastic.committed_kv_bytes() <= reserved);
+        assert_eq!(
+            reserved,
+            64 * elastic.kv_bytes_per_cell(),
+            "committed_kv_bytes must include trunk and MTP KV + indexer buffers exactly"
+        );
+        elastic.shrink_kv_cells(0)?;
+        assert!(elastic.committed_kv_bytes() > 0);
+        assert!(elastic.committed_kv_bytes() < reserved);
 
         // Decode continues bit-identically after the reserve/shrink cycle.
         let mut eager_tail = Vec::new();

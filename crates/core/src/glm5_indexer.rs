@@ -39,7 +39,7 @@
 
 use core::fmt;
 
-use crate::elastic::{ElasticAllocator as _, ElasticSlice};
+use crate::elastic::{ElasticAllocError, ElasticAllocator as _, ElasticSlice};
 use crate::ggml_dot::DotMatrix;
 use crate::ggml_ops::{F32_DOT_STEP, OpError, norm, soft_max_f32, vec_dot_f32};
 use crate::quant::{QuantError, f16_to_f32, f32_to_f16};
@@ -64,6 +64,8 @@ pub enum IndexerError {
     Quant(QuantError),
     /// A ggml op refused its input.
     Op(OpError),
+    /// Elastic backing allocation, commit, or shrink failed.
+    Elastic(ElasticAllocError),
 }
 
 impl From<QuantError> for IndexerError {
@@ -75,6 +77,12 @@ impl From<QuantError> for IndexerError {
 impl From<OpError> for IndexerError {
     fn from(e: OpError) -> Self {
         Self::Op(e)
+    }
+}
+
+impl From<ElasticAllocError> for IndexerError {
+    fn from(e: ElasticAllocError) -> Self {
+        Self::Elastic(e)
     }
 }
 
@@ -94,6 +102,7 @@ impl fmt::Display for IndexerError {
             ),
             Self::Quant(e) => write!(f, "indexer weight: {e}"),
             Self::Op(e) => write!(f, "indexer op: {e}"),
+            Self::Elastic(e) => write!(f, "indexer storage: {e}"),
         }
     }
 }
@@ -664,7 +673,7 @@ impl KpoolIndexerCache {
             open: Vec::with_capacity(open_cap),
             pooled: allocator
                 .alloc_u16(pooled_cap, 0)
-                .map_err(|_| IndexerError::InvalidSpec("indexer pooled allocation failed"))?,
+                .map_err(IndexerError::Elastic)?,
             closed_pools: 0,
         })
     }
@@ -675,7 +684,7 @@ impl KpoolIndexerCache {
         let pools = target_tokens / self.pool;
         self.pooled
             .commit_to(pools.saturating_mul(self.head_dim))
-            .map_err(|_| IndexerError::InvalidSpec("indexer pooled commit failed"))
+            .map_err(IndexerError::Elastic)
     }
 
     /// Releases closed-pool storage past `keep_tokens`, never discarding the cache's
@@ -684,7 +693,7 @@ impl KpoolIndexerCache {
         let keep_pools = (keep_tokens.max(self.tokens()) / self.pool).max(self.closed_pools);
         self.pooled
             .shrink_to(keep_pools.saturating_mul(self.head_dim))
-            .map_err(|_| IndexerError::InvalidSpec("indexer pooled shrink failed"))
+            .map_err(IndexerError::Elastic)
     }
 
     /// Bytes physically backing the closed-pool keys and the open pool right now.
@@ -762,7 +771,7 @@ impl KpoolIndexerCache {
         // Auto-commit: the restored closed-pool span's backing exists before the copy.
         self.pooled
             .commit_to(pooled.len())
-            .map_err(|_| IndexerError::InvalidSpec("indexer pooled commit failed"))?;
+            .map_err(IndexerError::Elastic)?;
         self.open.clear();
         self.open.extend_from_slice(open);
         self.pooled.as_mut_slice()[..pooled.len()].copy_from_slice(pooled);
@@ -792,7 +801,7 @@ impl KpoolIndexerCache {
         }
         self.pooled
             .shrink_to(keep_pools * self.head_dim)
-            .map_err(|_| IndexerError::InvalidSpec("indexer pooled shrink failed"))?;
+            .map_err(IndexerError::Elastic)?;
         self.closed_pools = keep_pools;
         self.open.clear();
         self.open.extend_from_slice(open);
@@ -888,7 +897,7 @@ impl KpoolIndexerCache {
         let base = self.closed_pools * self.head_dim;
         self.pooled
             .commit_to(base + self.head_dim)
-            .map_err(|_| IndexerError::InvalidSpec("indexer pooled commit failed"))?;
+            .map_err(IndexerError::Elastic)?;
         let pooled_store = self.pooled.as_mut_slice();
         for (dst, &v) in pooled_store[base..base + self.head_dim]
             .iter_mut()
@@ -1210,6 +1219,46 @@ mod tests {
             huge_c
                 .restore_raw(&huge_pool_spec, &[], &overflow_pooled)
                 .is_err()
+        );
+
+        // Shrinking an elastic `KpoolIndexerCache` below `tokens()` clamps to the closed
+        // pool count so `pooled_raw()` and subsequent scoring never index past committed
+        // backing, and `ElasticAllocError::CommitFailed` preserves its OS error detail.
+        let mut elastic_c =
+            KpoolIndexerCache::with_allocator(&s, 24, &crate::elastic::ElasticHeapAllocator)?;
+        let saved_open = vec![1_u16; 2 * 2 * s.head_dim()];
+        let saved_pooled = vec![2_u16; 2 * s.head_dim()];
+        elastic_c.restore_raw(&s, &saved_open, &saved_pooled)?;
+        assert_eq!(elastic_c.tokens(), 10);
+        assert_eq!(elastic_c.pools(), 2);
+        let active_committed = elastic_c.committed_bytes();
+        elastic_c.reserve_tokens(24)?;
+        assert!(elastic_c.committed_bytes() > active_committed);
+        elastic_c.shrink_tokens(0)?;
+        assert_eq!(
+            elastic_c.committed_bytes(),
+            active_committed,
+            "shrink_tokens(0) must clamp to closed_pools instead of truncating live pools"
+        );
+        assert_eq!(elastic_c.pooled_raw(), saved_pooled.as_slice());
+
+        let err = elastic_c
+            .reserve_tokens(28)
+            .err()
+            .ok_or(IndexerError::InvalidSpec("expected capacity refusal"))?;
+        assert!(
+            matches!(
+                err,
+                IndexerError::Elastic(ElasticAllocError::OutOfRange { .. })
+            ),
+            "elastic errors must surface as IndexerError::Elastic: {err}"
+        );
+        let commit_err = IndexerError::from(ElasticAllocError::CommitFailed(
+            "os-enomem-detail".to_owned(),
+        ));
+        assert!(
+            commit_err.to_string().contains("os-enomem-detail"),
+            "OS commit error detail must be preserved: {commit_err}"
         );
         Ok(())
     }

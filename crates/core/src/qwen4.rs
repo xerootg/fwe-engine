@@ -2794,6 +2794,36 @@ mod tests {
             direct_large.pooled_k_slice(),
             "block 1 completed after cross-capacity restore must pool with token 4's position"
         );
+
+        // Shrinking an elastic QSA indexer below `seq_len` clamps to the active cursor so
+        // live raw keys, pooled blocks, and block positions are never discarded.
+        let mut elastic_idx =
+            QsaIndexerCache::new_boxed_with_allocator(idx_spec, 12, &ElasticHeapAllocator)?;
+        elastic_idx.restore_raw(
+            restored_large.seq_len(),
+            restored_large.raw_k_active(),
+            restored_large.pooled_k_slice(),
+            restored_large.block_first_pos_active(),
+        )?;
+        let active_bytes = elastic_idx.committed_bytes();
+        elastic_idx.reserve_tokens(12)?;
+        assert!(elastic_idx.committed_bytes() > active_bytes);
+        elastic_idx.shrink_tokens(0)?;
+        assert_eq!(
+            elastic_idx.committed_bytes(),
+            active_bytes,
+            "shrink_tokens(0) must clamp to seq_len instead of unmapping live indexer rows"
+        );
+        assert_eq!(elastic_idx.pooled_k_slice(), direct_large.pooled_k_slice());
+        elastic_idx.append_raw_k_and_pool(
+            &[0.25_f32; 8],
+            &norm_w,
+            RmsNormConvention::Effective,
+            1e-6,
+            &rope,
+            MropePosition::text(40),
+        )?;
+        assert_eq!(elastic_idx.seq_len(), 9);
         Ok(())
     }
 }

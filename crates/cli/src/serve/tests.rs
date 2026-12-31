@@ -16072,9 +16072,9 @@ fn elastic_mid_decode_refusal_fails_only_that_stream_and_sibling_finishes()
         );
     }
 
-    let prompt_a: Vec<u32> = (10..18).collect();
+    let prompt_a: Vec<u32> = (0..255).map(|i| 10 + (i % 40)).collect();
     let prompt_b: Vec<u32> = (50..54).collect();
-    let a = slot.admit(greedy_request(&prompt_a, 700), None)?.seq;
+    let a = slot.admit(greedy_request(&prompt_a, 265), None)?.seq;
     let b = slot.admit(greedy_request(&prompt_b, 4), None)?.seq;
     assert_eq!((a, b), (0, 1));
     // The admission committed the active slot's cells on real (virtual) pages.
@@ -16088,6 +16088,7 @@ fn elastic_mid_decode_refusal_fails_only_that_stream_and_sibling_finishes()
     let cancel = AtomicBool::new(false);
     let mut b_text = String::new();
     let mut a_refused = false;
+    let mut b_done = false;
     // Drain both prefills first (admission reserved the cells; prefill never grows
     // past them). One prefill chunk covers these short prompts; B may finish outright.
     for seq in [a, b] {
@@ -16098,41 +16099,46 @@ fn elastic_mid_decode_refusal_fails_only_that_stream_and_sibling_finishes()
                 }
             })?;
             if status == StepStatus::Finished {
+                if seq == b {
+                    b_done = true;
+                }
                 break;
             }
         }
     }
-    // If B finished during prefill (single-token prompt edge), retire and rebuild B's
-    // expectations: B's answer text is collected in the decode loop below.
-    loop {
-        let tasks: Vec<super::slot::DecodeTask<'_>> = if a_refused {
-            vec![super::slot::DecodeTask {
+    for _step in 0..270 {
+        if a_refused && b_done {
+            break;
+        }
+        let mut tasks = Vec::new();
+        if !a_refused {
+            tasks.push(super::slot::DecodeTask {
+                seq: a,
+                cancel: &cancel,
+            });
+        }
+        if !b_done {
+            tasks.push(super::slot::DecodeTask {
                 seq: b,
                 cancel: &cancel,
-            }]
-        } else {
-            vec![
-                super::slot::DecodeTask {
-                    seq: a,
-                    cancel: &cancel,
-                },
-                super::slot::DecodeTask {
-                    seq: b,
-                    cancel: &cancel,
-                },
-            ]
-        };
+            });
+        }
+        if tasks.is_empty() {
+            break;
+        }
         let results = slot.step_decode_batch(&tasks, &mut |_seq, delta| {
             if _seq == b {
                 b_text.push_str(&delta.content);
             }
         });
-        let mut b_finished = false;
         for (seq, res) in results {
             match res {
                 Ok(StepStatus::Finished) => {
+                    if seq == a {
+                        return Err("stream A finished instead of being refused".into());
+                    }
                     if seq == b {
-                        b_finished = true;
+                        b_done = true;
                     }
                 }
                 Ok(StepStatus::Running) => {}
@@ -16145,13 +16151,6 @@ fn elastic_mid_decode_refusal_fails_only_that_stream_and_sibling_finishes()
                     a_refused = true;
                 }
             }
-        }
-        let _ = b_finished;
-        if a_refused {
-            break;
-        }
-        if slot.request_phase(a).is_none() {
-            return Err("stream A finished instead of being refused".into());
         }
     }
     assert!(a_refused, "stream A must hit the mid-decode refusal");
@@ -16474,5 +16473,347 @@ fn elastic_signals_prefix_preservation_and_real_slot_outgrow_move_commit()
         dst_bytes > small_bytes,
         "moved SeqState in destination slot (1024 ctx) must commit full 512-cell target ({dst_bytes} vs {small_bytes})"
     );
+    Ok(())
+}
+
+#[test]
+fn elastic_mid_stream_sse_refusal_and_real_slot_floor_retire_move_spec_contracts()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. End-to-end HTTP SSE mid-decode refusal across `run_slot_worker`:
+    //    `stream_max = 512` admits a ~150-token prompt (`target_cells = 512`), streams
+    //    `HTTP/1.1 200 OK` and generated chunks until cell `513` exceeds `stream_max`,
+    //    then emits an in-stream `503` `unavailable_error` event on `/v1/chat/completions`
+    //    and an `event: error` `overloaded_error` event on `/v1/messages`, republishes
+    //    the slot idle and empty in `/fwe/v1/signals`, and settles cleanly for the next
+    //    turn.
+    let tok = tokenizer()?;
+    let (mut fake, _log) = super::fake::FakeEngine::with_slot_contexts(
+        vec!["alpha "; 600],
+        Duration::from_millis(0),
+        &[1024],
+    )?;
+    let sse_pol = elastic_policy(true, false, 0, 512, 0);
+    fake.set_elastic_kv(sse_pol, static_probe(Some(u64::MAX)));
+    let mut cfg = test_config(1);
+    cfg.slots_n_ctx = vec![1024].into();
+    cfg.slot.max_seq_len = 1024;
+    cfg.elastic = sse_pol;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let (shared, jobs) =
+        super::start_http(listener, cfg, Arc::new(tok), Arc::new(crate::chat::ChatMl))?;
+    let worker_state = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        run_slot_worker(&mut fake, &worker_state, &jobs);
+    });
+
+    let oai_req = json!({
+        "model": "fake",
+        "max_tokens": 600,
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let oai_raw = exchange(
+        addr,
+        &post_text("/v1/chat/completions", &oai_req.to_string(), Some(API_KEY)),
+    )?;
+    let (oai_status, oai_body) = split_response(&oai_raw)?;
+    assert_eq!(oai_status, 200, "{oai_body}");
+    assert!(
+        oai_body.contains("\"unavailable_error\"")
+            && oai_body.contains("\"code\":503")
+            && oai_body.contains("out of KV cache memory: "),
+        "OpenAI SSE stream must end with 503 unavailable_error event: {oai_body}"
+    );
+
+    let (sig_st, sig_body) = exchange_split(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+    assert_eq!(sig_st, 200, "{sig_body}");
+    let sig_json: Value = serde_json::from_str(&sig_body)?;
+    assert_eq!(sig_json["slots"][0]["state"], json!("idle"));
+    assert_eq!(sig_json["slots"][0]["cached_tokens"], json!(0));
+    assert!(sig_json["slots"][0]["prefix"].is_null());
+
+    let anth_req = json!({
+        "model": "fake",
+        "max_tokens": 600,
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let anth_raw = exchange(
+        addr,
+        &post_anthropic("/v1/messages", &anth_req, Some(API_KEY)),
+    )?;
+    let (anth_status, anth_body) = split_response(&anth_raw)?;
+    assert_eq!(anth_status, 200, "{anth_body}");
+    assert!(
+        anth_body.contains("event: error")
+            && anth_body.contains("\"overloaded_error\"")
+            && anth_body.contains("out of KV cache memory: "),
+        "Anthropic SSE stream must end with overloaded_error event: {anth_body}"
+    );
+
+    let ok_req = json!({
+        "model": "fake",
+        "max_tokens": 4,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let (ok_st, ok_body) = exchange_split(
+        addr,
+        &post_text("/v1/chat/completions", &ok_req.to_string(), Some(API_KEY)),
+    )?;
+    assert_eq!(ok_st, 200, "settled slot serves next request: {ok_body}");
+
+    // 2. Real `ModelSlot` (`VirtualElasticAllocator`):
+    //    - finished-request `retire` hysteresis shrink releases burst overcommit;
+    //    - floor-mode burst admission refusal preserves the resident conversation, epoch,
+    //      and committed KV pages;
+    //    - non-floor admission refusal yields the resident conversation, shrinks committed
+    //      KV pages to 0, and advances the epoch;
+    //    - outgrow `move_conversation` under `floor_cells > 0` charges vacated `src`'s
+    //      post-move floor deficit via `other_floor_deficit_for_move`;
+    //    - speculative `step_decode` (`spec_ngram > 0`) reserves `1 + draft_max` headroom
+    //      before drafting and refuses cleanly when unbacked.
+    let dir = tempfile::tempdir()?;
+    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4_with_geometry(
+        dir.path(),
+        false,
+        16,
+        8,
+        16,
+        1024,
+    )?;
+    let build_real_slot = |settings: SlotSettings,
+                           slots: &[usize],
+                           pol: super::elastic_kv::ElasticKvPolicy,
+                           probe: Arc<dyn Fn() -> Option<u64> + Send + Sync>|
+     -> Result<(ModelSlot, usize), Box<dyn std::error::Error>> {
+        let crate::engine::LoadedEngine {
+            tokenizer, engine, ..
+        } = load_engine(
+            &shard,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: settings.max_seq_len,
+                kv_precision: Some(KvPrecision::F32),
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: settings.spec_ngram > 0 || settings.use_mtp,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+                allocator: Some(Arc::new(
+                    fwe_expert_store::elastic_vm::VirtualElasticAllocator,
+                )),
+            },
+        )?;
+        let vocab = engine.vocab_size();
+        let bpc = engine.kv_bytes_per_cell();
+        let slot = ModelSlot::with_slot_contexts(
+            engine,
+            settings,
+            Arc::new(tokenizer),
+            vocab,
+            Vec::new(),
+            slots,
+            Some(super::elastic_kv::ElasticKvState::new(
+                pol,
+                probe,
+                bpc,
+                slots.len(),
+            )),
+        )?;
+        Ok((slot, bpc))
+    };
+
+    let base_settings = SlotSettings {
+        max_seq_len: 1024,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+        ctx_checkpoints: 2,
+        checkpoint_min_step: 1,
+        cache_ram: PromptCacheLimit::Disabled,
+    };
+
+    // 2a. Floor mode on real `ModelSlot`: burst admission reserves `260 + 400 = 660`
+    //     (`target_cells = 1024`), finishes after `2` tokens, and `retire` shrinks the
+    //     overcommit down to `target_cells(261, 0, 1024) = 768`; a subsequent starved
+    //     burst (`MemAvailable = 0`) is refused while preserving the resident tokens,
+    //     epoch, and committed KV pages.
+    let (probe_floor_h, probe_floor) = shared_probe(Some(u64::MAX));
+    let mut floor_pol = elastic_policy(true, true, 128, 0, 0);
+    floor_pol.gen_reserve = 400;
+    floor_pol.shrink = 0;
+    let (mut floor_slot, _) =
+        build_real_slot(base_settings, &[1024], floor_pol, Arc::clone(&probe_floor))?;
+    let burst_prompt: Vec<u32> = (0..260).map(|i| 10 + (i % 30)).collect();
+    let mut req1 = greedy_request(&burst_prompt, 2);
+    req1.requested_max_tokens = None;
+    let adm1 = floor_slot.admit(req1, None)?;
+    let cancel = AtomicBool::new(false);
+    while SlotEngine::step(&mut floor_slot, adm1.seq, &cancel, &mut |_| {})? != StepStatus::Finished
+    {
+    }
+    let bytes_before_retire = floor_slot.committed_kv_bytes_for_test(0)?;
+    let _ = floor_slot.retire(0)?;
+    let bytes_after_retire = floor_slot.committed_kv_bytes_for_test(0)?;
+    assert!(
+        bytes_after_retire < bytes_before_retire && bytes_after_retire > 0,
+        "finished retire must shrink burst overcommit ({bytes_after_retire} < {bytes_before_retire})"
+    );
+    let resident_before = floor_slot.resident_len(0);
+    let epoch_before = floor_slot.slot_infos()[0].epoch;
+    assert!(resident_before > burst_prompt.len());
+
+    *probe_floor_h
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(0);
+    let bigger_burst: Vec<u32> = (0..780).map(|i| 15 + (i % 30)).collect();
+    let err = floor_slot
+        .admit(greedy_request(&bigger_burst, 64), None)
+        .err()
+        .ok_or("expected floor-mode burst refusal")?;
+    assert!(matches!(err, super::slot::AdmitError::Unavailable(_)));
+    assert_eq!(
+        floor_slot.resident_len(0),
+        resident_before,
+        "real ModelSlot floor-mode refusal must preserve resident tokens"
+    );
+    assert_eq!(floor_slot.slot_infos()[0].epoch, epoch_before);
+    assert_eq!(
+        floor_slot.committed_kv_bytes_for_test(0)?,
+        bytes_after_retire
+    );
+
+    // 2b. Non-floor mode on real `ModelSlot`: admission refusal yields the slot, clears
+    //     resident tokens, shrinks committed KV pages to `0`, and advances `epoch`.
+    let (probe_nf_h, probe_nf) = shared_probe(Some(u64::MAX));
+    let (mut nf_slot, _) = build_real_slot(
+        base_settings,
+        &[1024],
+        elastic_policy(true, true, 0, 0, 0),
+        Arc::clone(&probe_nf),
+    )?;
+    let warm_prompt: Vec<u32> = (10..26).collect();
+    let nf_adm = nf_slot.admit(greedy_request(&warm_prompt, 2), None)?;
+    while SlotEngine::step(&mut nf_slot, nf_adm.seq, &cancel, &mut |_| {})? != StepStatus::Finished
+    {
+    }
+    let _ = nf_slot.retire(0)?;
+    let nf_epoch_before = nf_slot.slot_infos()[0].epoch;
+    assert!(nf_slot.resident_len(0) > 0);
+    assert!(nf_slot.committed_kv_bytes_for_test(0)? > 0);
+
+    *probe_nf_h
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(0);
+    let nf_burst: Vec<u32> = (0..600).map(|i| 12 + (i % 30)).collect();
+    let nf_err = nf_slot
+        .admit(greedy_request(&nf_burst, 8), None)
+        .err()
+        .ok_or("expected non-floor admission refusal")?;
+    assert!(matches!(nf_err, super::slot::AdmitError::Unavailable(_)));
+    assert_eq!(
+        nf_slot.resident_len(0),
+        0,
+        "real ModelSlot non-floor refusal must clear resident tokens"
+    );
+    assert_eq!(
+        nf_slot.committed_kv_bytes_for_test(0)?,
+        0,
+        "real ModelSlot non-floor refusal must shrink committed KV pages to 0"
+    );
+    assert!(
+        nf_slot.slot_infos()[0].epoch > nf_epoch_before,
+        "real ModelSlot non-floor yield of an occupied slot must advance epoch"
+    );
+
+    // 2c. Outgrow `move_conversation(0, 1)` under `floor_cells = 16` (`slots = &[300, 1024]`):
+    //     slot 0 has `fl_0 = 300` already committed (`cur_cells[0] = 300`), moving a
+    //     260-token conversation to slot 1 bursts `300 -> 768` (`fl_1 = 512`,
+    //     `grow = 468 * bpc`), and vacating slot 0 restores slot 0's post-move floor
+    //     deficit `300 * bpc`. Setting `avail = (468 + 150) * bpc` must refuse the move,
+    //     and raising `avail` to `768 * bpc` permits it.
+    let (probe_mv_h, probe_mv) = shared_probe(Some(u64::MAX));
+    let mut mv_pol = elastic_policy(true, true, 16, 0, 0);
+    mv_pol.floor_bytes = 0;
+    mv_pol.gen_reserve = 4;
+    let (mut mv_slot, bpc) =
+        build_real_slot(base_settings, &[300, 1024], mv_pol, Arc::clone(&probe_mv))?;
+    let mv_prompt: Vec<u32> = (0..260).map(|i| 10 + (i % 30)).collect();
+    let _ = mv_slot.admit(greedy_request(&mv_prompt, 8), None)?;
+    while mv_slot.request_phase(0) == Some(super::slot::RequestPhase::Prefill) {
+        let _ = mv_slot.step_prefill(0, &cancel, &mut |_| {})?;
+    }
+    let grow_only = (468 * bpc) as u64;
+    let vacated_src_deficit = (300 * bpc) as u64;
+    *probe_mv_h
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+        Some(grow_only + vacated_src_deficit / 2);
+    let mv_err = mv_slot
+        .move_conversation(0, 1)
+        .err()
+        .ok_or("move without budget for vacated src's floor deficit must refuse")?;
+    assert!(super::elastic_kv::is_unavailable(&mv_err), "{mv_err}");
+    *probe_mv_h
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(grow_only + vacated_src_deficit);
+    let moved = mv_slot.move_conversation(0, 1)?;
+    assert_eq!(moved.seq, 1);
+
+    // 2d. Speculative `step_decode` (`spec_ngram = 2`, `spec_draft_max = Some(3)`):
+    //     `max_tokens = 257` on a `254`-token prompt totals `511 <= 512` cells, so
+    //     without the `1 + draft_max` speculative headroom reservation the request would
+    //     finish inside the initial `512`-cell reservation. With it, reaching `509`
+    //     tokens (`509 + 1 + 3 = 513 > 512`) under `MemAvailable = 0` refuses before
+    //     drafting and shrinks the slot to `0`.
+    let spec_settings = SlotSettings {
+        max_seq_len: 1024,
+        use_mtp: false,
+        spec_ngram: 2,
+        spec_draft_max: Some(3),
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
+    };
+    let (probe_sp_h, probe_sp) = shared_probe(Some(u64::MAX));
+    let (mut spec_slot, _) = build_real_slot(
+        spec_settings,
+        &[1024],
+        elastic_policy(true, true, 0, 0, 0),
+        Arc::clone(&probe_sp),
+    )?;
+    let spec_prompt: Vec<u32> = (0..254).map(|i| 10 + (i % 4)).collect();
+    let _ = spec_slot.admit(greedy_request(&spec_prompt, 257), None)?;
+    *probe_sp_h
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(0);
+    while spec_slot.request_phase(0) == Some(super::slot::RequestPhase::Prefill) {
+        let _ = spec_slot.step_prefill(0, &cancel, &mut |_| {})?;
+    }
+    let mut hit_spec_refusal = false;
+    for _ in 0..270 {
+        match SlotEngine::step(&mut spec_slot, 0, &cancel, &mut |_| {}) {
+            Ok(StepStatus::Running) => {}
+            Ok(StepStatus::Finished) => {
+                return Err("speculative request finished instead of hitting refusal".into());
+            }
+            Err(err) => {
+                assert!(
+                    super::elastic_kv::is_unavailable(&err),
+                    "expected speculative elastic refusal: {err}"
+                );
+                hit_spec_refusal = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        hit_spec_refusal,
+        "speculative step_decode must refuse when 1 + draft_max headroom exceeds committed cells"
+    );
+    assert_eq!(spec_slot.resident_len(0), 0);
+    assert_eq!(spec_slot.committed_kv_bytes_for_test(0)?, 0);
     Ok(())
 }

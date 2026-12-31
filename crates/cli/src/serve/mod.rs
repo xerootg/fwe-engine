@@ -644,7 +644,6 @@ fn parse_on_off(flag: &str, raw: &str) -> Result<bool, String> {
 /// over the `LLAMA_*` fallback; empty environment values count as unset and negative
 /// values fail.
 fn resolve_elastic_count(
-    _flag: &str,
     cli: Option<usize>,
     fwe_var: &str,
     llama_var: &str,
@@ -678,8 +677,7 @@ fn resolve_elastic_kv(
     flags: ElasticKvCliFlags,
     env_lookup: &impl Fn(&str) -> Option<String>,
 ) -> Result<elastic_kv::ElasticKvPolicy, String> {
-    let read_bool = |_flag: &str,
-                     cli: Option<bool>,
+    let read_bool = |cli: Option<bool>,
                      fwe_var: &str,
                      llama_var: &str,
                      default: bool|
@@ -699,15 +697,8 @@ fn resolve_elastic_kv(
         }
         Ok(default)
     };
-    let enabled = read_bool(
-        "--elastic-kv",
-        flags.enabled,
-        "FWE_ELASTIC_KV",
-        "LLAMA_ELASTIC_KV",
-        false,
-    )?;
+    let enabled = read_bool(flags.enabled, "FWE_ELASTIC_KV", "LLAMA_ELASTIC_KV", false)?;
     let refuse = read_bool(
-        "--elastic-kv-refuse",
         flags.refuse,
         "FWE_ELASTIC_KV_REFUSE",
         "LLAMA_ELASTIC_KV_REFUSE",
@@ -738,7 +729,6 @@ fn resolve_elastic_kv(
     };
     let floor_bytes = floor_mib.saturating_mul(1024 * 1024);
     let stream_max = resolve_elastic_count(
-        "--elastic-kv-stream-max",
         flags.stream_max,
         "FWE_ELASTIC_KV_STREAM_MAX",
         "LLAMA_ELASTIC_KV_STREAM_MAX",
@@ -746,7 +736,6 @@ fn resolve_elastic_kv(
         env_lookup,
     )?;
     let floor_cells = resolve_elastic_count(
-        "--elastic-kv-floor-cells",
         flags.floor_cells,
         "FWE_ELASTIC_KV_FLOOR_CELLS",
         "LLAMA_ELASTIC_KV_FLOOR_CELLS",
@@ -754,7 +743,6 @@ fn resolve_elastic_kv(
         env_lookup,
     )?;
     let gen_reserve = resolve_elastic_count(
-        "--elastic-kv-gen-reserve",
         flags.gen_reserve,
         "FWE_ELASTIC_KV_GEN_RESERVE",
         "LLAMA_ELASTIC_KV_GEN_RESERVE",
@@ -762,7 +750,6 @@ fn resolve_elastic_kv(
         env_lookup,
     )?;
     let margin = resolve_elastic_count(
-        "--elastic-kv-margin",
         flags.margin,
         "FWE_ELASTIC_KV_MARGIN",
         "LLAMA_ELASTIC_KV_MARGIN",
@@ -770,7 +757,6 @@ fn resolve_elastic_kv(
         env_lookup,
     )?;
     let shrink = resolve_elastic_count(
-        "--elastic-kv-shrink",
         flags.shrink,
         "FWE_ELASTIC_KV_SHRINK",
         "LLAMA_ELASTIC_KV_SHRINK",

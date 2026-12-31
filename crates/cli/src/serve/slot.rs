@@ -1845,7 +1845,8 @@ impl ModelSlot {
                 let draft_max = self
                     .settings
                     .spec_draft_max
-                    .unwrap_or(MAX_DECODE_COLUMNS - 1);
+                    .unwrap_or(MAX_DECODE_COLUMNS - 1)
+                    .min(MAX_DECODE_COLUMNS - 1);
                 let trunk_pos = self.engine.trunk_position();
                 (trunk_pos + 1 + draft_max).min(self.conversations[seq].n_ctx)
             });

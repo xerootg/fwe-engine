@@ -1873,4 +1873,46 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn layer_kv_buffer_elastic_shrink_clamps_to_live_cursor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let spec32 = AttentionSpec::new(2, 1, 32, false)?;
+        let k_tok = [0.25_f32; 32];
+        let v_tok = [-0.5_f32; 32];
+        for precision in [KvPrecision::F32, KvPrecision::F16, KvPrecision::Q8_0] {
+            let mut buf = LayerKvBuffer::new_with_allocator(
+                spec32,
+                8,
+                precision,
+                &fwe_core::elastic::ElasticHeapAllocator,
+            )?;
+            assert_eq!(buf.allocated_bytes(), 0);
+            buf.append_token(&k_tok, &v_tok)?;
+            buf.append_token(&k_tok, &v_tok)?;
+            let live_bytes = 2 * buf.bytes_per_token();
+            assert_eq!(buf.allocated_bytes(), live_bytes);
+
+            buf.reserve_tokens(8)?;
+            assert_eq!(buf.allocated_bytes(), 8 * buf.bytes_per_token());
+
+            // Shrinking below `seq_len` (`0 < 2`) must clamp to `seq_len` so active bytes
+            // and subsequent writes never index past `committed_len`.
+            buf.shrink_tokens(0)?;
+            assert_eq!(
+                buf.allocated_bytes(),
+                live_bytes,
+                "shrink_tokens(0) must clamp to live seq_len for {precision:?}"
+            );
+            let mut stream = Vec::new();
+            {
+                let mut w = HashingWriter::new(&mut stream);
+                buf.write_active(&mut w)?;
+            }
+            assert_eq!(stream.len(), live_bytes);
+            buf.append_token(&k_tok, &v_tok)?;
+            assert_eq!(buf.seq_len(), 3);
+        }
+        Ok(())
+    }
 }

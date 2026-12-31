@@ -581,4 +581,19 @@ mod tests {
         assert_eq!(slice.as_slice()[2].axes(), [1, 2, 3]);
         Ok(())
     }
+
+    #[test]
+    fn eager_slice_shrink_zeroes_released_tail_before_recommit() -> R {
+        let mut slice = EagerHeapAllocator.alloc_u16(4, 4)?;
+        slice.as_mut_slice().copy_from_slice(&[11, 22, 33, 44]);
+        slice.shrink_to(2)?;
+        assert_eq!(slice.as_slice(), &[11, 22]);
+        slice.commit_to(4)?;
+        assert_eq!(
+            slice.as_slice(),
+            &[11, 22, 0, 0],
+            "re-committed elements on EagerSlice must read back zeroed"
+        );
+        Ok(())
+    }
 }
