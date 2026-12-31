@@ -35,6 +35,8 @@ use crate::glm5_model::{
 use crate::stage_digest::{StageId, fork_fnv1a64_f32, fork_fnv1a64_update_f32};
 
 const WARPS_PER_BLOCK: u32 = 4;
+const KDA_PREFILL_WARPS_PER_BLOCK: u32 = 8;
+const KDA_STEP_WARPS_PER_BLOCK: u32 = 8;
 const ELEM_BLOCK_THREADS: u32 = 256;
 const HC_COEFF_BLOCK_THREADS: u32 = 64;
 const HC_PRE_NORM_MAX_HIDDEN: usize = 8192;
@@ -2365,8 +2367,8 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                     if single_slot_prefill {
                         self.dev.launch(
                             self.kernels.kda_prefill_seq,
-                            [ceil_div_u32(to_u32(heads)?, WARPS_PER_BLOCK), 1, 1],
-                            [32, WARPS_PER_BLOCK, 1],
+                            [to_u32(heads)?, 1, 1],
+                            [32, KDA_PREFILL_WARPS_PER_BLOCK, 1],
                             0,
                             &[
                                 KernelArg::DevPtr(ka.conv_arena),
@@ -2396,8 +2398,8 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                     } else {
                         self.dev.launch(
                             self.kernels.kda_step_batch,
-                            [ceil_div_u32(to_u32(k * heads)?, WARPS_PER_BLOCK), 1, 1],
-                            [32, WARPS_PER_BLOCK, 1],
+                            [to_u32(k * heads)?, 1, 1],
+                            [32, KDA_STEP_WARPS_PER_BLOCK, 1],
                             0,
                             &[
                                 KernelArg::DevPtr(ka.conv_arena),
@@ -2921,7 +2923,7 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                             down_stride_bytes,
                         } => {
                             let n_pairs = k * top_k;
-                            if policy.use_int8_tile(k) {
+                            if policy.use_moe_int8_tile(k, n_exp, top_k) {
                                 let buckets = Self::launch_moe_build_tile_buckets(
                                     &mut self.dev,
                                     &self.kernels,
@@ -3138,7 +3140,7 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                                     .moe_expert_outs
                                     .slice(from_col * top_k * hidden * 4, run_pairs * hidden * 4)?;
 
-                                if policy.use_int8_tile(k) {
+                                if policy.use_moe_int8_tile(k, n_exp, top_k) {
                                     let max_slot = self.scratch.host_slots_stage[..run_pairs]
                                         .iter()
                                         .copied()
@@ -4474,8 +4476,8 @@ mod tests {
         fn launch(
             &mut self,
             function: FnHandle,
-            _grid: [u32; 3],
-            _block: [u32; 3],
+            grid: [u32; 3],
+            block: [u32; 3],
             _shared_mem_bytes: u32,
             args: &[KernelArg],
             _stream: StreamHandle,
@@ -5452,6 +5454,13 @@ mod tests {
                     let heads = arg_u32(args, 16)? as usize;
                     let hd = arg_u32(args, 17)? as usize;
                     let count = arg_u32(args, 18)? as usize;
+                    if is_prefill {
+                        assert_eq!(grid, [heads as u32, 1, 1]);
+                        assert_eq!(block, [32, KDA_PREFILL_WARPS_PER_BLOCK, 1]);
+                    } else {
+                        assert_eq!(grid, [(count * heads) as u32, 1, 1]);
+                        assert_eq!(block, [32, KDA_STEP_WARPS_PER_BLOCK, 1]);
+                    }
                     let bound = arg_f32(args, 19)?;
                     let eps = arg_f32(args, 20)?;
                     let inner = heads * hd;
@@ -5807,14 +5816,26 @@ mod tests {
         Ok(out.into_boxed_slice())
     }
 
-    fn mock_tiny_config() -> Result<Glm5Config, Box<dyn std::error::Error>> {
+    fn mock_tiny_config_with_experts(
+        num_experts: usize,
+        experts_per_tok: usize,
+    ) -> Result<Glm5Config, Box<dyn std::error::Error>> {
         let hidden = 32usize;
         let mixers = vec![Glm5Mixer::Kda, Glm5Mixer::Kda, Glm5Mixer::Dsa];
         let spec = Glm5Spec::new(hidden, mixers, 1, 0, 1e-6, 1e-6, 10)?;
         let kda = KdaSpec::new(2, 32, GateForm::LowerBoundSigmoid { bound: -5.0 }, 1e-6)?;
         let mla = MlaSpec::new(2, 32, 64, 32, 32, 1e-6)?;
         let indexer = IndexerSpec::new(2, 32, 4, 8, 1e-5)?;
-        let ffn = Glm5FfnSpec::new(32, 4, 2, 32, 32, 2.5, vec![7.0; 3], vec![7.0; 3])?;
+        let ffn = Glm5FfnSpec::new(
+            32,
+            num_experts,
+            experts_per_tok,
+            32,
+            32,
+            2.5,
+            vec![7.0; 3],
+            vec![7.0; 3],
+        )?;
         Ok(Glm5Config::new(
             spec,
             64,
@@ -5826,6 +5847,10 @@ mod tests {
             indexer,
             ffn,
         )?)
+    }
+
+    fn mock_tiny_config() -> Result<Glm5Config, Box<dyn std::error::Error>> {
+        mock_tiny_config_with_experts(4, 2)
     }
 
     struct MockSyntheticWeights {
@@ -6949,6 +6974,68 @@ mod tests {
         assert_eq!(&words[n_pairs + tiles..n_pairs + 2 * tiles], &[0, 2, 3]);
         assert_eq!(&words[n_pairs + 2 * tiles..n_pairs + 3 * tiles], &[2, 1, 3]);
         assert_eq!(words[n_pairs + 3 * tiles], 3);
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_executor_moe_int8_tile_occupancy_gate_matches_oracle_zero_bits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let policy = Glm5GpuPrefillPolicy::IeeeInt8Tile { min_cols: 16 };
+
+        // Boundary checks on `use_moe_int8_tile`.
+        assert!(policy.use_int8_tile(20));
+        assert!(!policy.use_moe_int8_tile(20, 16, 2)); // 20 * 2 = 40 < 16 * 4 = 64
+        assert!(policy.use_moe_int8_tile(20, 4, 2)); // 20 * 2 = 40 >= 4 * 4 = 16
+        assert!(!policy.use_moe_int8_tile(15, 4, 2)); // fails `use_int8_tile(15)`
+        assert!(policy.use_moe_int8_tile(16, 4, 2)); // 16 * 2 = 32 >= 16
+        assert!(!policy.use_moe_int8_tile(143, 288, 8)); // 1144 < 1152
+        assert!(policy.use_moe_int8_tile(144, 288, 8)); // 1152 >= 1152
+        assert!(!Glm5GpuPrefillPolicy::IeeeLane32Only.use_moe_int8_tile(512, 4, 2));
+
+        let prompt: Vec<u32> = (0..20).map(|i| ((i * 7 + 5) % 64) as u32).collect();
+
+        // Case 1: 16 experts, top_k = 2, k = 20 -> dense/head use `IeeeInt8Tile`, routed MoE
+        // falls back to `IeeeLane32` GEMV (tested for both Contiguous and BankMapped MoE).
+        // Case 2: 4 experts, top_k = 2, k = 20 -> both dense/head and routed MoE use
+        // `IeeeInt8Tile` (tested for both Contiguous and BankMapped MoE).
+        for (n_experts, expect_moe_int8_tile) in [(16usize, false), (4usize, true)] {
+            let cfg = mock_tiny_config_with_experts(n_experts, 2)?;
+            for bank_mapped in [false, true] {
+                let (mut gpu_w, _) =
+                    MockGpuProvider::build(cfg.clone(), 64, 2, policy, bank_mapped)?;
+                let mut ref_w = MockSyntheticWeights::new(cfg.clone())?;
+                let mut runner = Glm5Runner::new_gpu_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+                runner.set_stage_digests_enabled(true);
+                let mut oracle = Glm5IeeeReferenceRunner::new_boxed(cfg.clone(), 64, 2, policy)?;
+
+                let gpu_pre = runner
+                    .forward_prefill_chunk(&mut gpu_w, &prompt, true)?
+                    .ok_or("missing prefill logits")?
+                    .to_vec();
+                let ref_pre = oracle.forward_prefill_slot(&mut ref_w, 0, &prompt, true)?;
+
+                assert_eq!(runner.stage_digests(), oracle.stage_digests());
+                assert_eq!(fork_fnv1a64_f32(&gpu_pre), fork_fnv1a64_f32(&ref_pre));
+                assert!(
+                    gpu_pre
+                        .iter()
+                        .zip(ref_pre.iter())
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "n_experts={n_experts} bank_mapped={bank_mapped}: non-zero bit diff"
+                );
+
+                let backend = gpu_w.executor.backend();
+                assert!(backend.int8_tile_launches > 0);
+                assert!(backend.head_int8_tile_launches > 0);
+                if expect_moe_int8_tile {
+                    assert!(backend.moe_int8_tile_launches > 0);
+                    assert_eq!(backend.moe_gemv_gate_up_launches, 0);
+                } else {
+                    assert_eq!(backend.moe_int8_tile_launches, 0);
+                    assert!(backend.moe_gemv_gate_up_launches > 0);
+                }
+            }
+        }
         Ok(())
     }
 }

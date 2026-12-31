@@ -488,6 +488,7 @@ mod tests {
 #include <math.h>
 
 #define __global__
+#define __launch_bounds__(...)
 #define __device__
 #define __shared__
 #define __constant__
@@ -630,6 +631,7 @@ inline unsigned long long __ballot_sync(MaskT, int pred) {
 #include <math.h>
 
 #define __global__
+#define __launch_bounds__(...)
 #define __device__
 #define __shared__
 #define __constant__
@@ -882,6 +884,7 @@ int main(int argc, char** argv) {
 #include <math.h>
 
 #define __global__
+#define __launch_bounds__(...)
 #define __device__
 #define __shared__
 #define __constant__
@@ -1183,6 +1186,7 @@ inline float __fmaf_rn(float a, float b, float c) { return fmaf(a, b, c); }
 #include <thread>
 
 #define __global__
+#define __launch_bounds__(...)
 #define __device__
 #define __shared__
 #define __constant__
@@ -1394,6 +1398,7 @@ int main(int argc, char** argv) {
 #include <stdio.h>
 
 #define __global__
+#define __launch_bounds__(...)
 #define __device__
 #define __shared__
 #define __constant__
@@ -1707,6 +1712,7 @@ int main() {
 #include <vector>
 
 #define __global__
+#define __launch_bounds__(...)
 #define __device__
 #define __shared__
 #define __constant__
@@ -2101,6 +2107,7 @@ int main(int argc, char** argv) {
 #include <vector>
 
 #define __global__
+#define __launch_bounds__(...)
 #define __device__
 #define __shared__
 #define __constant__
@@ -2958,6 +2965,7 @@ int main(int argc, char** argv) {
         }
 
         let warp_stub = r#"
+#include <cstring>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2965,8 +2973,9 @@ int main(int argc, char** argv) {
 #include <vector>
 
 #define __global__
+#define __launch_bounds__(...)
 #define __device__
-#define __shared__
+#define __shared__ static
 #define __constant__
 #if defined(__clang__)
 #define __forceinline__ inline __attribute__((always_inline))
@@ -2976,55 +2985,85 @@ int main(int argc, char** argv) {
 #define __restrict__
 
 struct dim3 { unsigned int x, y, z; };
+static constexpr unsigned int MAX_WARPS = 16u;
+static constexpr unsigned int MAX_THREADS = MAX_WARPS * 32u;
 static ucontext_t g_main_ctx;
-static ucontext_t g_lane_ctx[32];
-static unsigned int g_lane = 0u;
-static unsigned int g_shfl_buf[32] = {};
-static float g_shfl_f32[2][32];
-static dim3 g_blockIdx[32];
-static dim3 g_blockDim[32];
-static dim3 g_threadIdx[32];
+static ucontext_t g_tid_ctx[MAX_THREADS];
+static unsigned int g_tid = 0u;
+static unsigned int g_n_warps = 1u;
+static unsigned int g_shfl_buf[MAX_THREADS] = {};
+static uint32_t g_shfl_bits[2][32];
+static dim3 g_blockIdx = {0u, 0u, 0u};
+static dim3 g_blockDim = {32u, 1u, 1u};
+static dim3 g_threadIdx[MAX_THREADS];
 
-#define blockIdx (g_blockIdx[g_lane])
-#define blockDim (g_blockDim[g_lane])
-#define threadIdx (g_threadIdx[g_lane])
+#define blockIdx (g_blockIdx)
+#define blockDim (g_blockDim)
+#define threadIdx (g_threadIdx[g_tid])
 
 static inline void warp_barrier_wait() {
-    const unsigned int cur = g_lane;
-    const unsigned int next = (cur + 1u) & 31u;
-    g_lane = next;
-    swapcontext(&g_lane_ctx[cur], &g_lane_ctx[next]);
+    const unsigned int cur = g_tid;
+    const unsigned int base = cur & ~31u;
+    const unsigned int next = base | ((cur + 1u) & 31u);
+    g_tid = next;
+    swapcontext(&g_tid_ctx[cur], &g_tid_ctx[next]);
+}
+
+inline void __syncthreads() {
+    const unsigned int cur = g_tid;
+    const unsigned int total = g_n_warps * 32u;
+    const unsigned int next = (cur + 1u < total) ? (cur + 1u) : 0u;
+    g_tid = next;
+    swapcontext(&g_tid_ctx[cur], &g_tid_ctx[next]);
 }
 
 template <typename MaskT, typename T>
 inline T __shfl_sync(MaskT, T val, int src_lane, int width = 32) {
-    const unsigned int buf = g_shfl_buf[g_lane];
-    g_shfl_buf[g_lane] = buf ^ 1u;
-    g_shfl_f32[buf][g_lane] = (float)val;
+    uint32_t raw = 0u;
+    std::memcpy(&raw, &val, sizeof(T));
+    const unsigned int lane = g_tid & 31u;
+    const unsigned int buf = g_shfl_buf[g_tid];
+    g_shfl_buf[g_tid] = buf ^ 1u;
+    g_shfl_bits[buf][lane] = raw;
     warp_barrier_wait();
-    const unsigned int base = g_lane & ~(unsigned int)(width - 1);
-    return (T)g_shfl_f32[buf][base | ((unsigned int)src_lane & (unsigned int)(width - 1))];
+    const unsigned int base = lane & ~(unsigned int)(width - 1);
+    const uint32_t out_raw = g_shfl_bits[buf][base | ((unsigned int)src_lane & (unsigned int)(width - 1))];
+    T out{};
+    std::memcpy(&out, &out_raw, sizeof(T));
+    return out;
 }
 
 template <typename MaskT, typename T>
 inline T __shfl_down_sync(MaskT, T val, unsigned int delta, int width = 32) {
-    const unsigned int buf = g_shfl_buf[g_lane];
-    g_shfl_buf[g_lane] = buf ^ 1u;
-    g_shfl_f32[buf][g_lane] = (float)val;
+    uint32_t raw = 0u;
+    std::memcpy(&raw, &val, sizeof(T));
+    const unsigned int lane = g_tid & 31u;
+    const unsigned int buf = g_shfl_buf[g_tid];
+    g_shfl_buf[g_tid] = buf ^ 1u;
+    g_shfl_bits[buf][lane] = raw;
     warp_barrier_wait();
-    const unsigned int sub = g_lane & (unsigned int)(width - 1);
-    const unsigned int src = (sub + delta < (unsigned int)width) ? (g_lane + delta) : g_lane;
-    return (T)g_shfl_f32[buf][src];
+    const unsigned int sub = lane & (unsigned int)(width - 1);
+    const unsigned int src = (sub + delta < (unsigned int)width) ? (lane + delta) : lane;
+    const uint32_t out_raw = g_shfl_bits[buf][src];
+    T out{};
+    std::memcpy(&out, &out_raw, sizeof(T));
+    return out;
 }
 
 template <typename MaskT, typename T>
 inline T __shfl_xor_sync(MaskT, T val, int lane_mask, int width = 32) {
-    const unsigned int buf = g_shfl_buf[g_lane];
-    g_shfl_buf[g_lane] = buf ^ 1u;
-    g_shfl_f32[buf][g_lane] = (float)val;
+    uint32_t raw = 0u;
+    std::memcpy(&raw, &val, sizeof(T));
+    const unsigned int lane = g_tid & 31u;
+    const unsigned int buf = g_shfl_buf[g_tid];
+    g_shfl_buf[g_tid] = buf ^ 1u;
+    g_shfl_bits[buf][lane] = raw;
     warp_barrier_wait();
-    const unsigned int partner = g_lane ^ ((unsigned int)lane_mask & (unsigned int)(width - 1));
-    return (T)g_shfl_f32[buf][partner];
+    const unsigned int partner = lane ^ ((unsigned int)lane_mask & (unsigned int)(width - 1));
+    const uint32_t out_raw = g_shfl_bits[buf][partner];
+    T out{};
+    std::memcpy(&out, &out_raw, sizeof(T));
+    return out;
 }
 
 template <typename MaskT>
@@ -3071,83 +3110,78 @@ struct RunCtx {
 static RunCtx* g_run_ctx = nullptr;
 
 static void run_lane_fiber() {
-    const u32 lane = g_lane;
+    const u32 tid = g_tid;
+    const u32 total = g_n_warps * 32u;
     RunCtx& ctx = *g_run_ctx;
-    blockDim = {32u, 2u, 1u};
     if (ctx.mode == 0u) {
-        const u32 total_warps = ctx.k_or_tokens * ctx.heads;
-        const u32 grid_x = (total_warps + 1u) / 2u;
+        const u32 grid_x = ctx.k_or_tokens * ctx.heads;
         for (u32 s = 0u; s < ctx.n_steps; ++s) {
             const size_t row_off = (size_t)s * (size_t)ctx.k_or_tokens;
             const size_t in_off = row_off * ctx.inner;
             const size_t b_off = row_off * (size_t)ctx.heads;
             for (u32 bx = 0u; bx < grid_x; ++bx) {
-                for (u32 ty = 0u; ty < 2u; ++ty) {
-                    blockIdx = {bx, 0u, 0u};
-                    threadIdx = {lane, ty, 0u};
-                    fwe_glm_kda_step_batch(
-                        ctx.conv_arena->data(),
-                        ctx.state_arena->data(),
-                        ctx.slot_ids->data(),
-                        ctx.q_proj->data() + in_off,
-                        ctx.k_proj->data() + in_off,
-                        ctx.v_proj->data() + in_off,
-                        ctx.f_proj->data() + in_off,
-                        ctx.beta_proj->data() + b_off,
-                        ctx.out_gate_proj->data() + in_off,
-                        ctx.q_conv_w->data(),
-                        ctx.k_conv_w->data(),
-                        ctx.v_conv_w->data(),
-                        ctx.dt_bias->data(),
-                        ctx.ssm_a->data(),
-                        ctx.norm_w->data(),
-                        ctx.gated_out->data() + in_off,
-                        ctx.heads,
-                        ctx.head_dim,
-                        ctx.k_or_tokens,
-                        ctx.gate_bound,
-                        ctx.rms_eps
-                    );
-                    warp_barrier_wait();
-                }
-            }
-        }
-    } else {
-        const u32 grid_x = (ctx.heads + 1u) / 2u;
-        for (u32 bx = 0u; bx < grid_x; ++bx) {
-            for (u32 ty = 0u; ty < 2u; ++ty) {
-                blockIdx = {bx, 0u, 0u};
-                threadIdx = {lane, ty, 0u};
-                fwe_glm_kda_prefill_seq(
+                if (tid == 0u) g_blockIdx = {bx, 0u, 0u};
+                __syncthreads();
+                fwe_glm_kda_step_batch(
                     ctx.conv_arena->data(),
                     ctx.state_arena->data(),
-                    ctx.slot_id_prefill,
-                    ctx.q_proj->data(),
-                    ctx.k_proj->data(),
-                    ctx.v_proj->data(),
-                    ctx.f_proj->data(),
-                    ctx.beta_proj->data(),
-                    ctx.out_gate_proj->data(),
+                    ctx.slot_ids->data(),
+                    ctx.q_proj->data() + in_off,
+                    ctx.k_proj->data() + in_off,
+                    ctx.v_proj->data() + in_off,
+                    ctx.f_proj->data() + in_off,
+                    ctx.beta_proj->data() + b_off,
+                    ctx.out_gate_proj->data() + in_off,
                     ctx.q_conv_w->data(),
                     ctx.k_conv_w->data(),
                     ctx.v_conv_w->data(),
                     ctx.dt_bias->data(),
                     ctx.ssm_a->data(),
                     ctx.norm_w->data(),
-                    ctx.gated_out->data(),
+                    ctx.gated_out->data() + in_off,
                     ctx.heads,
                     ctx.head_dim,
                     ctx.k_or_tokens,
                     ctx.gate_bound,
                     ctx.rms_eps
                 );
-                warp_barrier_wait();
+                __syncthreads();
             }
         }
+    } else {
+        const u32 grid_x = ctx.heads;
+        for (u32 bx = 0u; bx < grid_x; ++bx) {
+            if (tid == 0u) g_blockIdx = {bx, 0u, 0u};
+            __syncthreads();
+            fwe_glm_kda_prefill_seq(
+                ctx.conv_arena->data(),
+                ctx.state_arena->data(),
+                ctx.slot_id_prefill,
+                ctx.q_proj->data(),
+                ctx.k_proj->data(),
+                ctx.v_proj->data(),
+                ctx.f_proj->data(),
+                ctx.beta_proj->data(),
+                ctx.out_gate_proj->data(),
+                ctx.q_conv_w->data(),
+                ctx.k_conv_w->data(),
+                ctx.v_conv_w->data(),
+                ctx.dt_bias->data(),
+                ctx.ssm_a->data(),
+                ctx.norm_w->data(),
+                ctx.gated_out->data(),
+                ctx.heads,
+                ctx.head_dim,
+                ctx.k_or_tokens,
+                ctx.gate_bound,
+                ctx.rms_eps
+            );
+            __syncthreads();
+        }
     }
-    if (lane < 31u) {
-        g_lane = lane + 1u;
-        setcontext(&g_lane_ctx[lane + 1u]);
+    if (tid + 1u < total) {
+        g_tid = tid + 1u;
+        setcontext(&g_tid_ctx[tid + 1u]);
     } else {
         setcontext(&g_main_ctx);
     }
@@ -3224,18 +3258,26 @@ int main(int argc, char** argv) {
     };
     g_run_ctx = &ctx;
 
-    constexpr size_t STACK_BYTES = 64u * 1024u;
-    std::vector<char> stacks(32u * STACK_BYTES);
-    for (u32 lane = 0u; lane < 32u; ++lane) {
-        g_shfl_buf[lane] = 0u;
-        getcontext(&g_lane_ctx[lane]);
-        g_lane_ctx[lane].uc_stack.ss_sp = stacks.data() + (size_t)lane * STACK_BYTES;
-        g_lane_ctx[lane].uc_stack.ss_size = STACK_BYTES;
-        g_lane_ctx[lane].uc_link = nullptr;
-        makecontext(&g_lane_ctx[lane], run_lane_fiber, 0);
+    // mode 0: step_batch (8 warps/CTA); mode 1: prefill_seq on-chip fast path (8 warps/CTA,
+    // exercising both `s_reg` rows 0..63 and `sm_s_hi` rows 64..127 at `head_dim = 128`);
+    // mode 2: prefill_seq 1-warp CTA (exercising streaming fallback at `head_dim >= 48`).
+    g_n_warps = (mode == 0u) ? 8u : ((mode == 1u) ? 8u : 1u);
+    g_blockDim = {32u, g_n_warps, 1u};
+    const u32 total_threads = g_n_warps * 32u;
+
+    constexpr size_t STACK_BYTES = 32u * 1024u;
+    std::vector<char> stacks((size_t)total_threads * STACK_BYTES);
+    for (u32 tid = 0u; tid < total_threads; ++tid) {
+        g_shfl_buf[tid] = 0u;
+        g_threadIdx[tid] = {tid & 31u, tid >> 5u, 0u};
+        getcontext(&g_tid_ctx[tid]);
+        g_tid_ctx[tid].uc_stack.ss_sp = stacks.data() + (size_t)tid * STACK_BYTES;
+        g_tid_ctx[tid].uc_stack.ss_size = STACK_BYTES;
+        g_tid_ctx[tid].uc_link = nullptr;
+        makecontext(&g_tid_ctx[tid], run_lane_fiber, 0);
     }
-    g_lane = 0u;
-    swapcontext(&g_main_ctx, &g_lane_ctx[0]);
+    g_tid = 0u;
+    swapcontext(&g_main_ctx, &g_tid_ctx[0]);
 
     FILE* fout = fopen(argv[2], "wb");
     if (!fout) return 7;
@@ -3643,6 +3685,16 @@ int main(int argc, char** argv) {
                 let got_prefill = run_emu(&prefill_payload)?;
                 let p_out_len = t_prefill * inner;
                 assert_eq!(got_prefill.len(), p_out_len + p_conv_total + p_state_total);
+
+                // Also verify the `blockDim.y = 1` streaming fallback path on `prefill_seq`
+                // matches the `blockDim.y = 8` on-chip (`s_reg` + `sm_s_hi`) path bit-for-bit.
+                let mut fallback_prefill_payload = prefill_payload.clone();
+                fallback_prefill_payload[0..4].copy_from_slice(&2u32.to_le_bytes());
+                let got_prefill_fallback = run_emu(&fallback_prefill_payload)?;
+                assert_eq!(
+                    got_prefill_fallback, got_prefill,
+                    "{label} prefill_seq fallback (blockDim.y=1) vs on-chip (blockDim.y=8) bit mismatch for head_dim={head_dim}"
+                );
 
                 // Also run the same 5 tokens as 5 single-token decode steps via `step_batch`.
                 let mut seq_decode_payload = Vec::new();
@@ -4416,6 +4468,7 @@ int main(int argc, char** argv) {
 #include <vector>
 
 #define __global__
+#define __launch_bounds__(...)
 #define __device__
 #define __shared__
 #define __constant__
@@ -5560,6 +5613,7 @@ int main(int argc, char** argv) {
 #include <vector>
 
 #define __global__
+#define __launch_bounds__(...)
 #define __device__
 #define __shared__ static
 #define __constant__
@@ -5962,7 +6016,7 @@ int main(int argc, char** argv) {
 
         // ---- Fixture A: glm_small fused Q8_1 kernels ----
         const SM_COLS: usize = 3;
-        const SM_N: usize = 128;
+        const SM_N: usize = 2112;
         const SM_HID: usize = 64;
         const RMS_EPS: f32 = 1e-5;
         const HC_EPS: f32 = 1e-6;
@@ -6445,6 +6499,7 @@ int main(int argc, char** argv) {
 #include <vector>
 
 #define __global__
+#define __launch_bounds__(...)
 #define __device__
 #define __shared__ static
 #define __constant__
@@ -6611,7 +6666,7 @@ int main(int argc, char** argv) {
         });
     }
 
-    const u32 SM_COLS = 3u, SM_N = 128u, SM_HID = 64u;
+    const u32 SM_COLS = 3u, SM_N = 2112u, SM_HID = 64u;
     const float RMS_EPS = 1e-5f, HC_EPS = 1e-6f, SWIGLU_LIMIT = 10.0f;
     const u32 DSA_COLS = 3u, Q_RANK = 128u, LATENT = 64u, IDX_D = 64u, SLOT_MAX_TOK = 32u;
     const u32 TOPK_STRIDE = 8u, TOPK_SEL_STRIDE = 12u, TOPK_BUDGET = 2u;

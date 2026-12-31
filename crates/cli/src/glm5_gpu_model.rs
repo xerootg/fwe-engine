@@ -736,7 +736,7 @@ impl<B: GpuDeviceBackend> Glm5GpuModel<B> {
                 None
             };
 
-        let max_scratch_cols = max_seq_len.clamp(MAX_DECODE_COLUMNS, 256);
+        let max_scratch_cols = max_seq_len.clamp(MAX_DECODE_COLUMNS, 512);
         let executor = match Glm5GpuExecutor::new(
             dev,
             config,
@@ -801,9 +801,9 @@ fn estimate_arena_and_scratch_bytes(
             .saturating_mul(kda_slot)
             .saturating_add(dsa_layers.saturating_mul(dsa_slot)),
     );
-    // Proportional scratch headroom for up to 256 batched columns.
+    // Proportional scratch headroom for up to 512 batched columns.
     let scratch_reserve =
-        ((config.hidden() as u64) * 16_384).clamp(2 * 1024 * 1024, 64 * 1024 * 1024);
+        ((config.hidden() as u64) * 32_768).clamp(4 * 1024 * 1024, 192 * 1024 * 1024);
     arena_bytes.saturating_add(scratch_reserve)
 }
 

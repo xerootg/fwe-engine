@@ -65,6 +65,20 @@ impl Glm5GpuPrefillPolicy {
         }
     }
 
+    /// Returns whether routed MoE expert projections (`n_cols * top_k` routed pairs distributed
+    /// across `n_experts` experts) dispatch through expert-bucketed `IeeeInt8Tile` matrix-core
+    /// tiles rather than `IeeeLane32` per-pair GEMV.
+    ///
+    /// Requires `self.use_int8_tile(n_cols)` AND an average routed density of at least 4 column
+    /// pairs per expert (`n_cols * top_k >= 4 * n_experts`) so 32-column matrix-core tiles are
+    /// amortized rather than sparse 1-column tiles on small batches (for example, `n_cols >= 144`
+    /// on a 288-expert top-8 model, while still firing at `n_cols >= 16` on 4-expert top-2 test
+    /// fixtures).
+    #[must_use]
+    pub const fn use_moe_int8_tile(self, n_cols: usize, n_experts: usize, top_k: usize) -> bool {
+        self.use_int8_tile(n_cols) && n_cols.saturating_mul(top_k) >= n_experts.saturating_mul(4)
+    }
+
     /// Canonical [`ReferenceOrder`] identifying outputs produced under this prefill policy.
     #[must_use]
     pub const fn reference_order(self) -> ReferenceOrder {
@@ -983,7 +997,7 @@ impl Glm5IeeeReferenceRunner {
                             let mut m_gate = vec![0.0_f32; k * top_k * exp_inter];
                             let mut m_up = vec![0.0_f32; k * top_k * exp_inter];
                             let mut m_act = vec![0.0_f32; k * top_k * exp_inter];
-                            if policy.use_int8_tile(k) {
+                            if policy.use_moe_int8_tile(k, n_exp, top_k) {
                                 let x_row_bytes = q8_1_row_bytes(hidden)?;
                                 let g_bytes = g_layout.matrix_bytes();
                                 let u_bytes = u_layout.matrix_bytes();
@@ -1067,7 +1081,7 @@ impl Glm5IeeeReferenceRunner {
                             }
                         }
                         RoutedExperts::Sourced(source) => {
-                            let expert_policy = if policy.use_int8_tile(k) {
+                            let expert_policy = if policy.use_moe_int8_tile(k, n_exp, top_k) {
                                 Glm5GpuPrefillPolicy::IeeeInt8Tile { min_cols: 1 }
                             } else {
                                 Glm5GpuPrefillPolicy::IeeeLane32Only

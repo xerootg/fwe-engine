@@ -1525,9 +1525,8 @@ where
         let mut ref_out = vec![0.0_f32; k_cols * inner];
         let mut batched_slot3_outs: Vec<Vec<f32>> = Vec::with_capacity(n_steps);
 
-        let warps_per_blk = 2u32;
-        let step_grid = [((k_cols * heads) as u32).div_ceil(warps_per_blk), 1, 1];
-        let step_blk = [32, warps_per_blk, 1];
+        let step_grid = [(k_cols * heads) as u32, 1, 1];
+        let step_blk = [32, 8, 1];
 
         for (step_idx, (q, k, v, f, b, g)) in steps.iter().enumerate() {
             write_f32(backend, b_q, q)?;
@@ -1614,7 +1613,7 @@ where
         let (b_sg, p_sg) = alloc_zeroed(backend, host_kind, &mut pool, inner * 4)?;
         let (b_sout, p_sout) = alloc_zeroed(backend, host_kind, &mut pool, inner * 4)?;
 
-        let solo_grid = [(heads as u32).div_ceil(warps_per_blk), 1, 1];
+        let solo_grid = [heads as u32, 1, 1];
         for (step_idx, (q, k, v, f, b, g)) in steps.iter().enumerate() {
             write_f32(backend, b_sq, &q[2 * inner..3 * inner])?;
             write_f32(backend, b_sk, &k[2 * inner..3 * inner])?;
@@ -1692,11 +1691,13 @@ where
         let (b_pout, p_pout) =
             alloc_zeroed(backend, host_kind, &mut pool, prefill_tokens * inner * 4)?;
 
+        let prefill_grid = [heads as u32, 1, 1];
+        let prefill_blk = [32, 8, 1];
         backend
             .launch(
                 f_prefill,
-                solo_grid,
-                step_blk,
+                prefill_grid,
+                prefill_blk,
                 0,
                 &[
                     KernelArg::DevPtr(p_pre_conv),

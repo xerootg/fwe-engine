@@ -44,11 +44,29 @@ fn parse_args(args: &[String]) -> Result<Vec<GfxArch>, Box<dyn std::error::Error
     Ok(archs)
 }
 
+fn expected_readonly_weight_param_indices(kernel_name: &str) -> &'static [usize] {
+    if kernel_name.starts_with("fwe_glm_multi_gemv_") {
+        &[0, 3, 6, 9, 12, 15]
+    } else if kernel_name.starts_with("fwe_glm_moe_gemv_gate_up_") {
+        &[0, 1]
+    } else if kernel_name.starts_with("fwe_glm_gemv_")
+        || kernel_name.starts_with("fwe_glm_moe_gemv_")
+        || kernel_name.starts_with("fwe_glm_head_gemv_")
+        || kernel_name.starts_with("fwe_glm_int8_tile_")
+        || kernel_name.starts_with("fwe_glm_head_int8_tile_")
+        || kernel_name.starts_with("fwe_glm_moe_int8_tile_")
+    {
+        &[0]
+    } else {
+        &[]
+    }
+}
+
 fn verify_declared_entry_points(
     entry_points: &[&CStr],
     compiled_units: &[CompiledModule],
 ) -> Result<(), String> {
-    let mut exported = std::collections::HashSet::new();
+    let mut exported = std::collections::HashMap::new();
     for module in compiled_units {
         let kernels = parse_code_object_kernels(module.as_bytes()).map_err(|err| {
             format!(
@@ -56,16 +74,30 @@ fn verify_declared_entry_points(
                 module.unit_name()
             )
         })?;
-        exported.extend(kernels.into_keys());
+        exported.extend(kernels);
     }
     for &sym in entry_points {
         let name = sym
             .to_str()
             .map_err(|_| "non-UTF-8 kernel entry point name".to_owned())?;
-        if !exported.contains(name) {
+        let Some(specs) = exported.get(name) else {
             return Err(format!(
                 "declared kernel entry point `{name}` missing from compiled HIP ELF code objects"
             ));
+        };
+        // Zero-copy GGUF `register_shards` and `ExpertBank` `register_host` produce read-only
+        // `DevicePtr`s, which `HipBackend::launch` refuses to pass to any parameter whose AMDHSA
+        // `.actual_access` metadata is not `"read_only"`. Enforce that invariant statically here
+        // so `ptrtoint` escapes cannot regress read-only weight ABI metadata in CI.
+        for &idx in expected_readonly_weight_param_indices(name) {
+            match specs.get(idx).map(|s| s.kind()) {
+                Some(HipParamKind::GlobalBuffer { writable: false }) => {}
+                other => {
+                    return Err(format!(
+                        "kernel `{name}` weight parameter #{idx} must export read-only AMDHSA `.actual_access`, got {other:?}"
+                    ));
+                }
+            }
         }
     }
     Ok(())
