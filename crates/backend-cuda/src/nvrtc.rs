@@ -403,6 +403,9 @@ mod imp {
         let mut opts = vec![arch_opt.as_ptr()];
         if fast_math {
             opts.push(c"--use_fast_math".as_ptr());
+        } else {
+            opts.push(c"--fmad=false".as_ptr());
+            opts.push(c"--ftz=false".as_ptr());
         }
         let opt_count = c_int::try_from(opts.len())
             .map_err(|_| BackendError::InvalidCapability("too many NVRTC options"))?;
@@ -569,7 +572,7 @@ mod tests {
         let bundle = CudaKernelBundle;
         assert_eq!(bundle.units().len(), 4);
         let entries = bundle.entry_points();
-        assert_eq!(entries.len(), 33);
+        assert_eq!(entries.len(), 34);
         for (i, &sym) in entries.iter().enumerate() {
             assert!(!sym.to_bytes().is_empty());
             assert!(

@@ -1484,8 +1484,10 @@ mod device_tests {
     use fwe_backend_gpu_kernels::GLM_MMVQ_UNIT;
     use fwe_core::digest::fork_fnv1a64_bytes;
     use fwe_core::ieee_lane32::{
-        IeeeDotWeight, q8_1_row_bytes, quantize_q8_1_row, vec_dot_ieee_lane32,
+        IeeeDotWeight, Q8_1_BLOCK_BYTES, Q81Block, q8_1_row_bytes, quantize_q8_1_row,
+        vec_dot_ieee_lane32,
     };
+    use fwe_core::quant::QuantError;
     use fwe_formats::gguf::{GgmlType, ShardedGgufFile};
     use fwe_formats::gguf_writer::{GgufKv, GgufTensorData, write_gguf_file};
 
@@ -1794,6 +1796,7 @@ mod device_tests {
         let opts = CompileOptions::engine().with_prelude(HIP_PRELUDE);
         let compiled = compiler.compile(&GLM_MMVQ_UNIT, hip.profile().target().id(), &opts)?;
         let module = hip.load_module(&compiled)?;
+        let quantize_fn = hip.function(module, c"fwe_glm_quantize_q8_1")?;
         let q8_0_fn = hip.function(module, c"fwe_glm_gemv_q8_0_k_col")?;
         let q4_k_fn = hip.function(module, c"fwe_glm_gemv_q4_k_k_col")?;
         let q5_k_fn = hip.function(module, c"fwe_glm_gemv_q5_k_k_col")?;
@@ -1826,6 +1829,14 @@ mod device_tests {
                 acts[c * IN_DIM + i] = (((i + c * 29) as f32) * 0.037).sin() * 0.5;
             }
         }
+        // Exercise the subnormal `2^24` prescale path on block 0 of column 0.
+        let min_norm = f32::from_bits(0x0080_0000);
+        acts[0..32].fill(0.0);
+        acts[0] = min_norm;
+        acts[1] = -0.5_f32 * min_norm;
+        acts[2] = 0.25_f32 * min_norm;
+        acts[3] = f32::from_bits(0x0000_0001);
+
         let y_row_bytes = q8_1_row_bytes(IN_DIM)?;
         let mut y_q8_1 = vec![0_u8; MAX_K * y_row_bytes];
         for c in 0..MAX_K {
@@ -1834,6 +1845,93 @@ mod device_tests {
                 &mut y_q8_1[c * y_row_bytes..(c + 1) * y_row_bytes],
             )?;
         }
+
+        let x_bytes: Vec<u8> = acts.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x_host = hip.alloc_host(x_bytes.len(), HostKind::Coherent)?;
+        hip.host_slice_mut(x_host)?.copy_from_slice(&x_bytes);
+        let x_ptr = x_host
+            .mapped_device_ptr()
+            .ok_or(BackendError::InvalidCapability(
+                "Q8_1 quantization inputs require a device-mapped coherent host buffer",
+            ))?;
+        let y_host = hip.alloc_host(y_q8_1.len(), HostKind::Coherent)?;
+        let y_ptr = y_host
+            .mapped_device_ptr()
+            .ok_or(BackendError::InvalidCapability(
+                "GEMV activations require a device-mapped coherent host buffer",
+            ))?;
+
+        let nb = (IN_DIM / 32) as u32;
+        for &k in &[1_usize, 3, MAX_K] {
+            hip.host_slice_mut(y_host)?.fill(0xa5);
+            hip.launch(
+                quantize_fn,
+                [(nb * (k as u32)).div_ceil(ROWS_PER_BLOCK), 1, 1],
+                [32, ROWS_PER_BLOCK, 1],
+                0,
+                &[
+                    KernelArg::DevPtr(x_ptr),
+                    KernelArg::DevPtr(y_ptr),
+                    KernelArg::U32(IN_DIM as u32),
+                    KernelArg::U32(k as u32),
+                ],
+                StreamHandle::DEFAULT,
+            )?;
+            hip.synchronize(StreamHandle::DEFAULT)?;
+            assert_eq!(
+                &hip.host_slice(y_host)?[..k * y_row_bytes],
+                &y_q8_1[..k * y_row_bytes],
+                "fwe_glm_quantize_q8_1 differed from quantize_q8_1_row at k={k}"
+            );
+        }
+
+        // Verify non-finite and binary16-overflow blocks emit deterministic 0x7e00 headers.
+        let mut nf_acts = vec![1.0_f32; 96];
+        nf_acts[19] = f32::NAN;
+        nf_acts[32 + 7] = f32::INFINITY;
+        nf_acts[64 + 3] = 1.0e8_f32;
+        let nf_in_bytes: Vec<u8> = nf_acts.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let nf_in_host = hip.alloc_host(nf_in_bytes.len(), HostKind::Coherent)?;
+        hip.host_slice_mut(nf_in_host)?
+            .copy_from_slice(&nf_in_bytes);
+        let nf_in_ptr = nf_in_host
+            .mapped_device_ptr()
+            .ok_or(BackendError::InvalidCapability(
+                "Q8_1 non-finite inputs require a device-mapped coherent host buffer",
+            ))?;
+        let nf_out_host = hip.alloc_host(3 * Q8_1_BLOCK_BYTES, HostKind::Coherent)?;
+        hip.host_slice_mut(nf_out_host)?.fill(0xa5);
+        let nf_out_ptr = nf_out_host
+            .mapped_device_ptr()
+            .ok_or(BackendError::InvalidCapability(
+                "Q8_1 non-finite outputs require a device-mapped coherent host buffer",
+            ))?;
+        hip.launch(
+            quantize_fn,
+            [1, 1, 1],
+            [32, 4, 1],
+            0,
+            &[
+                KernelArg::DevPtr(nf_in_ptr),
+                KernelArg::DevPtr(nf_out_ptr),
+                KernelArg::U32(96),
+                KernelArg::U32(1),
+            ],
+            StreamHandle::DEFAULT,
+        )?;
+        hip.synchronize(StreamHandle::DEFAULT)?;
+        for blk in hip
+            .host_slice(nf_out_host)?
+            .as_chunks::<Q8_1_BLOCK_BYTES>()
+            .0
+        {
+            assert_eq!(&blk[0..4], &[0x00, 0x7e, 0x00, 0x7e]);
+            assert_eq!(&blk[4..Q8_1_BLOCK_BYTES], &[0_u8; 32]);
+            assert_eq!(Q81Block::from_array(blk), Err(QuantError::NonFiniteInput));
+        }
+        hip.free_host(nf_out_host)?;
+        hip.free_host(nf_in_host)?;
+
         let iq2_grid_bytes: Vec<u8> = fwe_core::ggml_quant::IQ2XS_GRID
             .iter()
             .flat_map(|v| v.to_le_bytes())
@@ -1860,13 +1958,6 @@ mod device_tests {
                 .ok_or(BackendError::InvalidCapability(
                     "the IQ3_XXS grid requires a device-mapped coherent host buffer",
                 ))?;
-        let y_host = hip.alloc_host(y_q8_1.len(), HostKind::Coherent)?;
-        hip.host_slice_mut(y_host)?.copy_from_slice(&y_q8_1);
-        let y_ptr = y_host
-            .mapped_device_ptr()
-            .ok_or(BackendError::InvalidCapability(
-                "GEMV activations require a device-mapped coherent host buffer",
-            ))?;
 
         for (weight, func) in cases {
             let qtype = weight.quant_type();
@@ -1976,6 +2067,7 @@ mod device_tests {
             hip.free_host(w_host)?;
         }
         hip.free_host(y_host)?;
+        hip.free_host(x_host)?;
         hip.free_host(iq2_grid_host)?;
         hip.free_host(iq3_grid_host)?;
         assert_eq!(hip.memory_plan().registered_host_bytes(), 0);

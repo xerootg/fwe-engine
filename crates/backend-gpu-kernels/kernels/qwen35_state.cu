@@ -10,55 +10,8 @@ __device__ __forceinline__ float clamp_f32(float x, float lo, float hi) {
     return fminf(fmaxf(x, lo), hi);
 }
 
-// Exact IEEE-754 binary32 -> binary16 round-to-nearest-even matching `fwe_core::quant::f32_to_f16`.
 __device__ __forceinline__ u16 f32_to_f16(float x) {
-    u32 bits = fwe_float_as_uint(x);
-    u16 sign = (u16)((bits >> 16) & 0x8000u);
-    int exp  = (int)((bits >> 23) & 0xffu);
-    u32 frac = bits & 0x007fffffu;
-
-    if (exp == 0xff) {
-        if (frac == 0u) {
-            return (u16)(sign | 0x7c00u);
-        }
-        u16 payload = (u16)(frac >> 13);
-        if (payload == 0u) payload = 1u;
-        return (u16)(sign | 0x7e00u | payload);
-    }
-
-    int unbiased = exp - 127;
-    if (unbiased > 15) {
-        return (u16)(sign | 0x7c00u);
-    }
-    if (unbiased < -25) {
-        return sign;
-    }
-    if (unbiased < -14) {
-        u32 mant = frac | 0x00800000u;
-        u32 shift = (u32)(-14 - unbiased) + 13u;
-        u32 half = 1u << (shift - 1u);
-        u32 rem = mant & ((1u << shift) - 1u);
-        u32 rounded = mant >> shift;
-        if (rem > half || (rem == half && (rounded & 1u) != 0u)) {
-            rounded += 1u;
-        }
-        return (u16)(sign | (u16)rounded);
-    }
-
-    u32 exp16 = (u32)(unbiased + 15);
-    u32 rem = frac & 0x1fffu;
-    u32 rounded = frac >> 13;
-    if (rem > 0x1000u || (rem == 0x1000u && (rounded & 1u) != 0u)) {
-        rounded += 1u;
-        if (rounded == 0x0400u) {
-            u32 next_exp = exp16 + 1u;
-            if (next_exp >= 31u) {
-                return (u16)(sign | 0x7c00u);
-            }
-            return (u16)(sign | ((u16)next_exp << 10));
-        }
-    }
-    return (u16)(sign | ((u16)exp16 << 10) | (u16)rounded);
+    return fwe_f32_to_f16(x);
 }
 
 __device__ __forceinline__ double block_reduce_sum_f64(

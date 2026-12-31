@@ -3556,3 +3556,427 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "cuda-device-tests", target_os = "linux"))]
+mod device_tests {
+    use std::sync::Mutex;
+
+    use fwe_backend_gpu_kernels::{
+        CUDA_PRELUDE, DEVICE_PROBE_INPUTS, DEVICE_PROBE_UNIT, GLM_MMVQ_UNIT, REQUIRED_WARP_LANES,
+    };
+    use fwe_core::backend::{CompileOptions, DeviceCodeCompiler, DeviceTarget};
+    use fwe_core::ggml_quant::{IQ2XS_GRID, IQ3XXS_GRID, write_block_scale_headers};
+    use fwe_core::ieee_lane32::{
+        IeeeDotWeight, Q8_1_BLOCK_BYTES, Q81Block, q8_1_row_bytes, quantize_q8_1_row,
+        vec_dot_ieee_lane32,
+    };
+    use fwe_core::quant::QuantError;
+
+    use super::*;
+    use crate::nvrtc::NvrtcCompiler;
+
+    /// Serializes live CUDA device tests on device 0.
+    static DEVICE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    const TEST_VRAM_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+    const TEST_MAX_STAGING_DIM: usize = 4096;
+
+    #[test]
+    fn device_probe_matches_ieee_lane32_contract() -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = DEVICE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cuda = CudaBackend::initialize_with_limits(
+            0,
+            TEST_VRAM_BUDGET_BYTES,
+            TEST_MAX_STAGING_DIM,
+            TEST_MAX_STAGING_DIM,
+        )?;
+
+        let opts = CompileOptions::engine().with_prelude(CUDA_PRELUDE);
+        let compiled = NvrtcCompiler.compile(&DEVICE_PROBE_UNIT, cuda.target().id(), &opts)?;
+        let module = cuda.load_module(&compiled)?;
+        let raw_mad_fn = cuda.function(module, c"fwe_device_probe_raw_mad")?;
+        let probe_fn = cuda.function(module, c"fwe_device_probe")?;
+
+        let in_host = cuda.alloc_host(32, HostKind::Mapped)?;
+        let out_host = cuda.alloc_host(32, HostKind::Mapped)?;
+        let in_ptr = in_host
+            .mapped_device_ptr()
+            .ok_or(BackendError::InvalidCapability(
+                "Mapped CUDA host buffer must provide a DevicePtr",
+            ))?;
+        let out_ptr = out_host
+            .mapped_device_ptr()
+            .ok_or(BackendError::InvalidCapability(
+                "Mapped CUDA host buffer must provide a DevicePtr",
+            ))?;
+
+        let in_bytes: Vec<u8> = DEVICE_PROBE_INPUTS
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        cuda.host_slice_mut(in_host)?.copy_from_slice(&in_bytes);
+        cuda.host_slice_mut(out_host)?.fill(0);
+
+        let args = [KernelArg::DevPtr(in_ptr), KernelArg::DevPtr(out_ptr)];
+        cuda.launch(
+            raw_mad_fn,
+            [1, 1, 1],
+            [32, 1, 1],
+            0,
+            &args,
+            StreamHandle::DEFAULT,
+        )?;
+        cuda.launch(
+            probe_fn,
+            [1, 1, 1],
+            [32, 1, 1],
+            0,
+            &args,
+            StreamHandle::DEFAULT,
+        )?;
+        cuda.synchronize(StreamHandle::DEFAULT)?;
+
+        let readback = cuda.host_slice(out_host)?;
+        let words: Vec<u32> = readback
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect();
+        assert_eq!(words.len(), 8);
+
+        let a = f32::from_bits(DEVICE_PROBE_INPUTS[0]);
+        let b = f32::from_bits(DEVICE_PROBE_INPUTS[1]);
+        let c = f32::from_bits(DEVICE_PROBE_INPUTS[2]);
+        let sub_in = f32::from_bits(DEVICE_PROBE_INPUTS[3]);
+        let min_sub = f32::from_bits(DEVICE_PROBE_INPUTS[4]);
+        let dot = DEVICE_PROBE_INPUTS[5]
+            .to_le_bytes()
+            .into_iter()
+            .zip(DEVICE_PROBE_INPUTS[6].to_le_bytes())
+            .map(|(x, y)| i32::from(x as i8) * i32::from(y as i8))
+            .sum::<i32>()
+            + (DEVICE_PROBE_INPUTS[7] as i32);
+
+        assert_eq!(
+            words[0],
+            (a * b + c).to_bits(),
+            "raw multiply-add contracted"
+        );
+        assert_eq!(
+            words[1],
+            (a * b + c).to_bits(),
+            "guarded multiply-add contracted"
+        );
+        assert_eq!(
+            words[2],
+            a.mul_add(b, c).to_bits(),
+            "explicit fma did not fuse"
+        );
+        assert_eq!(words[3], (sub_in * 0.5).to_bits(), "subnormal half flushed");
+        assert_eq!(words[4], (min_sub * 1.0).to_bits(), "min subnormal flushed");
+        assert_eq!(
+            words[5],
+            (min_sub + min_sub).to_bits(),
+            "subnormal sum flushed"
+        );
+        assert_eq!(words[6], dot as u32, "fwe_dp4a signed 4-byte dot mismatch");
+        assert_eq!(words[7], REQUIRED_WARP_LANES, "warp lane count mismatch");
+
+        cuda.free_host(out_host)?;
+        cuda.free_host(in_host)?;
+        Ok(())
+    }
+
+    #[test]
+    fn glm_mmvq_quantize_and_gemv_rows_match_ieee_lane32_bits_across_k_and_batch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = DEVICE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cuda = CudaBackend::initialize_with_limits(
+            0,
+            TEST_VRAM_BUDGET_BYTES,
+            TEST_MAX_STAGING_DIM,
+            TEST_MAX_STAGING_DIM,
+        )?;
+
+        let opts = CompileOptions::engine().with_prelude(CUDA_PRELUDE);
+        let compiled = NvrtcCompiler.compile(&GLM_MMVQ_UNIT, cuda.target().id(), &opts)?;
+        let module = cuda.load_module(&compiled)?;
+        let quantize_fn = cuda.function(module, c"fwe_glm_quantize_q8_1")?;
+        let q8_0_fn = cuda.function(module, c"fwe_glm_gemv_q8_0_k_col")?;
+        let q4_k_fn = cuda.function(module, c"fwe_glm_gemv_q4_k_k_col")?;
+        let q5_k_fn = cuda.function(module, c"fwe_glm_gemv_q5_k_k_col")?;
+        let q6_k_fn = cuda.function(module, c"fwe_glm_gemv_q6_k_k_col")?;
+        let q2_k_fn = cuda.function(module, c"fwe_glm_gemv_q2_k_k_col")?;
+        let q3_k_fn = cuda.function(module, c"fwe_glm_gemv_q3_k_k_col")?;
+        let iq2_xs_fn = cuda.function(module, c"fwe_glm_gemv_iq2_xs_k_col")?;
+        let iq3_xxs_fn = cuda.function(module, c"fwe_glm_gemv_iq3_xxs_k_col")?;
+        let iq4_xs_fn = cuda.function(module, c"fwe_glm_gemv_iq4_xs_k_col")?;
+
+        const IN_DIM: usize = 512;
+        const OUT_DIM: usize = 7;
+        const MAX_K: usize = 8;
+        const ROWS_PER_BLOCK: u32 = 4;
+        let cases: [(IeeeDotWeight, FnHandle); 9] = [
+            (IeeeDotWeight::Q8_0, q8_0_fn),
+            (IeeeDotWeight::Q4K, q4_k_fn),
+            (IeeeDotWeight::Q5K, q5_k_fn),
+            (IeeeDotWeight::Q6K, q6_k_fn),
+            (IeeeDotWeight::Q2K, q2_k_fn),
+            (IeeeDotWeight::Q3K, q3_k_fn),
+            (IeeeDotWeight::Iq2Xs, iq2_xs_fn),
+            (IeeeDotWeight::Iq3Xxs, iq3_xxs_fn),
+            (IeeeDotWeight::Iq4Xs, iq4_xs_fn),
+        ];
+
+        let mut acts = vec![0.0_f32; MAX_K * IN_DIM];
+        for c in 0..MAX_K {
+            for i in 0..IN_DIM {
+                acts[c * IN_DIM + i] = (((i + c * 29) as f32) * 0.037).sin() * 0.5;
+            }
+        }
+        // Exercise the subnormal `2^24` prescale path on block 0 of column 0.
+        let min_norm = f32::from_bits(0x0080_0000);
+        acts[0..32].fill(0.0);
+        acts[0] = min_norm;
+        acts[1] = -0.5_f32 * min_norm;
+        acts[2] = 0.25_f32 * min_norm;
+        acts[3] = f32::from_bits(0x0000_0001);
+
+        let y_row_bytes = q8_1_row_bytes(IN_DIM)?;
+        let mut expected_q8_1 = vec![0_u8; MAX_K * y_row_bytes];
+        for c in 0..MAX_K {
+            quantize_q8_1_row(
+                &acts[c * IN_DIM..(c + 1) * IN_DIM],
+                &mut expected_q8_1[c * y_row_bytes..(c + 1) * y_row_bytes],
+            )?;
+        }
+
+        let x_bytes: Vec<u8> = acts.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let x_host = cuda.alloc_host(x_bytes.len(), HostKind::Mapped)?;
+        cuda.host_slice_mut(x_host)?.copy_from_slice(&x_bytes);
+        let x_ptr = x_host
+            .mapped_device_ptr()
+            .ok_or(BackendError::InvalidCapability(
+                "Mapped CUDA host buffer must provide a DevicePtr",
+            ))?;
+        let y_host = cuda.alloc_host(expected_q8_1.len(), HostKind::Mapped)?;
+        let y_ptr = y_host
+            .mapped_device_ptr()
+            .ok_or(BackendError::InvalidCapability(
+                "Mapped CUDA host buffer must provide a DevicePtr",
+            ))?;
+
+        let nb = (IN_DIM / 32) as u32;
+        for &k in &[1_usize, 3, MAX_K] {
+            cuda.host_slice_mut(y_host)?.fill(0xa5);
+            cuda.launch(
+                quantize_fn,
+                [(nb * (k as u32)).div_ceil(ROWS_PER_BLOCK), 1, 1],
+                [32, ROWS_PER_BLOCK, 1],
+                0,
+                &[
+                    KernelArg::DevPtr(x_ptr),
+                    KernelArg::DevPtr(y_ptr),
+                    KernelArg::U32(IN_DIM as u32),
+                    KernelArg::U32(k as u32),
+                ],
+                StreamHandle::DEFAULT,
+            )?;
+            cuda.synchronize(StreamHandle::DEFAULT)?;
+            assert_eq!(
+                &cuda.host_slice(y_host)?[..k * y_row_bytes],
+                &expected_q8_1[..k * y_row_bytes],
+                "fwe_glm_quantize_q8_1 differed from quantize_q8_1_row at k={k}"
+            );
+        }
+
+        // Verify non-finite and binary16-overflow blocks emit deterministic 0x7e00 headers.
+        let mut nf_acts = vec![1.0_f32; 96];
+        nf_acts[19] = f32::NAN;
+        nf_acts[32 + 7] = f32::INFINITY;
+        nf_acts[64 + 3] = 1.0e8_f32;
+        let nf_in_bytes: Vec<u8> = nf_acts.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let nf_in_host = cuda.alloc_host(nf_in_bytes.len(), HostKind::Mapped)?;
+        cuda.host_slice_mut(nf_in_host)?
+            .copy_from_slice(&nf_in_bytes);
+        let nf_in_ptr = nf_in_host
+            .mapped_device_ptr()
+            .ok_or(BackendError::InvalidCapability(
+                "Mapped CUDA host buffer must provide a DevicePtr",
+            ))?;
+        let nf_out_host = cuda.alloc_host(3 * Q8_1_BLOCK_BYTES, HostKind::Mapped)?;
+        cuda.host_slice_mut(nf_out_host)?.fill(0xa5);
+        let nf_out_ptr = nf_out_host
+            .mapped_device_ptr()
+            .ok_or(BackendError::InvalidCapability(
+                "Mapped CUDA host buffer must provide a DevicePtr",
+            ))?;
+        cuda.launch(
+            quantize_fn,
+            [1, 1, 1],
+            [32, 4, 1],
+            0,
+            &[
+                KernelArg::DevPtr(nf_in_ptr),
+                KernelArg::DevPtr(nf_out_ptr),
+                KernelArg::U32(96),
+                KernelArg::U32(1),
+            ],
+            StreamHandle::DEFAULT,
+        )?;
+        cuda.synchronize(StreamHandle::DEFAULT)?;
+        for blk in cuda
+            .host_slice(nf_out_host)?
+            .as_chunks::<Q8_1_BLOCK_BYTES>()
+            .0
+        {
+            assert_eq!(&blk[0..4], &[0x00, 0x7e, 0x00, 0x7e]);
+            assert_eq!(&blk[4..Q8_1_BLOCK_BYTES], &[0_u8; 32]);
+            assert_eq!(Q81Block::from_array(blk), Err(QuantError::NonFiniteInput));
+        }
+        cuda.free_host(nf_out_host)?;
+        cuda.free_host(nf_in_host)?;
+
+        let iq2_grid_bytes: Vec<u8> = IQ2XS_GRID.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let iq3_grid_bytes: Vec<u8> = IQ3XXS_GRID.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let iq2_grid_host = cuda.alloc_host(iq2_grid_bytes.len(), HostKind::Mapped)?;
+        cuda.host_slice_mut(iq2_grid_host)?
+            .copy_from_slice(&iq2_grid_bytes);
+        let iq2_grid_ptr =
+            iq2_grid_host
+                .mapped_device_ptr()
+                .ok_or(BackendError::InvalidCapability(
+                    "Mapped CUDA host buffer must provide a DevicePtr",
+                ))?;
+        let iq3_grid_host = cuda.alloc_host(iq3_grid_bytes.len(), HostKind::Mapped)?;
+        cuda.host_slice_mut(iq3_grid_host)?
+            .copy_from_slice(&iq3_grid_bytes);
+        let iq3_grid_ptr =
+            iq3_grid_host
+                .mapped_device_ptr()
+                .ok_or(BackendError::InvalidCapability(
+                    "Mapped CUDA host buffer must provide a DevicePtr",
+                ))?;
+        let out_host = cuda.alloc_host(MAX_K * OUT_DIM * 4, HostKind::Mapped)?;
+        let out_ptr = out_host
+            .mapped_device_ptr()
+            .ok_or(BackendError::InvalidCapability(
+                "Mapped CUDA host buffer must provide a DevicePtr",
+            ))?;
+
+        for (weight, func) in cases {
+            let qtype = weight.quant_type();
+            let row_bytes = qtype.row_bytes(IN_DIM)?;
+            let mut raw = vec![0_u8; OUT_DIM * row_bytes];
+            for r in 0..OUT_DIM {
+                let row = &mut raw[r * row_bytes..(r + 1) * row_bytes];
+                for (idx, b) in row.iter_mut().enumerate() {
+                    *b = ((r * 19 + idx * 37 + 7) & 0xff) as u8;
+                }
+                let scale_f16: u16 = match r % 3 {
+                    0 => 0x2c00,
+                    1 => 0xac00,
+                    _ => 0x0001,
+                };
+                for sb in row.chunks_exact_mut(qtype.block_bytes()) {
+                    write_block_scale_headers(qtype, sb, scale_f16, 0x2800);
+                }
+            }
+            let w_host = cuda.alloc_host(raw.len(), HostKind::Mapped)?;
+            cuda.host_slice_mut(w_host)?.copy_from_slice(&raw);
+            let w_ptr = w_host
+                .mapped_device_ptr()
+                .ok_or(BackendError::InvalidCapability(
+                    "Mapped CUDA host buffer must provide a DevicePtr",
+                ))?;
+
+            let mut single_row_out = [0_u32; OUT_DIM];
+            for (k_idx, &k) in [1_usize, 3, MAX_K].iter().enumerate() {
+                let out_bytes = k * OUT_DIM * 4;
+                let mut args = vec![
+                    KernelArg::DevPtr(w_ptr),
+                    KernelArg::DevPtr(y_ptr),
+                    KernelArg::DevPtr(out_ptr),
+                    KernelArg::U32(IN_DIM as u32),
+                    KernelArg::U32(OUT_DIM as u32),
+                    KernelArg::U32(k as u32),
+                ];
+                if weight == IeeeDotWeight::Iq2Xs {
+                    args.insert(1, KernelArg::DevPtr(iq2_grid_ptr));
+                } else if weight == IeeeDotWeight::Iq3Xxs {
+                    args.insert(1, KernelArg::DevPtr(iq3_grid_ptr));
+                }
+                cuda.launch(
+                    func,
+                    [(OUT_DIM as u32).div_ceil(ROWS_PER_BLOCK), 1, 1],
+                    [32, ROWS_PER_BLOCK, 1],
+                    0,
+                    &args,
+                    StreamHandle::DEFAULT,
+                )?;
+                cuda.synchronize(StreamHandle::DEFAULT)?;
+                let got: Vec<f32> = cuda.host_slice(out_host)?[..out_bytes]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|w| f32::from_le_bytes(*w))
+                    .collect();
+
+                for c in 0..k {
+                    let y_col = &expected_q8_1[c * y_row_bytes..(c + 1) * y_row_bytes];
+                    for r in 0..OUT_DIM {
+                        let row_slice = &raw[r * row_bytes..(r + 1) * row_bytes];
+                        let expected = vec_dot_ieee_lane32(weight, row_slice, y_col)?;
+                        let got_bits = got[c * OUT_DIM + r].to_bits();
+                        assert_eq!(
+                            got_bits,
+                            expected.to_bits(),
+                            "{qtype:?} k={k} column {c} row {r}: CUDA device bits differ from IeeeLane32"
+                        );
+                        if c == 0 {
+                            if k_idx == 0 {
+                                single_row_out[r] = got_bits;
+                            } else {
+                                assert_eq!(
+                                    got_bits, single_row_out[r],
+                                    "{qtype:?} k={k} row {r}: batch composition changed the row bits"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut swapped_differs = false;
+            for r in 0..OUT_DIM {
+                let row_slice = &raw[r * row_bytes..(r + 1) * row_bytes];
+                let wrong = vec_dot_ieee_lane32(
+                    weight,
+                    row_slice,
+                    &expected_q8_1[y_row_bytes..2 * y_row_bytes],
+                )?;
+                if wrong.to_bits() != single_row_out[r] {
+                    swapped_differs = true;
+                }
+            }
+            assert!(
+                swapped_differs,
+                "{qtype:?}: swapped-column reference matched everywhere; the gate cannot fail"
+            );
+
+            cuda.free_host(w_host)?;
+        }
+
+        cuda.free_host(out_host)?;
+        cuda.free_host(iq3_grid_host)?;
+        cuda.free_host(iq2_grid_host)?;
+        cuda.free_host(y_host)?;
+        cuda.free_host(x_host)?;
+        Ok(())
+    }
+}
