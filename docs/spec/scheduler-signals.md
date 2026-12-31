@@ -589,7 +589,7 @@ it gone marks it too.
 
 `fwe serve --shutdown-timeout-ms MS` (environment fallback `FWE_SHUTDOWN_TIMEOUT_MS`,
 default `25000`, sized inside Kubernetes' default 30 s `terminationGracePeriodSeconds`;
-under plain `docker stop`, whose default timeout is 10 s, raise `--time` /
+under plain `docker stop`, whose default timeout is 10 s, raise `-t` / `--timeout` or
 `stop_grace_period` above `--shutdown-timeout-ms` plus flush time or lower
 `--shutdown-timeout-ms`) bounds the drain; `0` cancels already-admitted requests
 immediately. While draining:

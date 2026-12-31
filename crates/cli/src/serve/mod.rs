@@ -78,8 +78,8 @@ pub(super) const DEFAULT_CHECKPOINT_MIN_STEP: usize = 8192;
 /// Default graceful-shutdown drain budget in milliseconds
 /// (`--shutdown-timeout-ms` / `FWE_SHUTDOWN_TIMEOUT_MS`), sized to sit inside
 /// Kubernetes' default 30 s `terminationGracePeriodSeconds` (under plain `docker stop`,
-/// whose default timeout is 10 s, raise `--time` / `stop_grace_period` above the drain
-/// budget plus flush time or pass a smaller `--shutdown-timeout-ms`).
+/// whose default timeout is 10 s, raise `-t` / `--timeout` or `stop_grace_period` above
+/// the drain budget plus flush time or pass a smaller `--shutdown-timeout-ms`).
 pub(super) const DEFAULT_SHUTDOWN_TIMEOUT_MS: u64 = 25_000;
 /// Pause between idle shutdown polls while the worker waits for work.
 const IDLE_SHUTDOWN_POLL: Duration = Duration::from_millis(10);

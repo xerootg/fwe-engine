@@ -397,3 +397,82 @@ fn sigterm_and_sigint_shut_down_cleanly_and_flush_the_disk_cache() -> TestResult
     drop(held_stream);
     Ok(())
 }
+
+/// Parses the `SigCgt` caught-signal bitmask from `/proc/<pid>/status`. Bit `sig - 1`
+/// is set once the child has installed an explicit `sigaction` handler for `sig`.
+#[cfg(target_os = "linux")]
+fn caught_signal_mask(pid: u32) -> Result<u64, Box<dyn std::error::Error>> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+    for line in status.lines() {
+        if let Some(hex) = line.strip_prefix("SigCgt:") {
+            return Ok(u64::from_str_radix(hex.trim(), 16)?);
+        }
+    }
+    Err("missing SigCgt field in /proc/<pid>/status".into())
+}
+
+/// While `fwe serve` is still opening/loading the checkpoint (blocked on a FIFO after
+/// `arm_process_shutdown` installed its `SIGINT` and `SIGTERM` handlers), the very first
+/// `SIGTERM` or `SIGINT` exits immediately with `128 + sig` (`143` / `130`) instead of
+/// latching or waiting for the load to finish.
+#[test]
+#[cfg(target_os = "linux")]
+fn startup_signals_during_checkpoint_open_exit_immediately() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let fifo = tmp.path().join("blocking-checkpoint.gguf");
+    let mkfifo_status = Command::new("mkfifo").arg(&fifo).status()?;
+    assert!(mkfifo_status.success(), "mkfifo failed: {mkfifo_status}");
+
+    // Linux `SigCgt` bit `sig - 1`: SIGINT (2) -> `1 << 1`, SIGTERM (15) -> `1 << 14`.
+    let both_caught = (1_u64 << 1) | (1_u64 << 14);
+    for (kind, expected_code) in [
+        (ShutdownSignalKind::Terminate, 143),
+        (ShutdownSignalKind::Interrupt, 130),
+    ] {
+        let mut guard = ChildGuard(
+            Command::new(env!("CARGO_BIN_EXE_fwe"))
+                .arg("serve")
+                .arg(&fifo)
+                .args(["--host", "127.0.0.1", "--port", "0", "--api-key", API_KEY])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?,
+        );
+        let pid = guard.0.id();
+        let install_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = guard.0.try_wait()? {
+                return Err(format!("server exited unexpectedly before signal: {status:?}").into());
+            }
+            if (caught_signal_mask(pid)? & both_caught) == both_caught {
+                break;
+            }
+            if Instant::now() > install_deadline {
+                return Err("server never installed SIGINT/SIGTERM handlers during startup".into());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let started = Instant::now();
+        send_shutdown_signal(pid, kind)?;
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        let exit_code = loop {
+            if let Some(status) = guard.0.try_wait()? {
+                break status.code();
+            }
+            if Instant::now() > wait_deadline {
+                return Err(
+                    format!("startup {kind:?} was swallowed instead of exiting at once").into(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            exit_code,
+            Some(expected_code),
+            "first {kind:?} during model load must exit immediately with {expected_code}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+    Ok(())
+}

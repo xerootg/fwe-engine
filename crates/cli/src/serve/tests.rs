@@ -18224,30 +18224,28 @@ fn shutdown_flush_drains_queued_spills_before_reserving_and_orders_fake_engine_e
             seq_r1 < seq_r2 && seq_r2 < seq_q1 && seq_q1 < seq_q2,
             "FakeEngine disk sequences must follow exact age order R1({seq_r1}) < R2({seq_r2}) < Q1({seq_q1}) < Q2({seq_q2})"
         );
-        drop(disk);
+        // Inspect the persisted `FWED` header of `Q1` directly: `FakeEngine::shutdown_flush`
+        // must have captured the 15-token turn-end checkpoint alongside the 12-token
+        // prompt-end checkpoint before serializing the entry to disk.
+        let claimed_q1 = disk.claim(seq_q1).ok_or("claim flushed Q1")?;
+        assert_eq!(
+            claimed_q1.checkpoint_lengths(),
+            &[q1.len(), q1_committed.len()],
+            "FakeEngine::shutdown_flush must persist the turn-end checkpoint in the FWED header"
+        );
+        drop((claimed_q1, disk));
 
-        // Restore `Q1` into a fresh single-slot FakeEngine (`checkpoint_min_step = 64`),
-        // extend it with Turn 2, then branch from `q1_committed` on Turn 3: Turn 3 must
-        // reuse all 15 tokens of `Q1`'s turn-end checkpoint captured during `shutdown_flush`
-        // (not merely the 12-token prompt-end checkpoint).
+        // Restore `Q2` into a fresh single-slot FakeEngine and verify the flushed fake
+        // conversation continues from its full 15-token resident prefix.
         let (mut restored_fake, _log2) = FakeEngine::new(script, Duration::ZERO, 1)?;
         restored_fake.set_checkpoints(4, 64);
         restored_fake.set_prompt_cache(PromptCacheLimit::Unlimited);
         restored_fake.set_disk_prompt_cache(open_disk_cache(cache_dir.path(), 0, 0, 0, 0.0)?);
 
-        let mut turn2 = q1_committed.clone();
+        let mut turn2 = q2_committed.clone();
         turn2.extend_from_slice(&[500, 501, 502, 503]);
         let out2 = run_fake(&mut restored_fake, 0, &turn2, 4)?;
-        assert_eq!(out2.timings.cache_n, q1_committed.len());
-
-        let mut turn3_branch = q1_committed.clone();
-        turn3_branch.extend_from_slice(&[888, 889]);
-        let out3 = run_fake(&mut restored_fake, 0, &turn3_branch, 2)?;
-        assert_eq!(
-            out3.timings.cache_n,
-            q1_committed.len(),
-            "Turn 3 branch must reuse the 15-token turn-end checkpoint captured at shutdown_flush"
-        );
+        assert_eq!(out2.timings.cache_n, q2_committed.len());
     }
     Ok(())
 }

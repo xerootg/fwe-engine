@@ -130,14 +130,28 @@ fn ensure_handlers_installed() -> io::Result<()> {
 
 /// Installs the `SIGINT` / `SIGTERM` handlers once per process and arms immediate
 /// `_exit(128 + sig)` termination on the first signal while startup / model loading
-/// runs. Call [`ProcessShutdownGuard::enter_graceful_drain`] once the server is ready to
-/// drain active requests and flush its prompt cache.
+/// runs. Sets [`EXIT_THRESHOLD`] before `sigaction` installs the handler so no signal
+/// arriving during first-time installation can latch without exiting. Call
+/// [`ProcessShutdownGuard::enter_graceful_drain`] once the server is ready to drain
+/// active requests and flush its prompt cache.
 pub fn arm_process_shutdown() -> io::Result<ProcessShutdownGuard> {
     #[cfg(unix)]
     {
-        ensure_handlers_installed()?;
+        let mut installed = INSTALL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let baseline = SIGNAL_COUNT.load(Ordering::Acquire);
         EXIT_THRESHOLD.store(baseline.saturating_add(1), Ordering::Release);
+        if !*installed {
+            if let Err(err) =
+                install_handler(libc::SIGINT).and_then(|()| install_handler(libc::SIGTERM))
+            {
+                EXIT_THRESHOLD.store(usize::MAX, Ordering::Release);
+                return Err(err);
+            }
+            *installed = true;
+        }
+        drop(installed);
         Ok(ProcessShutdownGuard { _private: () })
     }
     #[cfg(not(unix))]
