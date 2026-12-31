@@ -15,7 +15,7 @@ use std::net::TcpListener;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fwe_core::attention::KvPrecision;
@@ -75,6 +75,16 @@ pub(super) const DEFAULT_CACHE_RAM_MIB: i64 = 8192;
 /// Default minimum token spacing between a conversation's checkpoints
 /// (`--checkpoint-min-step` / `FWE_CHECKPOINT_MIN_STEP`).
 pub(super) const DEFAULT_CHECKPOINT_MIN_STEP: usize = 8192;
+/// Default graceful-shutdown drain budget in milliseconds
+/// (`--shutdown-timeout-ms` / `FWE_SHUTDOWN_TIMEOUT_MS`), sized to sit inside
+/// Kubernetes' default 30 s `terminationGracePeriodSeconds` (under plain `docker stop`,
+/// whose default timeout is 10 s, raise `-t` / `--timeout` or `stop_grace_period` above
+/// the drain budget plus flush time or pass a smaller `--shutdown-timeout-ms`).
+pub(super) const DEFAULT_SHUTDOWN_TIMEOUT_MS: u64 = 25_000;
+/// Pause between idle shutdown polls while the worker waits for work.
+const IDLE_SHUTDOWN_POLL: Duration = Duration::from_millis(10);
+/// Maximum wait inside the non-blocking acceptor poll before re-checking `accept_stop`.
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -169,6 +179,51 @@ impl DefaultSamplingConfig {
     }
 }
 
+/// The server's graceful-shutdown trigger: an explicit request (tests and worker
+/// callers) and, when installed, the latched OS signal watch (`SIGINT` / `SIGTERM`).
+/// Once serving begins, the first signal latches this watch for a graceful drain and
+/// prompt-cache flush; a second signal force-exits immediately.
+#[derive(Debug, Clone)]
+pub(super) struct ShutdownSignal {
+    requested: Arc<AtomicBool>,
+    os_watch: Option<fwe_formats::signal_os::SignalWatch>,
+}
+
+impl ShutdownSignal {
+    /// A trigger no OS signal can fire: unit tests use it so they never observe the
+    /// process's global signal state.
+    #[cfg(test)]
+    pub(super) fn manual() -> Self {
+        Self {
+            requested: Arc::new(AtomicBool::new(false)),
+            os_watch: None,
+        }
+    }
+
+    /// A trigger fired by the latched `SIGINT` / `SIGTERM` watch (`cmd_serve`).
+    pub(super) fn from_os_watch(watch: fwe_formats::signal_os::SignalWatch) -> Self {
+        Self {
+            requested: Arc::new(AtomicBool::new(false)),
+            os_watch: Some(watch),
+        }
+    }
+
+    /// Requests a graceful shutdown explicitly.
+    #[cfg(test)]
+    pub(super) fn request(&self) {
+        self.requested.store(true, Ordering::Release);
+    }
+
+    /// Whether a shutdown was requested, explicitly or by an OS signal.
+    pub(super) fn is_requested(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
+            || self
+                .os_watch
+                .as_ref()
+                .is_some_and(fwe_formats::signal_os::SignalWatch::is_triggered)
+    }
+}
+
 /// Immutable server configuration shared across connection handler threads.
 struct ServerConfig {
     model_alias: String,
@@ -209,6 +264,11 @@ struct ServerConfig {
     /// Elastic KV policy (`--elastic-kv*`); `enabled == false` commits every slot's whole
     /// context at load.
     elastic: elastic_kv::ElasticKvPolicy,
+    /// Drain budget for already-admitted requests on a graceful shutdown
+    /// (`--shutdown-timeout-ms` / `FWE_SHUTDOWN_TIMEOUT_MS`; `0` cancels immediately).
+    shutdown_timeout: Duration,
+    /// The graceful-shutdown trigger (explicit request plus the OS signal watch).
+    shutdown: ShutdownSignal,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -237,6 +297,8 @@ impl std::fmt::Debug for ServerConfig {
             .field("created_unix", &self.created_unix)
             .field("endpoint_metrics", &self.endpoint_metrics)
             .field("elastic", &self.elastic)
+            .field("shutdown_timeout", &self.shutdown_timeout)
+            .field("shutdown", &self.shutdown)
             .finish()
     }
 }
@@ -333,15 +395,99 @@ struct SharedState {
     request_counter: AtomicU64,
     /// Server metrics the slot worker feeds and `/metrics` renders.
     metrics: Mutex<MetricsState>,
+    /// Flipped before the acceptor thread is joined, so the bounded non-blocking accept
+    /// poll exits promptly without needing a self-connect wake probe.
+    accept_stop: AtomicBool,
+    /// The acceptor thread, taken and joined by [`SharedState::stop_http`].
+    accept_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// Pairs with `conns_cv` to wake [`SharedState::stop_http`] when the last open
+    /// connection closes.
+    conns_lock: Mutex<()>,
+    conns_cv: Condvar,
+}
+
+impl SharedState {
+    /// Marks the server draining: the HTTP layer refuses new work at once and the slot
+    /// worker begins its graceful drain.
+    #[cfg(test)]
+    pub(super) fn request_shutdown(&self) {
+        self.cfg.shutdown.request();
+        self.draining.store(true, Ordering::Release);
+    }
+
+    /// Whether the server is draining: an explicit shutdown request, an OS shutdown
+    /// signal, or the slot worker already gone. Latches `draining` so a fired request is
+    /// observed exactly once from here on.
+    pub(super) fn is_draining(&self) -> bool {
+        if self.draining.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.cfg.shutdown.is_requested() {
+            self.draining.store(true, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    /// Whether a graceful shutdown was explicitly requested (or signaled), as opposed to
+    /// an unexpected worker-thread exit.
+    pub(super) fn is_shutting_down(&self) -> bool {
+        self.cfg.shutdown.is_requested()
+    }
+
+    /// Decrements `active_conns` and wakes [`Self::stop_http`] when the last open
+    /// connection closes.
+    fn decrement_active_conns(&self) {
+        if self.active_conns.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _guard = self
+                .conns_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.conns_cv.notify_all();
+        }
+    }
+
+    /// Stops the acceptor and waits up to `max_wait` for every open connection to
+    /// finish: flips `accept_stop`, joins the non-blocking acceptor thread (which wakes
+    /// from its bounded readiness poll within [`ACCEPT_POLL_INTERVAL`] regardless of
+    /// interface reachability), then waits on the connection condvar until
+    /// `active_conns` reaches zero or `max_wait` expires.
+    pub(super) fn stop_http(&self, max_wait: Duration) {
+        self.accept_stop.store(true, Ordering::Release);
+        let handle = self
+            .accept_thread
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        let deadline = Instant::now() + max_wait;
+        let mut conns = self
+            .conns_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while self.active_conns.load(Ordering::Acquire) != 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, _) = self
+                .conns_cv
+                .wait_timeout(conns, deadline - now)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            conns = guard;
+        }
+    }
 }
 
 struct ConnGuard<'a> {
-    counter: &'a AtomicUsize,
+    state: &'a SharedState,
 }
 
 impl Drop for ConnGuard<'_> {
     fn drop(&mut self) {
-        self.counter.fetch_sub(1, Ordering::AcqRel);
+        self.state.decrement_active_conns();
     }
 }
 
@@ -613,6 +759,43 @@ fn resolve_cache_ram(
             "--cache-ram must be 0 (disabled), -1 (unbounded), or a positive MiB value, got {n}"
         )),
     }
+}
+
+/// Resolves the graceful-shutdown drain budget (`--shutdown-timeout-ms` /
+/// `FWE_SHUTDOWN_TIMEOUT_MS`, in milliseconds): the CLI flag wins over the environment,
+/// an empty or whitespace environment value falls back to the default, and negative or
+/// non-integer values fail startup before the model is opened. `0` means
+/// [`Duration::ZERO`]: already-admitted requests are cancelled immediately on shutdown.
+fn resolve_shutdown_timeout(
+    arg: Option<u64>,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Duration, String> {
+    let ms = match arg {
+        Some(value) => value,
+        None => match env_lookup("FWE_SHUTDOWN_TIMEOUT_MS") {
+            None => DEFAULT_SHUTDOWN_TIMEOUT_MS,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    DEFAULT_SHUTDOWN_TIMEOUT_MS
+                } else {
+                    let parsed: i64 = trimmed.parse().map_err(|_| {
+                        format!(
+                            "invalid FWE_SHUTDOWN_TIMEOUT_MS `{trimmed}` (expected an integer of milliseconds >= 0)"
+                        )
+                    })?;
+                    if parsed < 0 {
+                        return Err(format!(
+                            "FWE_SHUTDOWN_TIMEOUT_MS must be >= 0, got `{trimmed}`"
+                        ));
+                    }
+                    u64::try_from(parsed)
+                        .map_err(|_| "FWE_SHUTDOWN_TIMEOUT_MS is out of range".to_owned())?
+                }
+            }
+        },
+    };
+    Ok(Duration::from_millis(ms))
 }
 
 /// Raw `fwe serve` elastic KV CLI flags resolved into [`elastic_kv::ElasticKvPolicy`] by
@@ -996,7 +1179,7 @@ fn resolve_sched_policy(flags: SchedCliFlags) -> Result<SchedPolicy, String> {
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [--elastic-kv [--elastic-kv-refuse] [--elastic-kv-floor-mib N] [--elastic-kv-stream-max N] [--elastic-kv-floor-cells N] [--elastic-kv-gen-reserve N] [--elastic-kv-margin N] [--elastic-kv-shrink N]] [(-cram | --cache-ram) MIB] [--cache-disk DIR [--cache-disk-mib MIB] [--cache-disk-min-free-pct PCT] [--cache-disk-queue N] [--cache-disk-stream-mib MIB]] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [--elastic-kv [--elastic-kv-refuse] [--elastic-kv-floor-mib N] [--elastic-kv-stream-max N] [--elastic-kv-floor-cells N] [--elastic-kv-gen-reserve N] [--elastic-kv-margin N] [--elastic-kv-shrink N]] [(-cram | --cache-ram) MIB] [--cache-disk DIR [--cache-disk-mib MIB] [--cache-disk-min-free-pct PCT] [--cache-disk-queue N] [--cache-disk-stream-mib MIB]] [--shutdown-timeout-ms MS] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
@@ -1026,6 +1209,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut ctx_checkpoints: Option<usize> = None;
     let mut checkpoint_min_step: Option<usize> = None;
     let mut cache_ram_mib: Option<i64> = None;
+    let mut shutdown_timeout_ms: Option<u64> = None;
     let mut disk_flags = DiskCacheCliFlags::default();
     let mut raw_api_keys: Vec<String> = Vec::new();
     let mut api_key_files: Vec<PathBuf> = Vec::new();
@@ -1291,6 +1475,16 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
                         format!("invalid --cache-disk-stream-mib `{raw}`: {err}")
                     })?);
             }
+            "--shutdown-timeout-ms" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--shutdown-timeout-ms requires a value")?;
+                shutdown_timeout_ms = Some(
+                    raw.parse::<u64>()
+                        .map_err(|err| format!("invalid --shutdown-timeout-ms `{raw}`: {err}"))?,
+                );
+            }
             "--parallel" => {
                 i += 1;
                 parallel = args.get(i).ok_or("--parallel requires a value")?.parse()?;
@@ -1534,6 +1728,8 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         |k| std::env::var(k).ok(),
     )?;
     let cache_ram = resolve_cache_ram(cache_ram_mib, |k| std::env::var(k).ok())?;
+    let shutdown_timeout =
+        resolve_shutdown_timeout(shutdown_timeout_ms, |k| std::env::var(k).ok())?;
     let disk_settings = resolve_disk_cache(disk_flags, |k| std::env::var(k).ok())?;
     let sched = resolve_sched_policy(sched_flags)?;
     if default_max_tokens == 0 {
@@ -1632,6 +1828,10 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         .checked_mul(1024 * 1024)
         .ok_or("--gpu-vram-mib overflow")?;
 
+    // Arm immediate `128 + sig` termination on SIGINT/SIGTERM while the checkpoint and
+    // expert store load, so Ctrl-C or a container stop during a multi-minute load exits
+    // at once (including when running as PID 1, where default dispositions are ignored).
+    let mut shutdown_guard = fwe_formats::signal_os::arm_process_shutdown()?;
     let t_load = Instant::now();
     let registry = ModelLoaderRegistry::builtin()?;
     let (arch, checkpoint) = ModelCheckpoint::open(gguf_path)?;
@@ -1731,6 +1931,10 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     );
 
     let listener = TcpListener::bind((host.as_str(), port))?;
+    // Switch from immediate startup exit to latched graceful drain before publishing
+    // the listening address or accepting connections: the first signal drains active
+    // requests and flushes the prompt cache, and a second signal force-exits.
+    let signal_watch = shutdown_guard.enter_graceful_drain();
     eprintln!("fwe serve listening on http://{}", listener.local_addr()?);
 
     let tokenizer = Arc::new(tokenizer);
@@ -1764,6 +1968,8 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         created_unix,
         endpoint_metrics,
         elastic: elastic_policy,
+        shutdown_timeout,
+        shutdown: ShutdownSignal::from_os_watch(signal_watch),
     };
     let settings = cfg.slot;
     let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tokenizer), dialect)?;
@@ -1793,7 +1999,12 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     {
         slot.set_disk_prompt_cache(disk);
     }
-    run_slot_worker(&mut slot, &shared, &jobs);
+    run_slot_worker(&mut slot, &shared, jobs);
+    // The worker has returned and dropped the job receiver: stop the acceptor, give
+    // in-flight HTTP responses up to 250 ms to finish their writes, then drop the slot
+    // — stopping the disk writer and releasing the cache directory's lock — before exit.
+    shared.stop_http(Duration::from_millis(250));
+    drop(slot);
     Ok(())
 }
 
@@ -1922,6 +2133,7 @@ fn start_http(
                 .map_err(|err| format!("grammar vocabulary: {err}"))
         })
         .map_err(io::Error::other)?;
+    listener.set_nonblocking(true)?;
     let shared = Arc::new(SharedState {
         cfg,
         tokenizer,
@@ -1935,23 +2147,48 @@ fn start_http(
         active_conns: AtomicUsize::new(0),
         request_counter: AtomicU64::new(1),
         metrics: Mutex::new(metrics),
+        accept_stop: AtomicBool::new(false),
+        accept_thread: Mutex::new(None),
+        conns_lock: Mutex::new(()),
+        conns_cv: Condvar::new(),
     });
 
     let accept_state = Arc::clone(&shared);
-    std::thread::Builder::new()
+    let accept_handle = std::thread::Builder::new()
         .name("fwe-accept".into())
         .spawn(move || {
-            for incoming in listener.incoming() {
-                let mut stream = match incoming {
-                    Ok(s) => s,
+            loop {
+                if accept_state.accept_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut stream = match listener.accept() {
+                    Ok((s, _peer)) => {
+                        if let Err(err) = s.set_nonblocking(false) {
+                            eprintln!("accept configure error: {err}");
+                            continue;
+                        }
+                        s
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        if let Err(poll_err) = fwe_formats::signal_os::poll_listener_readable(
+                            &listener,
+                            ACCEPT_POLL_INTERVAL,
+                        ) {
+                            eprintln!("accept poll error: {poll_err}");
+                            std::thread::sleep(ACCEPT_POLL_INTERVAL);
+                        }
+                        continue;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(err) => {
                         eprintln!("accept error: {err}");
+                        std::thread::sleep(ACCEPT_POLL_INTERVAL);
                         continue;
                     }
                 };
                 let prev = accept_state.active_conns.fetch_add(1, Ordering::AcqRel);
                 if prev >= MAX_CONCURRENT_CONNS {
-                    accept_state.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    accept_state.decrement_active_conns();
                     let _ = stream.set_write_timeout(Some(REJECT_WRITE_TIMEOUT));
                     let _ = write_json_response(
                         &mut stream,
@@ -1965,17 +2202,19 @@ fn start_http(
                 if let Err(err) = std::thread::Builder::new()
                     .name("fwe-http".into())
                     .spawn(move || {
-                        let _guard = ConnGuard {
-                            counter: &state.active_conns,
-                        };
+                        let _guard = ConnGuard { state: &state };
                         handle_connection(&state, stream);
                     })
                 {
-                    accept_state.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    accept_state.decrement_active_conns();
                     eprintln!("failed to spawn HTTP worker thread: {err}");
                 }
             }
         })?;
+    *shared
+        .accept_thread
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(accept_handle);
     Ok((shared, job_rx))
 }
 
@@ -2310,7 +2549,46 @@ fn drain_round_metrics(engine: &mut dyn SlotEngine, shared: &SharedState, active
     }
 }
 
-/// Runs queued jobs on `engine` until every job sender is gone.
+/// Refuses a request the worker never admitted: releases its queue count and, unless the
+/// client already cancelled, tells it the worker is shutting down (the HTTP side answers
+/// `503 Service Unavailable`).
+fn refuse_unstarted_for_shutdown(job: InferenceJob) {
+    let refused = !job.cancel.load(Ordering::Acquire);
+    let event =
+        refused.then(|| StreamEvent::Unavailable("inference worker is shutting down".to_owned()));
+    let InferenceJob { event_tx, .. } = job;
+    // The job's remaining fields — its `queue_depth` ticket included — drop here.
+    if let Some(event) = event {
+        let _ = event_tx.send(event);
+    }
+}
+
+/// Drains every unpopped job from `jobs`, refusing each, and reports whether the queue
+/// is still open.
+fn refuse_queued_jobs_for_shutdown(jobs: &mpsc::Receiver<InferenceJob>) -> bool {
+    let mut open = true;
+    loop {
+        match jobs.try_recv() {
+            Ok(job) => refuse_unstarted_for_shutdown(job),
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                open = false;
+                break;
+            }
+        }
+    }
+    open
+}
+
+/// Flushes idle conversations and the RAM prompt cache to the disk tier, then refuses
+/// any job that entered `jobs` while the flush ran before dropping the receiver.
+fn finish_worker_shutdown(engine: &mut dyn SlotEngine, jobs: mpsc::Receiver<InferenceJob>) {
+    engine.shutdown_flush();
+    let _ = refuse_queued_jobs_for_shutdown(&jobs);
+}
+
+/// Runs queued jobs on `engine` until every job sender is gone, or until a graceful
+/// shutdown drains them within `cfg.shutdown_timeout`.
 ///
 /// Admits jobs through [`select_unpinned_whole_prefix`] and [`reserve_defers`], then executes
 /// isolated rounds planned by [`plan_round`]: each round runs either one prompt prefill chunk
@@ -2323,10 +2601,17 @@ fn drain_round_metrics(engine: &mut dyn SlotEngine, shared: &SharedState, active
 /// `queue_depth` and `llamacpp:requests_deferred` count them. When a large waiting request
 /// needs a busy larger slot while smaller slots are free, later smaller requests bypass it
 /// into the smaller free slots without head-of-line blocking.
+///
+/// On a graceful shutdown ([`SharedState::is_draining`]) the worker stops admitting at once,
+/// refuses every unstarted request (queued or deferred), lets already-admitted requests
+/// finish within the drain budget, then flushes idle conversations and the RAM prompt cache
+/// to the disk tier and drops `jobs` before exiting. When the budget expires with requests
+/// still active, they are cancelled and retired — their unfinished state is never persisted
+/// — and their clients receive `503`.
 fn run_slot_worker(
     engine: &mut dyn SlotEngine,
     shared: &SharedState,
-    jobs: &mpsc::Receiver<InferenceJob>,
+    jobs: mpsc::Receiver<InferenceJob>,
 ) {
     let _drain = DrainOnExit(&shared.draining);
     let capacity = engine.capacity();
@@ -2337,18 +2622,48 @@ fn run_slot_worker(
     let mut active: Vec<ActiveJob> = Vec::with_capacity(capacity);
     let mut waiting: Vec<WaitingJob> = Vec::new();
     let mut next_arrival_seq: u64 = 0;
+    let mut draining_since: Option<Instant> = None;
     let mut open = true;
     loop {
         waiting.retain(|w| !w.job.cancel.load(Ordering::Acquire));
 
-        while open {
+        // A graceful shutdown stops intake at once: refuse every queued and deferred
+        // request so their clients see `503` immediately, and admit nothing further.
+        if shared.is_draining() {
+            draining_since.get_or_insert_with(Instant::now);
+            open = refuse_queued_jobs_for_shutdown(&jobs) && open;
+            for w in waiting.drain(..) {
+                refuse_unstarted_for_shutdown(w.job);
+            }
+        }
+
+        while open && draining_since.is_none() {
             let next = if active.is_empty() && waiting.is_empty() {
-                jobs.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
+                // Idle: poll on a short timeout so a shutdown request is noticed even
+                // with no work and no sender movement.
+                match jobs.recv_timeout(IDLE_SHUTDOWN_POLL) {
+                    Ok(job) => Ok(job),
+                    Err(mpsc::RecvTimeoutError::Timeout) => Err(mpsc::TryRecvError::Empty),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        Err(mpsc::TryRecvError::Disconnected)
+                    }
+                }
             } else {
                 jobs.try_recv()
             };
             let job = match next {
-                Ok(job) => job,
+                Ok(job) => {
+                    if shared.is_draining() {
+                        draining_since.get_or_insert_with(Instant::now);
+                        refuse_unstarted_for_shutdown(job);
+                        open = refuse_queued_jobs_for_shutdown(&jobs) && open;
+                        for w in waiting.drain(..) {
+                            refuse_unstarted_for_shutdown(w.job);
+                        }
+                        break;
+                    }
+                    job
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     open = false;
@@ -2434,9 +2749,36 @@ fn run_slot_worker(
         });
 
         if active.is_empty() {
-            if open {
-                continue;
+            if draining_since.is_some() || !open {
+                finish_worker_shutdown(engine, jobs);
+                return;
             }
+            continue;
+        }
+        if let Some(started) = draining_since
+            && started.elapsed() >= shared.cfg.shutdown_timeout
+        {
+            // The drain budget expired with requests still active: cancel and retire
+            // them so dirty partial state is never persisted, tell their clients, and
+            // shut down.
+            for mut job in active.drain(..) {
+                job.cancel.store(true, Ordering::Release);
+                if let Some(seq) = job.seq.take() {
+                    let _ = engine.retire(seq);
+                    publish_slot_state(
+                        shared,
+                        seq,
+                        SlotState::Idle(None),
+                        engine.resident_len(seq),
+                    );
+                }
+                let _ = job.flush();
+                let _ = job.event_tx.try_send(StreamEvent::Unavailable(
+                    "inference worker is shutting down".to_owned(),
+                ));
+            }
+            drain_round_metrics(engine, shared, &[]);
+            finish_worker_shutdown(engine, jobs);
             return;
         }
         if !ready.iter().copied().any(std::convert::identity) {

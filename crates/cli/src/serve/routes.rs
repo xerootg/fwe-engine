@@ -111,11 +111,17 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
     }
 
     if (req.method() == "GET" || req.method() == "HEAD") && route == "/health" {
-        let payload = br#"{"status":"ok"}"#;
+        // Unauthenticated, and drain-state aware: a container orchestrator's readiness
+        // probe must see the drain the moment it starts, before the process exits.
+        let (status, reason, payload) = if state.is_draining() {
+            (503, "Service Unavailable", &br#"{"status":"draining"}"#[..])
+        } else {
+            (200, "OK", &br#"{"status":"ok"}"#[..])
+        };
         let _ = write_bytes_response(
             &mut stream,
-            200,
-            "OK",
+            status,
+            reason,
             "application/json",
             payload,
             req.method() == "HEAD",
@@ -321,7 +327,7 @@ pub(super) fn write_signals(state: &SharedState, out: &mut impl Write) -> std::i
         &state.slots,
         &rates,
         state.queue_depth.load(Ordering::Acquire),
-        state.draining.load(Ordering::Acquire),
+        state.is_draining(),
     );
     write_json_response(out, 200, "OK", &body)
 }
@@ -1686,7 +1692,21 @@ fn execute_completion_http(
             return;
         }
         None => {
-            if !stream_headers_sent {
+            if state.is_shutting_down() {
+                if !stream_headers_sent {
+                    let _ = write_json_response(
+                        stream,
+                        503,
+                        "Service Unavailable",
+                        &json!({"error": {"code": 503, "message": "inference worker is shutting down", "type": "unavailable_error"}}),
+                    );
+                } else {
+                    let _ = write_sse_json(
+                        stream,
+                        &json!({"error": {"code": 503, "message": "inference worker is shutting down", "type": "unavailable_error"}}),
+                    );
+                }
+            } else if !stream_headers_sent {
                 let _ = write_json_response(
                     stream,
                     500,
@@ -1890,7 +1910,7 @@ pub(super) fn try_send_inference_job(
     state: &SharedState,
     job: InferenceJob,
 ) -> Result<(), QueueError> {
-    if state.draining.load(Ordering::Acquire) {
+    if state.is_draining() {
         return Err(QueueError::WorkerGone);
     }
     match state
@@ -1912,6 +1932,15 @@ pub(super) fn enqueue_inference_job(
     state: &SharedState,
     spec: CompletionJobSpec,
 ) -> Result<EnqueuedJob, (u16, &'static str, &'static str)> {
+    // A draining server admits no new work, before any queue accounting: the request is
+    // refused with `503` and never enters `queue_depth`.
+    if state.is_draining() {
+        return Err((
+            503,
+            "Service Unavailable",
+            "inference worker is shutting down",
+        ));
+    }
     if spec.pin.is_none()
         && reserve_defers(
             false,

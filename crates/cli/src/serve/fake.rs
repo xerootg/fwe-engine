@@ -1578,4 +1578,53 @@ impl SlotEngine for FakeEngine {
         }
         std::mem::take(&mut self.pending)
     }
+
+    fn shutdown_flush(&mut self) {
+        if self.disk_cache.is_none() {
+            return;
+        }
+        // Park every idle non-empty conversation, oldest admission first, capturing the
+        // turn-end checkpoint first the way `ModelSlot::park_conversation` does.
+        let mut idle: Vec<(SeqId, u64)> = self
+            .conversations
+            .iter()
+            .enumerate()
+            .filter(|(_, conv)| conv.request.is_none() && !conv.committed.is_empty())
+            .map(|(id, conv)| (id, conv.last_admitted))
+            .collect();
+        idle.sort_by_key(|&(id, last_admitted)| (last_admitted, id));
+        for (seq, _) in idle {
+            let conv = &mut self.conversations[seq];
+            if conv.checkpoints.max_checkpoints() > 0
+                && conv.checkpoints.last_token_count() != Some(conv.committed.len())
+            {
+                let committed = conv.committed.clone();
+                let last_admitted = conv.last_admitted;
+                let min_step = self.checkpoint_min_step;
+                let n = committed.len();
+                conv.checkpoints
+                    .insert(n, &committed, last_admitted, min_step, 0);
+            }
+            let conv = &self.conversations[seq];
+            park_fake_into_caches(conv, &mut self.prompt_cache, self.disk_cache.as_ref());
+        }
+        let Some(disk) = self.disk_cache.as_ref() else {
+            return;
+        };
+        disk.drain();
+        let count = self.prompt_cache.entry_count();
+        if count > 0 {
+            let mut seqs = disk.reserve_seqs(count);
+            while let Some(entry) = self.prompt_cache.pop_newest() {
+                let Some(seq) = seqs.pop() else {
+                    eprintln!("prompt cache disk: sequence space exhausted, entry dropped");
+                    break;
+                };
+                let (tokens, state_bytes, ring) = entry.into_parts();
+                let payload = fake_disk_payload(&tokens, state_bytes.into(), &ring);
+                let _written = disk.write_reserved_seq(&payload, seq);
+            }
+        }
+        disk.drain();
+    }
 }

@@ -369,6 +369,13 @@ pub(super) trait SlotEngine {
     /// counters and per-request prompt, prediction and speculative figures. The worker
     /// drains this every round into the shared state the `/metrics` endpoint renders.
     fn take_metrics(&mut self) -> MetricsState;
+
+    /// Flushes every idle conversation and RAM prompt-cache entry to the disk tier,
+    /// newest entries at the highest reserved sequences and never evicting an
+    /// already-flushed newer entry under the disk caps, then drains the background
+    /// writer. The worker calls this once as it exits on a graceful shutdown, before the
+    /// engine is dropped and the directory lock released.
+    fn shutdown_flush(&mut self);
 }
 
 /// The phase of a request in flight, as [`SlotEngine::request_phase`] reports it.
@@ -1256,6 +1263,53 @@ impl SlotEngine for ModelSlot {
 
     fn take_metrics(&mut self) -> MetricsState {
         std::mem::take(&mut self.pending)
+    }
+
+    fn shutdown_flush(&mut self) {
+        if self.disk_cache.is_none() {
+            return;
+        }
+        // Park every idle non-empty conversation, oldest admission first, so the RAM
+        // cache's order — and therefore the disk's sequence order — tracks conversation
+        // age.
+        let mut idle: Vec<(SeqId, u64)> = self
+            .conversations
+            .iter()
+            .enumerate()
+            .filter(|(_, conv)| conv.generation.is_none() && !conv.committed_tokens.is_empty())
+            .map(|(id, conv)| (id, conv.last_admitted))
+            .collect();
+        idle.sort_by_key(|&(id, last_admitted)| (last_admitted, id));
+        for (seq, _) in idle {
+            let _ = self.park_conversation(seq);
+        }
+        let Some(disk) = self.disk_cache.as_ref() else {
+            return;
+        };
+        disk.drain();
+        let count = self.prompt_cache.entry_count();
+        if count > 0 {
+            let mut seqs = disk.reserve_seqs(count);
+            while let Some(entry) = self.prompt_cache.pop_newest() {
+                // Newest entries take the highest reserved sequences first, so the disk
+                // index stays oldest-first even near the allocation ceiling.
+                let Some(seq) = seqs.pop() else {
+                    eprintln!("prompt cache disk: sequence space exhausted, entry dropped");
+                    break;
+                };
+                let (tokens, state_bytes, ring) = entry.into_parts();
+                let payload =
+                    match serialize_disk_payload(&*self.engine, &tokens, state_bytes, &ring) {
+                        Ok(payload) => payload,
+                        Err(err) => {
+                            eprintln!("parking conversation state skipped: {err}");
+                            continue;
+                        }
+                    };
+                let _written = disk.write_reserved_seq(&payload, seq);
+            }
+        }
+        disk.drain();
     }
 }
 
