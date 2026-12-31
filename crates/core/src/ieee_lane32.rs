@@ -949,7 +949,7 @@ fn lanes_q2_k<const WAVE_LANES: usize>(
 
 /// Unpacks the 12-byte `Q3_K` packed scale field into 16 6-bit unsigned scale bytes (`0..64`).
 #[inline]
-fn unpack_q3_k_scales(sc_raw: &[u8]) -> [u8; 16] {
+pub(crate) fn unpack_q3_k_scales(sc_raw: &[u8]) -> [u8; 16] {
     const KMASK1: u32 = 0x0303_0303;
     const KMASK2: u32 = 0x0f0f_0f0f;
     let a0 = u32::from_le_bytes([sc_raw[0], sc_raw[1], sc_raw[2], sc_raw[3]]);

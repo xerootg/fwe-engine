@@ -350,4 +350,114 @@ __device__ __forceinline__ float fwe_warp_reduce_max_xor_f32(float val) {
     return val;
 }
 
+// Canonical per-lane `(row, col)` output coordinates (`0..15`) for warp-level
+// `fwe_mma_i32_16x16x32_s8` and `fwe_mma_i32_16x16x16_s8` (`2 x m16n8k32` Tensor Core layout).
+__device__ __forceinline__ u32 fwe_mma_c_row(u32 lane, int l) {
+    return (lane / 4u) + (((l & 2) != 0) ? 8u : 0u);
+}
+
+__device__ __forceinline__ u32 fwe_mma_c_col(u32 lane, int l) {
+    return ((l >= 4) ? 8u : 0u) + 2u * (lane % 4u) + (u32)(l & 1);
+}
+
+// Warp-level `16 rows x 16 cols x 32 bytes` signed `INT8 x INT8 -> INT32` matrix multiply:
+// `sm_a` holds 16 rows of 8 packed `s8x4` `int32` words (row stride `a_stride_i32 >= 8`);
+// `sm_b` holds 16 cols of 8 packed `s8x4` `int32` words (row stride `b_stride_i32 >= 8`).
+__device__ __forceinline__ void fwe_mma_i32_16x16x32_s8(
+    const int* sm_a,
+    u32 a_stride_i32,
+    const int* sm_b,
+    u32 b_stride_i32,
+    int (&out)[8],
+    u32 lane
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const u32 gid = lane / 4u;
+    const u32 tid = lane % 4u;
+    const int a0 = sm_a[(gid + 0u) * a_stride_i32 + tid + 0u];
+    const int a1 = sm_a[(gid + 8u) * a_stride_i32 + tid + 0u];
+    const int a2 = sm_a[(gid + 0u) * a_stride_i32 + tid + 4u];
+    const int a3 = sm_a[(gid + 8u) * a_stride_i32 + tid + 4u];
+
+    const int b0 = sm_b[(gid + 0u) * b_stride_i32 + tid + 0u];
+    const int b1 = sm_b[(gid + 0u) * b_stride_i32 + tid + 4u];
+    int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+
+    const int b2 = sm_b[(gid + 8u) * b_stride_i32 + tid + 0u];
+    const int b3 = sm_b[(gid + 8u) * b_stride_i32 + tid + 4u];
+    int d4 = 0, d5 = 0, d6 = 0, d7 = 0;
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+r"(d4), "+r"(d5), "+r"(d6), "+r"(d7)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b2), "r"(b3));
+
+    out[0] = d0; out[1] = d1; out[2] = d2; out[3] = d3;
+    out[4] = d4; out[5] = d5; out[6] = d6; out[7] = d7;
+#else
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        const u32 r = fwe_mma_c_row(lane, l);
+        const u32 c = fwe_mma_c_col(lane, l);
+        const int* ap = sm_a + r * a_stride_i32;
+        const int* bp = sm_b + c * b_stride_i32;
+        int acc = 0;
+        #pragma unroll
+        for (u32 k = 0; k < 8u; ++k) {
+            acc = fwe_dp4a(ap[k], bp[k], acc);
+        }
+        out[l] = acc;
+    }
+#endif
+}
+
+// Warp-level `16 rows x 16 cols x 16 bytes` signed `INT8 x INT8 -> INT32` matrix multiply
+// (for 16-element sub-scale formats `Q3_K`, `Q6_K`, `IQ2_XS`).
+__device__ __forceinline__ void fwe_mma_i32_16x16x16_s8(
+    const int* sm_a,
+    u32 a_stride_i32,
+    const int* sm_b,
+    u32 b_stride_i32,
+    int (&out)[8],
+    u32 lane
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const u32 gid = lane / 4u;
+    const u32 tid = lane % 4u;
+    const int a0 = sm_a[(gid + 0u) * a_stride_i32 + tid];
+    const int a1 = sm_a[(gid + 8u) * a_stride_i32 + tid];
+    const int zero = 0;
+
+    const int b0 = sm_b[(gid + 0u) * b_stride_i32 + tid];
+    int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+        : "r"(a0), "r"(a1), "r"(zero), "r"(zero), "r"(b0), "r"(zero));
+
+    const int b2 = sm_b[(gid + 8u) * b_stride_i32 + tid];
+    int d4 = 0, d5 = 0, d6 = 0, d7 = 0;
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+r"(d4), "+r"(d5), "+r"(d6), "+r"(d7)
+        : "r"(a0), "r"(a1), "r"(zero), "r"(zero), "r"(b2), "r"(zero));
+
+    out[0] = d0; out[1] = d1; out[2] = d2; out[3] = d3;
+    out[4] = d4; out[5] = d5; out[6] = d6; out[7] = d7;
+#else
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        const u32 r = fwe_mma_c_row(lane, l);
+        const u32 c = fwe_mma_c_col(lane, l);
+        const int* ap = sm_a + r * a_stride_i32;
+        const int* bp = sm_b + c * b_stride_i32;
+        int acc = 0;
+        #pragma unroll
+        for (u32 k = 0; k < 4u; ++k) {
+            acc = fwe_dp4a(ap[k], bp[k], acc);
+        }
+        out[l] = acc;
+    }
+#endif
+}
+
 #endif // FWE_DEVICE_PRELUDE_H
