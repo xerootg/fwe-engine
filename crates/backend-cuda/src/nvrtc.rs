@@ -201,6 +201,7 @@ impl DeviceCodeCompiler for NvrtcCompiler {
             opts.prelude(),
             arch,
             opts.fast_math(),
+            opts.fp_contract(),
         )?;
         CompiledModule::new(unit.name(), compiled_arch.to_string(), ptx)
     }
@@ -241,9 +242,10 @@ fn compile_source_to_ptx(
     prelude: &str,
     arch: ComputeArch,
     fast_math: bool,
+    fp_contract: bool,
 ) -> Result<(ComputeArch, Vec<u8>), BackendError> {
     if prelude.is_empty() {
-        imp::compile_to_ptx(unit_name, unit_source, arch, fast_math)
+        imp::compile_to_ptx(unit_name, unit_source, arch, fast_math, fp_contract)
     } else {
         let mut combined = String::with_capacity(prelude.len() + 1 + unit_source.len());
         combined.push_str(prelude);
@@ -251,7 +253,7 @@ fn compile_source_to_ptx(
             combined.push('\n');
         }
         combined.push_str(unit_source);
-        imp::compile_to_ptx(unit_name, &combined, arch, fast_math)
+        imp::compile_to_ptx(unit_name, &combined, arch, fast_math, fp_contract)
     }
 }
 
@@ -365,6 +367,7 @@ mod imp {
         unit_source: &str,
         requested_arch: ComputeArch,
         fast_math: bool,
+        fp_contract: bool,
     ) -> Result<(ComputeArch, Vec<u8>), BackendError> {
         let nvrtc = NvrtcApi::load()?;
         let arch = clamp_arch(requested_arch, &supported_numbers(&nvrtc)?)?;
@@ -403,6 +406,11 @@ mod imp {
         let mut opts = vec![arch_opt.as_ptr()];
         if fast_math {
             opts.push(c"--use_fast_math".as_ptr());
+        } else {
+            opts.push(c"--ftz=false".as_ptr());
+            if !fp_contract {
+                opts.push(c"--fmad=false".as_ptr());
+            }
         }
         let opt_count = c_int::try_from(opts.len())
             .map_err(|_| BackendError::InvalidCapability("too many NVRTC options"))?;
@@ -469,6 +477,7 @@ mod imp {
         _unit_source: &str,
         _requested_arch: ComputeArch,
         _fast_math: bool,
+        _fp_contract: bool,
     ) -> Result<(ComputeArch, Vec<u8>), BackendError> {
         Err(NOT_BUILT)
     }
@@ -544,8 +553,18 @@ mod tests {
     fn engine_compile_options_default_to_exact_math() {
         let engine = CompileOptions::engine();
         assert!(!engine.fast_math());
+        assert!(engine.fp_contract());
         assert!(engine.prelude().is_empty());
-        assert!(engine.with_fast_math().fast_math());
+        let fast = engine.clone().with_fast_math();
+        assert!(fast.fast_math());
+        assert!(fast.fp_contract());
+
+        let ieee = CompileOptions::ieee_lane32();
+        assert!(!ieee.fast_math());
+        assert!(!ieee.fp_contract());
+        assert!(ieee.prelude().is_empty());
+        assert!(ieee.clone().with_fp_contract(true).fp_contract());
+        assert!(!engine.with_fp_contract(false).fp_contract());
     }
 
     #[test]
@@ -569,7 +588,7 @@ mod tests {
         let bundle = CudaKernelBundle;
         assert_eq!(bundle.units().len(), 4);
         let entries = bundle.entry_points();
-        assert_eq!(entries.len(), 28);
+        assert_eq!(entries.len(), 34);
         for (i, &sym) in entries.iter().enumerate() {
             assert!(!sym.to_bytes().is_empty());
             assert!(

@@ -20,13 +20,14 @@ pub enum GpuVendor {
 }
 
 /// Per-vendor prelude for NVIDIA `NVRTC` (`FWE_WARP`, 64-bit `fwe_lane_mask_t`, warp-sync
-/// shuffles, `fwe_f16_to_f32`, `fwe_dp4a`, `fwe_ldg`, bit-casts, `fwe_fma_*`, and `ieee-lane32@v1`
-/// `fwe_ieee_{add,sub,mul,max,rcp,exp}_f32`).
+/// shuffles, `fwe_f16_to_f32`, `fwe_f32_to_f16`, `fwe_dp4a`, `fwe_ldg`, bit-casts, `fwe_fma_*`,
+/// and `ieee-lane32@v1` `fwe_ieee_{add,sub,mul,max,rcp,exp,rsqrt}_f32`).
 pub const CUDA_PRELUDE: &str = include_str!("../kernels/prelude_cuda.cuh");
 
 /// Per-vendor prelude for AMD `hipRTC` (`HIP_ENABLE_WARP_SYNC_BUILTINS`, `FWE_WARP`, 64-bit
-/// `fwe_lane_mask_t`, warp-sync shuffles, `fwe_f16_to_f32`, `fwe_dp4a`, `fwe_ldg`, bit-casts,
-/// `fwe_fma_*`, and `ieee-lane32@v1` `fwe_ieee_{add,sub,mul,max,rcp,exp}_f32`).
+/// `fwe_lane_mask_t`, warp-sync shuffles, `fwe_f16_to_f32`, `fwe_f32_to_f16`, `fwe_dp4a`,
+/// `fwe_ldg`, bit-casts, `fwe_fma_*`, and `ieee-lane32@v1`
+/// `fwe_ieee_{add,sub,mul,max,rcp,exp,rsqrt}_f32`).
 pub const HIP_PRELUDE: &str = include_str!("../kernels/prelude_hip.cuh");
 
 /// Warp-striped GEMV K-column kernels for every quantized weight format.
@@ -55,8 +56,8 @@ pub const QSA_BENCH_UNIT: KernelUnit =
         Err(_) => panic!("embedded qsa_bench.cu unit must be non-empty"),
     };
 
-/// Dense `IeeeLane32` GEMV over `Q8_1`-encoded activations for Q8_0, Q4_K, Q5_K, and Q6_K
-/// weights, K columns 1..=8.
+/// Dense `IeeeLane32` GEMV over `Q8_1`-encoded activations for all nine `IeeeDotWeight` weight
+/// types, K columns 1..=8.
 pub const GLM_MMVQ_UNIT: KernelUnit =
     match KernelUnit::new("glm_mmvq.cu", include_str!("../kernels/glm_mmvq.cu")) {
         Ok(unit) => unit,
@@ -99,7 +100,7 @@ pub const DEVICE_PROBE_INPUTS: [u32; 8] = [
 ];
 
 /// Every `extern "C" __global__` entry point exported across [`SHARED_KERNEL_UNITS`].
-pub const SHARED_ENTRY_POINTS: [&CStr; 28] = [
+pub const SHARED_ENTRY_POINTS: [&CStr; 34] = [
     c"fwe_gemv_f32_k_col",
     c"fwe_gemv_q8_0_k_col",
     c"fwe_gemv_iq4_nl_k_col",
@@ -124,10 +125,16 @@ pub const SHARED_ENTRY_POINTS: [&CStr; 28] = [
     c"fwe_gdn_conv1d_silu",
     c"fwe_gdn_recurrent_tile",
     c"fwe_qsa_reference_decode_q8_0",
+    c"fwe_glm_quantize_q8_1",
     c"fwe_glm_gemv_q8_0_k_col",
     c"fwe_glm_gemv_q4_k_k_col",
     c"fwe_glm_gemv_q5_k_k_col",
     c"fwe_glm_gemv_q6_k_k_col",
+    c"fwe_glm_gemv_q2_k_k_col",
+    c"fwe_glm_gemv_q3_k_k_col",
+    c"fwe_glm_gemv_iq2_xs_k_col",
+    c"fwe_glm_gemv_iq3_xxs_k_col",
+    c"fwe_glm_gemv_iq4_xs_k_col",
 ];
 
 /// Required hardware lane width for every shared kernel unit in [`SHARED_KERNEL_UNITS`].
@@ -316,6 +323,11 @@ inline unsigned long long __ballot_sync(MaskT, int pred) {
     }
 
     #[test]
+    fn parse_only_glm_mmvq_unit() -> Result<(), String> {
+        syntax_check_unit(&GLM_MMVQ_UNIT)
+    }
+
+    #[test]
     fn parse_only_rejects_broken_unit_and_wave64_targets()
     -> Result<(), fwe_core::backend::KernelUnitError> {
         let broken = KernelUnit::new(
@@ -353,7 +365,7 @@ inline unsigned long long __ballot_sync(MaskT, int pred) {
         assert_eq!(hip.vendor(), GpuVendor::Hip);
         assert_eq!(cuda.units().len(), 4);
         assert_eq!(hip.units(), cuda.units());
-        assert_eq!(cuda.entry_points().len(), 28);
+        assert_eq!(cuda.entry_points().len(), 34);
         assert_eq!(hip.entry_points(), cuda.entry_points());
 
         let wave32 = MockTarget(32);
@@ -368,7 +380,8 @@ inline unsigned long long __ballot_sync(MaskT, int pred) {
 
     #[test]
     fn prelude_special_functions_equal_rust_ieee_lane32_bit_for_bit() -> Result<(), String> {
-        use fwe_core::ieee_lane32::{ieee_exp_f32, ieee_max, ieee_rcp_f32};
+        use fwe_core::ieee_lane32::{ieee_exp_f32, ieee_max, ieee_rcp_f32, ieee_rsqrt_f32};
+        use fwe_core::quant::f32_to_f16;
         use std::sync::atomic::{AtomicU64, Ordering};
 
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -383,69 +396,6 @@ inline unsigned long long __ballot_sync(MaskT, int pred) {
                 let _ = std::fs::remove_file(&self.inp);
                 let _ = std::fs::remove_file(&self.bin);
             }
-        }
-
-        let tag = format!(
-            "fwe_prelude_probe_{}_{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let dir = std::env::temp_dir();
-        let files = TempFiles {
-            cpp: dir.join(format!("{tag}.cpp")),
-            inp: dir.join(format!("{tag}.in")),
-            bin: dir.join(&tag),
-        };
-
-        let driver_main = r#"
-#include <stdio.h>
-#include <stdint.h>
-
-int main(int argc, char** argv) {
-    if (argc != 2) return 2;
-    FILE* fp = fopen(argv[1], "r");
-    if (!fp) return 3;
-    unsigned int u = 0;
-    while (fscanf(fp, "%x", &u) == 1) {
-        const float x = fwe_uint_as_float(u);
-        const u32 rcp_u = fwe_float_as_uint(fwe_ieee_rcp_f32(x));
-        const u32 exp_u = fwe_float_as_uint(fwe_ieee_exp_f32(x));
-        const u32 max_p0 = fwe_float_as_uint(fwe_ieee_max_f32(x, 0.0f));
-        const u32 max_n0 = fwe_float_as_uint(fwe_ieee_max_f32(-0.0f, x));
-        const u32 max_nan = fwe_float_as_uint(fwe_ieee_max_f32(fwe_uint_as_float(0x7fc00001u), x));
-        printf("%08x %08x %08x %08x %08x %08x\n", u, rcp_u, exp_u, max_p0, max_n0, max_nan);
-    }
-    fclose(fp);
-    return 0;
-}
-"#;
-        let full_source = format!(
-            "{HOST_HIP_RUNTIME_STUB}\n#line 1 \"prelude_hip.cuh\"\n{HIP_PRELUDE}\n{driver_main}"
-        );
-        std::fs::write(&files.cpp, full_source)
-            .map_err(|e| format!("failed writing probe C++ source: {e}"))?;
-
-        let compile = Command::new("c++")
-            .args([
-                "-std=c++20",
-                "-O2",
-                "-ffp-contract=off",
-                "-Wall",
-                "-Wextra",
-                "-Wno-unknown-pragmas",
-            ])
-            .arg(&files.cpp)
-            .arg("-lm")
-            .arg("-o")
-            .arg(&files.bin)
-            .output()
-            .map_err(|e| format!("failed spawning `c++` for prelude probe: {e}"))?;
-        if !compile.status.success() {
-            return Err(format!(
-                "`c++` failed compiling prelude probe ({}):\n{}",
-                compile.status,
-                String::from_utf8_lossy(&compile.stderr)
-            ));
         }
 
         // Assemble power-of-two, subnormal, mantissa-boundary, Cody-Waite range-reduction
@@ -510,72 +460,216 @@ int main(int argc, char** argv) {
         for &u in &probes {
             stdin_buf.push_str(&format!("{u:08x}\n"));
         }
-        std::fs::write(&files.inp, stdin_buf)
-            .map_err(|e| format!("failed writing probe inputs file: {e}"))?;
 
-        let run = Command::new(&files.bin)
-            .arg(&files.inp)
-            .output()
-            .map_err(|e| format!("failed running compiled prelude probe: {e}"))?;
-        if !run.status.success() {
-            return Err(format!(
-                "prelude probe exited with {}: {}",
-                run.status,
-                String::from_utf8_lossy(&run.stderr)
-            ));
-        }
+        let driver_main = r#"
+#include <stdio.h>
+#include <stdint.h>
 
-        let stdout = String::from_utf8_lossy(&run.stdout);
-        let lines: Vec<&str> = stdout.lines().collect();
-        if lines.len() != probes.len() {
-            return Err(format!(
-                "expected {} probe output lines, got {}",
-                probes.len(),
-                lines.len()
-            ));
-        }
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    FILE* fp = fopen(argv[1], "r");
+    if (!fp) return 3;
+    unsigned int u = 0;
+    while (fscanf(fp, "%x", &u) == 1) {
+        const float x = fwe_uint_as_float(u);
+        const u32 rcp_u = fwe_float_as_uint(fwe_ieee_rcp_f32(x));
+        const u32 exp_u = fwe_float_as_uint(fwe_ieee_exp_f32(x));
+        const u32 rsqrt_u = fwe_float_as_uint(fwe_ieee_rsqrt_f32(x));
+        const u32 max_p0 = fwe_float_as_uint(fwe_ieee_max_f32(x, 0.0f));
+        const u32 max_n0 = fwe_float_as_uint(fwe_ieee_max_f32(-0.0f, x));
+        const u32 max_nan = fwe_float_as_uint(fwe_ieee_max_f32(fwe_uint_as_float(0x7fc00001u), x));
+        const u32 f16_u = (u32)fwe_f32_to_f16(x);
+        printf("%08x %08x %08x %08x %08x %08x %08x %04x\n",
+               u, rcp_u, exp_u, rsqrt_u, max_p0, max_n0, max_nan, f16_u);
+    }
+    fclose(fp);
+    return 0;
+}
+"#;
+
+        let cuda_runtime_stub = r#"
+#include <math.h>
+
+#define __global__
+#define __device__
+#define __shared__
+#define __constant__
+#if defined(__clang__)
+#define __forceinline__ inline __attribute__((always_inline))
+#else
+#define __forceinline__ inline
+#endif
+#define __restrict__
+
+struct dim3 { unsigned int x, y, z; };
+extern const dim3 blockIdx;
+extern const dim3 blockDim;
+extern const dim3 threadIdx;
+
+struct alignas(16) float4 { float x, y, z, w; };
+
+inline void __syncthreads() {}
+
+template <typename MaskT, typename T>
+inline T __shfl_sync(MaskT, T val, int, int = 32) {
+    static_assert(sizeof(MaskT) == 4, "CUDA warp-sync mask must be 32-bit");
+    return val;
+}
+
+template <typename MaskT, typename T>
+inline T __shfl_down_sync(MaskT, T val, unsigned int, int = 32) {
+    static_assert(sizeof(MaskT) == 4, "CUDA warp-sync mask must be 32-bit");
+    return val;
+}
+
+template <typename MaskT, typename T>
+inline T __shfl_xor_sync(MaskT, T val, int, int = 32) {
+    static_assert(sizeof(MaskT) == 4, "CUDA warp-sync mask must be 32-bit");
+    return val;
+}
+
+template <typename MaskT>
+inline unsigned int __ballot_sync(MaskT, int pred) {
+    static_assert(sizeof(MaskT) == 4, "CUDA warp-sync mask must be 32-bit");
+    return pred ? 1u : 0u;
+}
+"#;
 
         let qnan_probe = f32::from_bits(0x7fc0_0001);
-        for (&u, line) in probes.iter().zip(lines.iter()) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            let [in_h, rcp_h, exp_h, mp0_h, mn0_h, mnan_h] = parts[..] else {
-                return Err(format!("malformed probe output line: {line}"));
+        for (label, runtime_stub, vendor_extra, prelude_name, prelude_src) in [
+            (
+                "hip",
+                HOST_HIP_RUNTIME_STUB,
+                "",
+                "prelude_hip.cuh",
+                HIP_PRELUDE,
+            ),
+            (
+                "cuda",
+                cuda_runtime_stub,
+                HOST_CUDA_BUILTINS_STUB,
+                "prelude_cuda.cuh",
+                CUDA_PRELUDE,
+            ),
+        ] {
+            let tag = format!(
+                "fwe_prelude_probe_{label}_{}_{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let dir = std::env::temp_dir();
+            let files = TempFiles {
+                cpp: dir.join(format!("{tag}.cpp")),
+                inp: dir.join(format!("{tag}.in")),
+                bin: dir.join(&tag),
             };
-            let in_u = u32::from_str_radix(in_h, 16).map_err(|e| e.to_string())?;
-            let got_rcp = u32::from_str_radix(rcp_h, 16).map_err(|e| e.to_string())?;
-            let got_exp = u32::from_str_radix(exp_h, 16).map_err(|e| e.to_string())?;
-            let got_mp0 = u32::from_str_radix(mp0_h, 16).map_err(|e| e.to_string())?;
-            let got_mn0 = u32::from_str_radix(mn0_h, 16).map_err(|e| e.to_string())?;
-            let got_mnan = u32::from_str_radix(mnan_h, 16).map_err(|e| e.to_string())?;
 
-            let x = f32::from_bits(u);
-            let want_rcp = ieee_rcp_f32(x).to_bits();
-            let want_exp = ieee_exp_f32(x).to_bits();
-            let want_mp0 = ieee_max(x, 0.0_f32).to_bits();
-            let want_mn0 = ieee_max(-0.0_f32, x).to_bits();
-            let want_mnan = ieee_max(qnan_probe, x).to_bits();
+            let full_source = format!(
+                "{runtime_stub}\n{vendor_extra}\n#line 1 \"{prelude_name}\"\n{prelude_src}\n{driver_main}"
+            );
+            std::fs::write(&files.cpp, full_source)
+                .map_err(|e| format!("failed writing {label} probe C++ source: {e}"))?;
+            std::fs::write(&files.inp, &stdin_buf)
+                .map_err(|e| format!("failed writing {label} probe inputs file: {e}"))?;
 
-            assert_eq!(in_u, u);
-            assert_eq!(
-                got_rcp, want_rcp,
-                "fwe_ieee_rcp_f32 mismatch at 0x{u:08x}: prelude=0x{got_rcp:08x} rust=0x{want_rcp:08x}"
-            );
-            assert_eq!(
-                got_exp, want_exp,
-                "fwe_ieee_exp_f32 mismatch at 0x{u:08x}: prelude=0x{got_exp:08x} rust=0x{want_exp:08x}"
-            );
-            assert_eq!(
-                got_mp0, want_mp0,
-                "fwe_ieee_max_f32(x, +0.0) mismatch at 0x{u:08x}: prelude=0x{got_mp0:08x} rust=0x{want_mp0:08x}"
-            );
-            assert_eq!(
-                got_mn0, want_mn0,
-                "fwe_ieee_max_f32(-0.0, x) mismatch at 0x{u:08x}: prelude=0x{got_mn0:08x} rust=0x{want_mn0:08x}"
-            );
-            assert_eq!(
-                got_mnan, want_mnan,
-                "fwe_ieee_max_f32(qnan, x) mismatch at 0x{u:08x}: prelude=0x{got_mnan:08x} rust=0x{want_mnan:08x}"
-            );
+            let compile = Command::new("c++")
+                .args([
+                    "-std=c++20",
+                    "-O2",
+                    "-ffp-contract=off",
+                    "-Wall",
+                    "-Wextra",
+                    "-Wno-unknown-pragmas",
+                ])
+                .arg(&files.cpp)
+                .arg("-lm")
+                .arg("-o")
+                .arg(&files.bin)
+                .output()
+                .map_err(|e| format!("failed spawning `c++` for {label} prelude probe: {e}"))?;
+            if !compile.status.success() {
+                return Err(format!(
+                    "`c++` failed compiling {label} prelude probe ({}):\n{}",
+                    compile.status,
+                    String::from_utf8_lossy(&compile.stderr)
+                ));
+            }
+
+            let run = Command::new(&files.bin)
+                .arg(&files.inp)
+                .output()
+                .map_err(|e| format!("failed running compiled {label} prelude probe: {e}"))?;
+            if !run.status.success() {
+                return Err(format!(
+                    "{label} prelude probe exited with {}: {}",
+                    run.status,
+                    String::from_utf8_lossy(&run.stderr)
+                ));
+            }
+
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            let lines: Vec<&str> = stdout.lines().collect();
+            if lines.len() != probes.len() {
+                return Err(format!(
+                    "{label}: expected {} probe output lines, got {}",
+                    probes.len(),
+                    lines.len()
+                ));
+            }
+
+            for (&u, line) in probes.iter().zip(lines.iter()) {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                let [in_h, rcp_h, exp_h, rsqrt_h, mp0_h, mn0_h, mnan_h, f16_h] = parts[..] else {
+                    return Err(format!("malformed {label} probe output line: {line}"));
+                };
+                let in_u = u32::from_str_radix(in_h, 16).map_err(|e| e.to_string())?;
+                let got_rcp = u32::from_str_radix(rcp_h, 16).map_err(|e| e.to_string())?;
+                let got_exp = u32::from_str_radix(exp_h, 16).map_err(|e| e.to_string())?;
+                let got_rsqrt = u32::from_str_radix(rsqrt_h, 16).map_err(|e| e.to_string())?;
+                let got_mp0 = u32::from_str_radix(mp0_h, 16).map_err(|e| e.to_string())?;
+                let got_mn0 = u32::from_str_radix(mn0_h, 16).map_err(|e| e.to_string())?;
+                let got_mnan = u32::from_str_radix(mnan_h, 16).map_err(|e| e.to_string())?;
+                let got_f16 = u16::from_str_radix(f16_h, 16).map_err(|e| e.to_string())?;
+
+                let x = f32::from_bits(u);
+                let want_rcp = ieee_rcp_f32(x).to_bits();
+                let want_exp = ieee_exp_f32(x).to_bits();
+                let want_rsqrt = ieee_rsqrt_f32(x).to_bits();
+                let want_mp0 = ieee_max(x, 0.0_f32).to_bits();
+                let want_mn0 = ieee_max(-0.0_f32, x).to_bits();
+                let want_mnan = ieee_max(qnan_probe, x).to_bits();
+                let want_f16 = f32_to_f16(x);
+
+                assert_eq!(in_u, u);
+                assert_eq!(
+                    got_rcp, want_rcp,
+                    "{label} fwe_ieee_rcp_f32 mismatch at 0x{u:08x}: prelude=0x{got_rcp:08x} rust=0x{want_rcp:08x}"
+                );
+                assert_eq!(
+                    got_exp, want_exp,
+                    "{label} fwe_ieee_exp_f32 mismatch at 0x{u:08x}: prelude=0x{got_exp:08x} rust=0x{want_exp:08x}"
+                );
+                assert_eq!(
+                    got_rsqrt, want_rsqrt,
+                    "{label} fwe_ieee_rsqrt_f32 mismatch at 0x{u:08x}: prelude=0x{got_rsqrt:08x} rust=0x{want_rsqrt:08x}"
+                );
+                assert_eq!(
+                    got_mp0, want_mp0,
+                    "{label} fwe_ieee_max_f32(x, +0.0) mismatch at 0x{u:08x}: prelude=0x{got_mp0:08x} rust=0x{want_mp0:08x}"
+                );
+                assert_eq!(
+                    got_mn0, want_mn0,
+                    "{label} fwe_ieee_max_f32(-0.0, x) mismatch at 0x{u:08x}: prelude=0x{got_mn0:08x} rust=0x{want_mn0:08x}"
+                );
+                assert_eq!(
+                    got_mnan, want_mnan,
+                    "{label} fwe_ieee_max_f32(qnan, x) mismatch at 0x{u:08x}: prelude=0x{got_mnan:08x} rust=0x{want_mnan:08x}"
+                );
+                assert_eq!(
+                    got_f16, want_f16,
+                    "{label} fwe_f32_to_f16 mismatch at 0x{u:08x}: prelude=0x{got_f16:04x} rust=0x{want_f16:04x}"
+                );
+            }
         }
         Ok(())
     }
@@ -794,18 +888,8 @@ int main(int argc, char** argv) {
                 inp: dir.join(format!("{tag}.in")),
                 bin: dir.join(&tag),
             };
-            let asm_guard_open = if label == "cuda" {
-                "#define asm(...) (res = 0.0f)\n"
-            } else {
-                ""
-            };
-            let asm_guard_close = if label == "cuda" {
-                "\n#undef asm\n"
-            } else {
-                ""
-            };
             let full_source = format!(
-                "{barrier_stub}\n{vendor_extra}\n{asm_guard_open}#line 1 \"{prelude_name}\"\n{prelude_src}{asm_guard_close}\n{driver_main}"
+                "{barrier_stub}\n{vendor_extra}\n#line 1 \"{prelude_name}\"\n{prelude_src}\n{driver_main}"
             );
             std::fs::write(&files.cpp, full_source)
                 .map_err(|e| format!("failed writing {label} 32-lane probe C++: {e}"))?;
@@ -990,18 +1074,8 @@ int main() {
                 cpp: dir.join(format!("{tag}.cpp")),
                 bin: dir.join(&tag),
             };
-            let asm_open = if label == "cuda" {
-                "#define asm(...) (res = 0.0f)\n"
-            } else {
-                ""
-            };
-            let asm_close = if label == "cuda" {
-                "\n#undef asm\n"
-            } else {
-                ""
-            };
             let source = format!(
-                "{stub_header}\n{vendor_extra}\n{asm_open}#line 1 \"{prelude_name}\"\n{prelude_src}{asm_close}\n{driver}"
+                "{stub_header}\n{vendor_extra}\n#line 1 \"{prelude_name}\"\n{prelude_src}\n{driver}"
             );
             std::fs::write(&files.cpp, source)
                 .map_err(|e| format!("failed writing {label} contraction C++: {e}"))?;
@@ -1122,6 +1196,473 @@ int main() {
             }
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn glm_mmvq_quantize_and_gemv_match_ieee_lane32_bit_for_bit() -> Result<(), String> {
+        use fwe_core::ggml_quant::{IQ2XS_GRID, IQ3XXS_GRID, write_block_scale_headers};
+        use fwe_core::ieee_lane32::{
+            IeeeDotWeight, Q8_1_BLOCK_BYTES, Q81Block, q8_1_row_bytes, quantize_q8_1_row,
+            vec_dot_ieee_lane32,
+        };
+        use fwe_core::quant::QuantError;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        struct TempWorkDir {
+            dir: std::path::PathBuf,
+        }
+        impl Drop for TempWorkDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        const IN_DIM: usize = 512;
+        const OUT_DIM: usize = 7;
+        const MAX_K: usize = 8;
+        const KS: [usize; 3] = [1, 3, MAX_K];
+
+        // Build activations exercising normal values, the subnormal `2^24` prescale path,
+        // an exact-zero block, and ties-to-even rounding alongside smooth multi-column inputs.
+        let mut acts = vec![0.0_f32; MAX_K * IN_DIM];
+        for c in 0..MAX_K {
+            for i in 0..IN_DIM {
+                acts[c * IN_DIM + i] = (((i + c * 29) as f32) * 0.037).sin() * 0.5;
+            }
+        }
+        // Block 0 of column 0: subnormal `d = amax / 127 < 2^-126` triggers the `2^24` prescale.
+        let min_norm = f32::from_bits(0x0080_0000);
+        acts[0..32].fill(0.0);
+        acts[0] = min_norm;
+        acts[1] = -0.5_f32 * min_norm;
+        acts[2] = 0.25_f32 * min_norm;
+        acts[3] = f32::from_bits(0x0000_0001);
+        // Block 1 of column 0: exact zeros.
+        acts[32..64].fill(0.0);
+        // Block 2 of column 0: ties-to-even half-step values (`127 * 0.5 / 127` etc.).
+        acts[64..96].fill(0.0);
+        acts[64] = 127.0_f32;
+        acts[65] = 0.5_f32;
+        acts[66] = -0.5_f32;
+        acts[67] = 1.5_f32;
+        acts[68] = -1.5_f32;
+        acts[69] = 2.5_f32;
+
+        let y_row_bytes = q8_1_row_bytes(IN_DIM).map_err(|e| e.to_string())?;
+        let mut expected_q8_1 = vec![0_u8; MAX_K * y_row_bytes];
+        for c in 0..MAX_K {
+            quantize_q8_1_row(
+                &acts[c * IN_DIM..(c + 1) * IN_DIM],
+                &mut expected_q8_1[c * y_row_bytes..(c + 1) * y_row_bytes],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        // Three non-finite / f16-overflowing 32-element blocks: NaN in lane 19, +Inf in lane 7,
+        // and finite `1e8` whose `d = amax / 127` overflows binary16.
+        let mut nonfinite_acts = vec![1.0_f32; 96];
+        nonfinite_acts[19] = f32::NAN;
+        nonfinite_acts[32 + 7] = f32::INFINITY;
+        nonfinite_acts[64 + 3] = 1.0e8_f32;
+
+        let weights_all: Vec<(IeeeDotWeight, usize, Vec<u8>)> = IeeeDotWeight::ALL
+            .iter()
+            .map(|&weight| -> Result<_, String> {
+                let qtype = weight.quant_type();
+                let row_bytes = qtype.row_bytes(IN_DIM).map_err(|e| e.to_string())?;
+                let mut raw = vec![0_u8; OUT_DIM * row_bytes];
+                for r in 0..OUT_DIM {
+                    let row = &mut raw[r * row_bytes..(r + 1) * row_bytes];
+                    for (idx, b) in row.iter_mut().enumerate() {
+                        *b = ((r * 19 + idx * 37 + 7) & 0xff) as u8;
+                    }
+                    let scale_f16: u16 = match r % 3 {
+                        0 => 0x2c00, // positive normal
+                        1 => 0xac00, // negative normal
+                        _ => 0x0001, // positive subnormal
+                    };
+                    for sb in row.chunks_exact_mut(qtype.block_bytes()) {
+                        write_block_scale_headers(qtype, sb, scale_f16, 0x2800);
+                    }
+                }
+                Ok((weight, row_bytes, raw))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let iq2_grid_bytes: Vec<u8> = IQ2XS_GRID.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let iq3_grid_bytes: Vec<u8> = IQ3XXS_GRID.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let acts_bytes: Vec<u8> = acts.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let nonfinite_bytes: Vec<u8> = nonfinite_acts
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+
+        let warp_emulator_stub = r#"
+#include <barrier>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string>
+#include <thread>
+#include <vector>
+
+#define __global__
+#define __device__
+#define __shared__
+#define __constant__
+#if defined(__clang__)
+#define __forceinline__ inline __attribute__((always_inline))
+#else
+#define __forceinline__ inline
+#endif
+#define __restrict__
+
+struct dim3 { unsigned int x, y, z; };
+static thread_local dim3 blockIdx{0u, 0u, 0u};
+static thread_local dim3 blockDim{32u, 1u, 1u};
+static thread_local dim3 threadIdx{0u, 0u, 0u};
+
+static std::barrier<> g_warp_barrier(32);
+static float g_shfl_f32[32];
+static unsigned long long g_ballot_lanes[32];
+
+inline void __syncthreads() { g_warp_barrier.arrive_and_wait(); }
+
+template <typename MaskT, typename T>
+inline T __shfl_sync(MaskT, T val, int src_lane, int width = 32) {
+    g_shfl_f32[threadIdx.x] = (float)val;
+    g_warp_barrier.arrive_and_wait();
+    const unsigned int base = threadIdx.x & ~(unsigned int)(width - 1);
+    const float out = g_shfl_f32[base | ((unsigned int)src_lane & (unsigned int)(width - 1))];
+    g_warp_barrier.arrive_and_wait();
+    return (T)out;
+}
+
+template <typename MaskT, typename T>
+inline T __shfl_down_sync(MaskT, T val, unsigned int delta, int width = 32) {
+    g_shfl_f32[threadIdx.x] = (float)val;
+    g_warp_barrier.arrive_and_wait();
+    const unsigned int sub = threadIdx.x & (unsigned int)(width - 1);
+    const unsigned int src = (sub + delta < (unsigned int)width) ? (threadIdx.x + delta) : threadIdx.x;
+    const float out = g_shfl_f32[src];
+    g_warp_barrier.arrive_and_wait();
+    return (T)out;
+}
+
+template <typename MaskT, typename T>
+inline T __shfl_xor_sync(MaskT, T val, int lane_mask, int width = 32) {
+    g_shfl_f32[threadIdx.x] = (float)val;
+    g_warp_barrier.arrive_and_wait();
+    const unsigned int partner = threadIdx.x ^ ((unsigned int)lane_mask & (unsigned int)(width - 1));
+    const float out = g_shfl_f32[partner];
+    g_warp_barrier.arrive_and_wait();
+    return (T)out;
+}
+
+template <typename MaskT>
+inline unsigned long long __ballot_sync(MaskT mask, int pred) {
+    g_ballot_lanes[threadIdx.x] = pred ? (1ull << threadIdx.x) : 0ull;
+    g_warp_barrier.arrive_and_wait();
+    unsigned long long acc = 0ull;
+    for (unsigned int i = 0; i < 32u; ++i) acc |= g_ballot_lanes[i];
+    g_warp_barrier.arrive_and_wait();
+    return acc & (unsigned long long)mask;
+}
+"#;
+
+        let driver_main = r#"
+static std::vector<u8> read_bin(const std::string& path) {
+    FILE* fp = fopen(path.c_str(), "rb");
+    if (!fp) { fprintf(stderr, "open read failed: %s\n", path.c_str()); exit(2); }
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    std::vector<u8> buf((size_t)sz);
+    if (sz > 0 && fread(buf.data(), 1, (size_t)sz, fp) != (size_t)sz) {
+        fprintf(stderr, "fread failed: %s\n", path.c_str());
+        exit(3);
+    }
+    fclose(fp);
+    return buf;
+}
+
+static void write_bin(const std::string& path, const void* data, size_t len) {
+    FILE* fp = fopen(path.c_str(), "wb");
+    if (!fp) { fprintf(stderr, "open write failed: %s\n", path.c_str()); exit(4); }
+    if (len > 0 && fwrite(data, 1, len, fp) != len) {
+        fprintf(stderr, "fwrite failed: %s\n", path.c_str());
+        exit(5);
+    }
+    fclose(fp);
+}
+
+template <typename Fn>
+static void run_grid_warps(unsigned int grid_x, unsigned int warps_y, Fn&& fn) {
+    std::thread threads[32];
+    for (unsigned int lane = 0; lane < 32u; ++lane) {
+        threads[lane] = std::thread([&, lane]() {
+            blockDim = {32u, warps_y, 1u};
+            for (unsigned int bx = 0; bx < grid_x; ++bx) {
+                blockIdx = {bx, 0u, 0u};
+                for (unsigned int ty = 0; ty < warps_y; ++ty) {
+                    threadIdx = {lane, ty, 0u};
+                    fn();
+                    g_warp_barrier.arrive_and_wait();
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+}
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 1;
+    const std::string dir = argv[1];
+    const u32 IN_DIM = 512u;
+    const u32 OUT_DIM = 7u;
+    const u32 NB = IN_DIM / 32u;
+    const u32 WARPS = 4u;
+    const u32 ks[3] = {1u, 3u, 8u};
+
+    const auto acts_raw = read_bin(dir + "/acts.bin");
+    const auto nonfinite_raw = read_bin(dir + "/nonfinite.bin");
+    const auto iq2_raw = read_bin(dir + "/iq2_grid.bin");
+    const auto iq3_raw = read_bin(dir + "/iq3_grid.bin");
+    const float* acts = (const float*)acts_raw.data();
+    const float* nonfinite = (const float*)nonfinite_raw.data();
+    const u64* iq2_grid = (const u64*)iq2_raw.data();
+    const u32* iq3_grid = (const u32*)iq3_raw.data();
+
+    std::vector<u8> y_q8_full;
+    for (int ki = 0; ki < 3; ++ki) {
+        const u32 k = ks[ki];
+        std::vector<u8> q8((size_t)k * NB * 36u, 0xa5u);
+        const u32 gx = (NB * k + WARPS - 1u) / WARPS;
+        run_grid_warps(gx, WARPS, [&]() {
+            fwe_glm_quantize_q8_1(acts, q8.data(), IN_DIM, k);
+        });
+        write_bin(dir + "/q8_k" + std::to_string(k) + ".bin", q8.data(), q8.size());
+        if (k == 8u) y_q8_full = q8;
+    }
+
+    {
+        std::vector<u8> q8_nf(3u * 36u, 0xa5u);
+        run_grid_warps(2u, 2u, [&]() {
+            fwe_glm_quantize_q8_1(nonfinite, q8_nf.data(), 96u, 1u);
+        });
+        write_bin(dir + "/q8_nonfinite.bin", q8_nf.data(), q8_nf.size());
+    }
+
+    const u32 gx_gemv = (OUT_DIM + WARPS - 1u) / WARPS;
+    for (int w_idx = 0; w_idx < 9; ++w_idx) {
+        const auto w_raw = read_bin(dir + "/w_" + std::to_string(w_idx) + ".bin");
+        for (int ki = 0; ki < 3; ++ki) {
+            const u32 k = ks[ki];
+            std::vector<float> out((size_t)k * OUT_DIM, 0.0f);
+            run_grid_warps(gx_gemv, WARPS, [&]() {
+                switch (w_idx) {
+                    case 0: fwe_glm_gemv_q8_0_k_col(w_raw.data(), y_q8_full.data(), out.data(), IN_DIM, OUT_DIM, k); break;
+                    case 1: fwe_glm_gemv_q2_k_k_col(w_raw.data(), y_q8_full.data(), out.data(), IN_DIM, OUT_DIM, k); break;
+                    case 2: fwe_glm_gemv_q3_k_k_col(w_raw.data(), y_q8_full.data(), out.data(), IN_DIM, OUT_DIM, k); break;
+                    case 3: fwe_glm_gemv_q4_k_k_col(w_raw.data(), y_q8_full.data(), out.data(), IN_DIM, OUT_DIM, k); break;
+                    case 4: fwe_glm_gemv_q5_k_k_col(w_raw.data(), y_q8_full.data(), out.data(), IN_DIM, OUT_DIM, k); break;
+                    case 5: fwe_glm_gemv_q6_k_k_col(w_raw.data(), y_q8_full.data(), out.data(), IN_DIM, OUT_DIM, k); break;
+                    case 6: fwe_glm_gemv_iq2_xs_k_col(w_raw.data(), iq2_grid, y_q8_full.data(), out.data(), IN_DIM, OUT_DIM, k); break;
+                    case 7: fwe_glm_gemv_iq3_xxs_k_col(w_raw.data(), iq3_grid, y_q8_full.data(), out.data(), IN_DIM, OUT_DIM, k); break;
+                    case 8: fwe_glm_gemv_iq4_xs_k_col(w_raw.data(), y_q8_full.data(), out.data(), IN_DIM, OUT_DIM, k); break;
+                    default: break;
+                }
+            });
+            write_bin(
+                dir + "/out_" + std::to_string(w_idx) + "_k" + std::to_string(k) + ".bin",
+                out.data(),
+                out.size() * sizeof(float)
+            );
+        }
+    }
+    return 0;
+}
+"#;
+
+        for (label, vendor_extra, prelude_name, prelude_src) in [
+            ("hip", "", "prelude_hip.cuh", HIP_PRELUDE),
+            (
+                "cuda",
+                HOST_CUDA_BUILTINS_STUB,
+                "prelude_cuda.cuh",
+                CUDA_PRELUDE,
+            ),
+        ] {
+            let tag = format!(
+                "fwe_glm_mmvq_warp32_{label}_{}_{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            let work = TempWorkDir {
+                dir: std::env::temp_dir().join(&tag),
+            };
+            std::fs::create_dir_all(&work.dir)
+                .map_err(|e| format!("failed creating {label} work dir: {e}"))?;
+
+            std::fs::write(work.dir.join("acts.bin"), &acts_bytes)
+                .map_err(|e| format!("failed writing acts.bin: {e}"))?;
+            std::fs::write(work.dir.join("nonfinite.bin"), &nonfinite_bytes)
+                .map_err(|e| format!("failed writing nonfinite.bin: {e}"))?;
+            std::fs::write(work.dir.join("iq2_grid.bin"), &iq2_grid_bytes)
+                .map_err(|e| format!("failed writing iq2_grid.bin: {e}"))?;
+            std::fs::write(work.dir.join("iq3_grid.bin"), &iq3_grid_bytes)
+                .map_err(|e| format!("failed writing iq3_grid.bin: {e}"))?;
+            for (idx, (_, _, raw)) in weights_all.iter().enumerate() {
+                std::fs::write(work.dir.join(format!("w_{idx}.bin")), raw)
+                    .map_err(|e| format!("failed writing w_{idx}.bin: {e}"))?;
+            }
+
+            let cpp_path = work.dir.join("driver.cpp");
+            let bin_path = work.dir.join("driver");
+            let full_source = format!(
+                "{warp_emulator_stub}\n{vendor_extra}\n#line 1 \"{prelude_name}\"\n{prelude_src}\n#line 1 \"glm_mmvq.cu\"\n{}\n{driver_main}",
+                GLM_MMVQ_UNIT.source()
+            );
+            std::fs::write(&cpp_path, full_source)
+                .map_err(|e| format!("failed writing {label} driver.cpp: {e}"))?;
+
+            let compile = Command::new("c++")
+                .args([
+                    "-std=c++20",
+                    "-O2",
+                    "-ffp-contract=off",
+                    "-pthread",
+                    "-Wall",
+                    "-Wextra",
+                    "-Wno-unknown-pragmas",
+                ])
+                .arg(&cpp_path)
+                .arg("-lm")
+                .arg("-o")
+                .arg(&bin_path)
+                .output()
+                .map_err(|e| format!("failed spawning `c++` for {label} glm_mmvq test: {e}"))?;
+            if !compile.status.success() {
+                return Err(format!(
+                    "`c++` failed compiling {label} glm_mmvq test ({}):\n{}",
+                    compile.status,
+                    String::from_utf8_lossy(&compile.stderr)
+                ));
+            }
+
+            let run = Command::new(&bin_path)
+                .arg(&work.dir)
+                .output()
+                .map_err(|e| format!("failed executing {label} glm_mmvq test: {e}"))?;
+            if !run.status.success() {
+                return Err(format!(
+                    "{label} glm_mmvq test exited with {}: {}",
+                    run.status,
+                    String::from_utf8_lossy(&run.stderr)
+                ));
+            }
+
+            // 1. Verify on-device `fwe_glm_quantize_q8_1` bit-for-bit across K = 1, 3, 8.
+            for &k in &KS {
+                let got_q8 = std::fs::read(work.dir.join(format!("q8_k{k}.bin")))
+                    .map_err(|e| format!("failed reading {label} q8_k{k}.bin: {e}"))?;
+                let want_q8 = &expected_q8_1[..k * y_row_bytes];
+                assert_eq!(
+                    got_q8, want_q8,
+                    "{label}: fwe_glm_quantize_q8_1 differed from quantize_q8_1_row at k={k}"
+                );
+            }
+
+            // 2. Verify non-finite and f16-overflow blocks emit deterministic 0x7e00 quiet-NaN
+            //    headers with zeroed quants that `Q81Block::from_array` rejects.
+            let got_nf = std::fs::read(work.dir.join("q8_nonfinite.bin"))
+                .map_err(|e| format!("failed reading {label} q8_nonfinite.bin: {e}"))?;
+            assert_eq!(got_nf.len(), 3 * Q8_1_BLOCK_BYTES);
+            for (blk_idx, blk) in got_nf.as_chunks::<Q8_1_BLOCK_BYTES>().0.iter().enumerate() {
+                assert_eq!(
+                    &blk[0..4],
+                    &[0x00, 0x7e, 0x00, 0x7e],
+                    "{label}: non-finite block {blk_idx} header mismatch"
+                );
+                assert_eq!(
+                    &blk[4..Q8_1_BLOCK_BYTES],
+                    &[0_u8; 32],
+                    "{label}: non-finite block {blk_idx} quants must be zeroed"
+                );
+                assert_eq!(
+                    Q81Block::from_array(blk),
+                    Err(QuantError::NonFiniteInput),
+                    "{label}: non-finite block {blk_idx} must be rejected by Q81Block::from_array"
+                );
+            }
+
+            // 3. Verify all 9 `fwe_glm_gemv_*_k_col` kernels bit-for-bit across K = 1, 3, 8,
+            //    batch invariance on column 0, and swapped-column negative controls.
+            for (w_idx, (weight, row_bytes, raw)) in weights_all.iter().enumerate() {
+                let qtype = weight.quant_type();
+                let mut col0_k1 = [0_u32; OUT_DIM];
+                for (k_idx, &k) in KS.iter().enumerate() {
+                    let out_bytes = std::fs::read(work.dir.join(format!("out_{w_idx}_k{k}.bin")))
+                        .map_err(|e| {
+                        format!("failed reading {label} out_{w_idx}_k{k}.bin: {e}")
+                    })?;
+                    assert_eq!(out_bytes.len(), k * OUT_DIM * 4);
+                    let got: Vec<f32> = out_bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| f32::from_le_bytes(*b))
+                        .collect();
+                    for c in 0..k {
+                        let y_col = &expected_q8_1[c * y_row_bytes..(c + 1) * y_row_bytes];
+                        for r in 0..OUT_DIM {
+                            let row_slice = &raw[r * row_bytes..(r + 1) * row_bytes];
+                            let expected = vec_dot_ieee_lane32(*weight, row_slice, y_col)
+                                .map_err(|e| e.to_string())?;
+                            let got_bits = got[c * OUT_DIM + r].to_bits();
+                            assert_eq!(
+                                got_bits,
+                                expected.to_bits(),
+                                "{label} {qtype:?} k={k} col={c} row={r}: got=0x{got_bits:08x} want=0x{:08x}",
+                                expected.to_bits()
+                            );
+                            if c == 0 {
+                                if k_idx == 0 {
+                                    col0_k1[r] = got_bits;
+                                } else {
+                                    assert_eq!(
+                                        got_bits, col0_k1[r],
+                                        "{label} {qtype:?} k={k} row={r}: batch invariance broken"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Swapped-column negative control.
+                let mut swapped_differs = false;
+                for r in 0..OUT_DIM {
+                    let row_slice = &raw[r * row_bytes..(r + 1) * row_bytes];
+                    let wrong = vec_dot_ieee_lane32(
+                        *weight,
+                        row_slice,
+                        &expected_q8_1[y_row_bytes..2 * y_row_bytes],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if wrong.to_bits() != col0_k1[r] {
+                        swapped_differs = true;
+                    }
+                }
+                assert!(
+                    swapped_differs,
+                    "{label} {qtype:?}: swapped-column negative control failed to differ"
+                );
+            }
+        }
         Ok(())
     }
 }

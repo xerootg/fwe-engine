@@ -47,6 +47,17 @@
 //!      `C3 = 0x3e2a_aaab`, `C2 = 0x3f00_0000`, `C1 = 1.0`, `C0 = 1.0`.
 //!   4. Split `k in [-150, 128]` into `s1 = k / 2` and `s2 = k - s1` (both normal powers of two in
 //!      `[-75, 64]`), returning `ieee_mul(ieee_mul(poly, 2^s1), 2^s2)`.
+//! - **Source-defined reciprocal square root ([`ieee_rsqrt_f32`], `fwe_ieee_rsqrt_f32`):**
+//!   1. `±0.0 -> ±Inf`, `NaN -> quiet NaN (u | 0x0040_0000)`, negative (including `-Inf`)
+//!      `-> 0x7fc0_0000`, `+Inf -> +0.0`.
+//!   2. Normalize `|x| = 2^exp * (1 + frac * 2^-23)`, split `odd = exp & 1`, `k = (exp - odd) / 2`,
+//!      and `scale = 2^-k` (always normal, `-k in [-63, 75]`). Exact even powers of two
+//!      (`odd == 0 && frac == 0`) return `scale` directly.
+//!   3. Form `m = 2^odd * (1 + frac * 2^-23) in [1, 4)`, linear seed `y0 = ieee_fma(c1, m, c0)`
+//!      (`even: (0x3fa4_1a42, 0xbe94_f209)`, `odd: (0x3f68_3f68, 0xbdce_739d)`), three Newton-
+//!      Raphson iterations `yy = ieee_mul(y, y); err = ieee_fma(-m, yy, 1.0);
+//!      half_y = ieee_mul(0.5, y); y_next = ieee_fma(half_y, err, y)`, and return
+//!      `ieee_mul(y3, scale)`.
 //! - **32-lane xor butterfly tree:** Every cross-lane sum or maximum over 32 virtual lanes
 //!   (`lane = 0..32`) executes five xor stages `off = 16, 8, 4, 2, 1`
 //!   ([`butterfly_reduce_add_32`], [`butterfly_reduce_max_32`]). A 16-lane sub-group device
@@ -150,6 +161,12 @@ const RCP_SEED_C0: f32 = f32::from_bits(0x3fb4_b4b5);
 
 /// Chebyshev linear reciprocal seed slope `-8 / 17` on `[1, 2]` (`0xbef0_f0f1`).
 const RCP_SEED_C1: f32 = f32::from_bits(0xbef0_f0f1);
+
+/// Linear reciprocal-square-root seed coefficients on `[1, 2)` (`odd == 0`) and `[2, 4)` (`odd == 1`).
+const RSQRT_SEED_EVEN_C0: f32 = f32::from_bits(0x3fa4_1a42);
+const RSQRT_SEED_EVEN_C1: f32 = f32::from_bits(0xbe94_f209);
+const RSQRT_SEED_ODD_C0: f32 = f32::from_bits(0x3f68_3f68);
+const RSQRT_SEED_ODD_C1: f32 = f32::from_bits(0xbdce_739d);
 
 /// Canonical positive quiet NaN returned when both operands of [`ieee_max`] are NaN.
 const CANONICAL_QNAN_BITS: u32 = 0x7fc0_0000;
@@ -334,6 +351,71 @@ pub fn ieee_exp_f32(x: f32) -> f32 {
     let s2 = k - s1;
     let scaled_half = ieee_mul(poly, normal_exp2_i32(s1));
     ieee_mul(scaled_half, normal_exp2_i32(s2))
+}
+
+/// Source-defined division-free IEEE-754 binary32 reciprocal square root (`1 / sqrt(x)`) matching
+/// `fwe_ieee_rsqrt_f32` in the device kernel preludes bit-for-bit (`<= 1` ULP across the entire
+/// positive binary32 domain, including subnormal inputs and exact even powers of two).
+#[must_use]
+pub fn ieee_rsqrt_f32(x: f32) -> f32 {
+    let u = x.to_bits();
+    let sign = u & 0x8000_0000;
+    let abs_u = u & 0x7fff_ffff;
+
+    if abs_u == 0 {
+        return f32::from_bits(sign | 0x7f80_0000);
+    }
+    if abs_u > 0x7f80_0000 {
+        return f32::from_bits(u | 0x0040_0000);
+    }
+    if sign != 0 {
+        return f32::from_bits(CANONICAL_QNAN_BITS);
+    }
+    if abs_u == 0x7f80_0000 {
+        return 0.0_f32;
+    }
+
+    let (exp, frac) = if abs_u >= 0x0080_0000 {
+        (((abs_u >> 23) as i32) - 127, abs_u & 0x007f_ffff)
+    } else {
+        let shift = abs_u.leading_zeros() - 8;
+        let norm = abs_u << shift;
+        (-126 - (shift as i32), norm & 0x007f_ffff)
+    };
+
+    let odd = exp & 1;
+    let k = (exp - odd) / 2;
+    let scale = normal_exp2_i32(-k);
+    if odd == 0 && frac == 0 {
+        return scale;
+    }
+
+    let m = f32::from_bits((((127 + odd) as u32) << 23) | frac);
+    let (c0, c1) = if odd == 0 {
+        (RSQRT_SEED_EVEN_C0, RSQRT_SEED_EVEN_C1)
+    } else {
+        (RSQRT_SEED_ODD_C0, RSQRT_SEED_ODD_C1)
+    };
+    let y0 = ieee_fma(c1, m, c0);
+    let y1 = {
+        let yy = ieee_mul(y0, y0);
+        let err = ieee_fma(-m, yy, 1.0_f32);
+        let half_y = ieee_mul(0.5_f32, y0);
+        ieee_fma(half_y, err, y0)
+    };
+    let y2 = {
+        let yy = ieee_mul(y1, y1);
+        let err = ieee_fma(-m, yy, 1.0_f32);
+        let half_y = ieee_mul(0.5_f32, y1);
+        ieee_fma(half_y, err, y1)
+    };
+    let y3 = {
+        let yy = ieee_mul(y2, y2);
+        let err = ieee_fma(-m, yy, 1.0_f32);
+        let half_y = ieee_mul(0.5_f32, y2);
+        ieee_fma(half_y, err, y2)
+    };
+    ieee_mul(y3, scale)
 }
 
 /// Division-free `amax / 127.0` sequence (`q0 = amax * C_127; rem = fma(-127, q0, amax);
@@ -1265,7 +1347,7 @@ fn lanes_iq4_xs<const WAVE_LANES: usize>(
 mod tests {
     use super::*;
     use crate::digest::fork_fnv1a64_bytes;
-    use crate::ggml_quant::dequantize_row;
+    use crate::ggml_quant::{dequantize_row, write_block_scale_headers};
     use crate::quant::QK_K;
 
     fn ftz_f32(x: f32) -> f32 {
@@ -1300,36 +1382,6 @@ mod tests {
             }
         }
         Ok(lanes16[0])
-    }
-
-    fn write_block_scale_headers(
-        weight: IeeeDotWeight,
-        blk: &mut [u8],
-        scale_bits: u16,
-        min_bits: u16,
-    ) {
-        match weight {
-            IeeeDotWeight::Q8_0
-            | IeeeDotWeight::Iq2Xs
-            | IeeeDotWeight::Iq3Xxs
-            | IeeeDotWeight::Iq4Xs => {
-                blk[0..2].copy_from_slice(&scale_bits.to_le_bytes());
-            }
-            IeeeDotWeight::Q2K => {
-                blk[80..82].copy_from_slice(&scale_bits.to_le_bytes());
-                blk[82..84].copy_from_slice(&min_bits.to_le_bytes());
-            }
-            IeeeDotWeight::Q3K => {
-                blk[108..110].copy_from_slice(&scale_bits.to_le_bytes());
-            }
-            IeeeDotWeight::Q4K | IeeeDotWeight::Q5K => {
-                blk[0..2].copy_from_slice(&scale_bits.to_le_bytes());
-                blk[2..4].copy_from_slice(&min_bits.to_le_bytes());
-            }
-            IeeeDotWeight::Q6K => {
-                blk[208..210].copy_from_slice(&scale_bits.to_le_bytes());
-            }
-        }
     }
 
     fn flush_weight_subnormal_headers(weight: IeeeDotWeight, row: &mut [u8]) {
@@ -1439,7 +1491,7 @@ mod tests {
             }
             let scale_bits = f32_to_f16(0.03125_f32 + ((b_idx % 19) as f32) * 0.0078125_f32);
             let min_bits = f32_to_f16(0.015625_f32 + ((b_idx % 11) as f32) * 0.00390625_f32);
-            write_block_scale_headers(weight, blk, scale_bits, min_bits);
+            write_block_scale_headers(qtype, blk, scale_bits, min_bits);
         }
         out
     }
@@ -1537,6 +1589,59 @@ mod tests {
                         "exp ULP > 1 at k={k} bits=0x{bits:08x}: got 0x{got:08x}, want 0x{want:08x}"
                     );
                 }
+            }
+        }
+
+        // Exact `ieee_rsqrt_f32` special values, exact even powers of two, and <= 1 ULP accuracy.
+        assert_eq!(ieee_rsqrt_f32(0.0_f32).to_bits(), 0x7f80_0000);
+        assert_eq!(ieee_rsqrt_f32(-0.0_f32).to_bits(), 0xff80_0000);
+        assert_eq!(ieee_rsqrt_f32(f32::INFINITY).to_bits(), 0x0000_0000);
+        assert_eq!(
+            ieee_rsqrt_f32(f32::NEG_INFINITY).to_bits(),
+            CANONICAL_QNAN_BITS
+        );
+        assert_eq!(ieee_rsqrt_f32(-1.0_f32).to_bits(), CANONICAL_QNAN_BITS);
+        assert_eq!(
+            ieee_rsqrt_f32(f32::from_bits(0x8000_0001)).to_bits(),
+            CANONICAL_QNAN_BITS
+        );
+        assert_eq!(
+            ieee_rsqrt_f32(f32::from_bits(0x7f80_0001)).to_bits(),
+            0x7fc0_0001
+        );
+        assert_eq!(
+            ieee_rsqrt_f32(f32::from_bits(0xffc0_1234)).to_bits(),
+            0xffc0_1234
+        );
+        for e in (-148..=126).step_by(2) {
+            let x = if e >= -126 {
+                f32::from_bits(((e + 127) as u32) << 23)
+            } else {
+                f32::from_bits(1u32 << (e + 149))
+            };
+            let want = f32::from_bits(((-(e / 2) + 127) as u32) << 23);
+            assert_eq!(
+                ieee_rsqrt_f32(x).to_bits(),
+                want.to_bits(),
+                "rsqrt exact even power mismatch at 2^{e}"
+            );
+        }
+        for exp in 0u32..255 {
+            for mant in [
+                0u32, 1, 2, 127, 4096, 0x20_0000, 0x3f_ffff, 0x40_0000, 0x40_0001, 0x60_0000,
+                0x7f_fffe, 0x7f_ffff,
+            ] {
+                let u = (exp << 23) | mant;
+                if u == 0 {
+                    continue;
+                }
+                let x = f32::from_bits(u);
+                let got = ieee_rsqrt_f32(x).to_bits();
+                let want = ((1.0_f64 / f64::from(x).sqrt()) as f32).to_bits();
+                assert!(
+                    got.abs_diff(want) <= 1,
+                    "rsqrt ULP > 1 at 0x{u:08x}: got 0x{got:08x}, want 0x{want:08x}"
+                );
             }
         }
 
@@ -1754,7 +1859,7 @@ mod tests {
             let mut row = synth_weight_bytes(weight, 1, sub_cols);
             let bb = weight.quant_type().block_bytes();
             for blk in row.chunks_exact_mut(bb) {
-                write_block_scale_headers(weight, blk, 0x0001, 0x0000);
+                write_block_scale_headers(weight.quant_type(), blk, 0x0001, 0x0000);
             }
             let mut good_out = [0.0_f32; 1];
             mat_vec_ieee_lane32(weight, &row, &x_f16_sub, &mut good_out)?;

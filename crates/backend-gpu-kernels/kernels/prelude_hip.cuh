@@ -97,6 +97,12 @@ __device__ __forceinline__ u32 fwe_popc32(u32 x) {
     return (u32)__builtin_popcount(x);
 }
 
+__device__ __forceinline__ u8 fwe_iq_signs_parity(u8 idx7) {
+    const u8 v = idx7 & 0x7fu;
+    return v | (u8)((fwe_popc32(v) & 1u) << 7);
+}
+
+
 __device__ __forceinline__ u32 fwe_clz32(u32 x) {
     return x == 0u ? 32u : (u32)__builtin_clz(x);
 }
@@ -142,6 +148,57 @@ __device__ __forceinline__ int fwe_dp4a(int a, int b, int c) {
 
 __device__ __forceinline__ bool fwe_isfinite_f32(float x) {
     return (fwe_float_as_uint(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+// Exact IEEE-754 binary32 -> binary16 round-to-nearest-even matching `fwe_core::quant::f32_to_f16`.
+__device__ __forceinline__ u16 fwe_f32_to_f16(float x) {
+    const u32 bits = fwe_float_as_uint(x);
+    const u16 sign = (u16)((bits >> 16) & 0x8000u);
+    const int exp = (int)((bits >> 23) & 0xffu);
+    const u32 frac = bits & 0x007fffffu;
+
+    if (exp == 0xff) {
+        if (frac == 0u) {
+            return (u16)(sign | 0x7c00u);
+        }
+        u16 payload = (u16)(frac >> 13);
+        if (payload == 0u) payload = 1u;
+        return (u16)(sign | 0x7e00u | payload);
+    }
+
+    const int unbiased = exp - 127;
+    if (unbiased > 15) {
+        return (u16)(sign | 0x7c00u);
+    }
+    if (unbiased < -25) {
+        return sign;
+    }
+    if (unbiased < -14) {
+        const u32 mant = frac | 0x00800000u;
+        const u32 shift = (u32)(-14 - unbiased) + 13u;
+        const u32 half = 1u << (shift - 1u);
+        const u32 rem = mant & ((1u << shift) - 1u);
+        u32 rounded = mant >> shift;
+        if (rem > half || (rem == half && (rounded & 1u) != 0u)) {
+            rounded += 1u;
+        }
+        return (u16)(sign | (u16)rounded);
+    }
+
+    const u32 exp16 = (u32)(unbiased + 15);
+    const u32 rem = frac & 0x1fffu;
+    u32 rounded = frac >> 13;
+    if (rem > 0x1000u || (rem == 0x1000u && (rounded & 1u) != 0u)) {
+        rounded += 1u;
+        if (rounded == 0x0400u) {
+            const u32 next_exp = exp16 + 1u;
+            if (next_exp >= 31u) {
+                return (u16)(sign | 0x7c00u);
+            }
+            return (u16)(sign | ((u16)next_exp << 10));
+        }
+    }
+    return (u16)(sign | ((u16)exp16 << 10) | (u16)rounded);
 }
 
 __device__ __forceinline__ float fwe_fma_f32(float a, float b, float c) {
@@ -270,12 +327,73 @@ __device__ __forceinline__ float fwe_ieee_exp_f32(float x) {
     return fwe_ieee_mul_f32(fwe_ieee_mul_f32(poly, scale1), scale2);
 }
 
+// Source-defined division-free IEEE-754 binary32 reciprocal square root (`ieee-lane32@v1`).
+__device__ __forceinline__ float fwe_ieee_rsqrt_f32(float x) {
+    const u32 u = fwe_float_as_uint(x);
+    const u32 sign = u & 0x80000000u;
+    const u32 abs_u = u & 0x7fffffffu;
+    if (abs_u == 0u) return fwe_uint_as_float(sign | 0x7f800000u);
+    if (abs_u > 0x7f800000u) return fwe_uint_as_float(u | 0x00400000u);
+    if (sign != 0u) return fwe_uint_as_float(0x7fc00000u);
+    if (abs_u == 0x7f800000u) return 0.0f;
+
+    int exp_unbiased;
+    u32 frac;
+    if (abs_u >= 0x00800000u) {
+        exp_unbiased = (int)(abs_u >> 23) - 127;
+        frac = abs_u & 0x007fffffu;
+    } else {
+        const u32 shift = fwe_clz32(abs_u) - 8u;
+        const u32 norm = abs_u << shift;
+        exp_unbiased = -126 - (int)shift;
+        frac = norm & 0x007fffffu;
+    }
+
+    const int odd = exp_unbiased & 1;
+    const int k = (exp_unbiased - odd) / 2;
+    const float scale = fwe_uint_as_float((u32)(-k + 127) << 23);
+    if (odd == 0 && frac == 0u) return scale;
+
+    const float m = fwe_uint_as_float(((u32)(127 + odd) << 23) | frac);
+    const float c0 = fwe_uint_as_float(odd == 0 ? 0x3fa41a42u : 0x3f683f68u);
+    const float c1 = fwe_uint_as_float(odd == 0 ? 0xbe94f209u : 0xbdce739du);
+    float y = fwe_fma_f32(c1, m, c0);
+    {
+        const float yy = fwe_ieee_mul_f32(y, y);
+        const float err = fwe_fma_f32(-m, yy, 1.0f);
+        const float half_y = fwe_ieee_mul_f32(0.5f, y);
+        y = fwe_fma_f32(half_y, err, y);
+    }
+    {
+        const float yy = fwe_ieee_mul_f32(y, y);
+        const float err = fwe_fma_f32(-m, yy, 1.0f);
+        const float half_y = fwe_ieee_mul_f32(0.5f, y);
+        y = fwe_fma_f32(half_y, err, y);
+    }
+    {
+        const float yy = fwe_ieee_mul_f32(y, y);
+        const float err = fwe_fma_f32(-m, yy, 1.0f);
+        const float half_y = fwe_ieee_mul_f32(0.5f, y);
+        y = fwe_fma_f32(half_y, err, y);
+    }
+    return fwe_ieee_mul_f32(y, scale);
+}
+
 __device__ __forceinline__ float fwe_warp_reduce_sum_xor_f32(float val) {
     val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 16));
     val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 8));
     val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 4));
     val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 2));
     val = fwe_ieee_add_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 1));
+    return val;
+}
+
+__device__ __forceinline__ float fwe_warp_reduce_max_xor_f32(float val) {
+    val = fwe_ieee_max_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 16));
+    val = fwe_ieee_max_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 8));
+    val = fwe_ieee_max_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 4));
+    val = fwe_ieee_max_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 2));
+    val = fwe_ieee_max_f32(val, fwe_shfl_xor_sync(FWE_FULL_MASK, val, 1));
     return val;
 }
 

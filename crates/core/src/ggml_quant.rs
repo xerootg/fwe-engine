@@ -645,6 +645,41 @@ fn dequantize_iq4_xs_block(src: &[u8], dst: &mut [f32]) -> Result<(), QuantError
     Iq4XsBlock::from_le_bytes(src)?.dequantize_into(dst)
 }
 
+/// Writes a quantized row's per-block scale (and minimum) header fields at the type's wire
+/// offsets. Fixture and verification helpers use it to place deterministic `f16` scales into
+/// synthetic rows; unquantized types (`F32`/`F16`/`Bf16`) carry no per-block header, and short
+/// slices smaller than `qtype.block_bytes()` are left untouched.
+pub fn write_block_scale_headers(qtype: QuantType, blk: &mut [u8], scale_bits: u16, min_bits: u16) {
+    if blk.len() < qtype.block_bytes() {
+        return;
+    }
+    match qtype {
+        QuantType::F32 | QuantType::F16 | QuantType::Bf16 => {}
+        QuantType::Q8_0
+        | QuantType::Iq2Xs
+        | QuantType::Iq4Nl
+        | QuantType::Iq3S
+        | QuantType::Iq4Xs
+        | QuantType::Iq3Xxs => {
+            blk[0..2].copy_from_slice(&scale_bits.to_le_bytes());
+        }
+        QuantType::Q2K => {
+            blk[80..82].copy_from_slice(&scale_bits.to_le_bytes());
+            blk[82..84].copy_from_slice(&min_bits.to_le_bytes());
+        }
+        QuantType::Q3K => {
+            blk[108..110].copy_from_slice(&scale_bits.to_le_bytes());
+        }
+        QuantType::Q4K | QuantType::Q5K => {
+            blk[0..2].copy_from_slice(&scale_bits.to_le_bytes());
+            blk[2..4].copy_from_slice(&min_bits.to_le_bytes());
+        }
+        QuantType::Q6K => {
+            blk[208..210].copy_from_slice(&scale_bits.to_le_bytes());
+        }
+    }
+}
+
 /// IQ2_XS lattice: 512 codewords of eight magnitudes in `{8, 25, 43}`, one byte each.
 pub const IQ2XS_GRID: [u64; 512] = [
     0x0808080808080808,
@@ -2045,6 +2080,31 @@ mod tests {
         assert_eq!(iq_signs_parity(127), 255);
         for v in 0..128u8 {
             assert_eq!(iq_signs_parity(v).count_ones() % 2, 0);
+        }
+    }
+
+    #[test]
+    fn write_block_scale_headers_ignores_short_slices() {
+        for qtype in [
+            QuantType::F32,
+            QuantType::F16,
+            QuantType::Bf16,
+            QuantType::Q8_0,
+            QuantType::Q2K,
+            QuantType::Q3K,
+            QuantType::Q4K,
+            QuantType::Q5K,
+            QuantType::Q6K,
+            QuantType::Iq2Xs,
+            QuantType::Iq3Xxs,
+            QuantType::Iq3S,
+            QuantType::Iq4Nl,
+            QuantType::Iq4Xs,
+        ] {
+            let short_len = qtype.block_bytes().saturating_sub(1);
+            let mut buf = vec![0xa5_u8; short_len];
+            write_block_scale_headers(qtype, &mut buf, 0x3c00, 0x3800);
+            assert!(buf.iter().all(|&b| b == 0xa5));
         }
     }
 }

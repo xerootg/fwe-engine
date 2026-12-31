@@ -13,6 +13,8 @@ workspace = true
 default = []
 # Enables live CUDA driver loading (`libcuda.so`) and PTX module execution.
 cuda = []
+# Enables live-GPU hardware tests (`cargo test -p fwe-backend-cuda --features cuda-device-tests`).
+cuda-device-tests = ["cuda"]
 
 [dependencies]
 fwe-backend-gpu-kernels.workspace = true
