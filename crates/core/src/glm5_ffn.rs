@@ -175,6 +175,26 @@ impl<'a> SwiGlu<'a> {
         self.inter
     }
 
+    #[must_use]
+    pub const fn gate(&self) -> DotMatrix<'a> {
+        self.gate
+    }
+
+    #[must_use]
+    pub const fn up(&self) -> DotMatrix<'a> {
+        self.up
+    }
+
+    #[must_use]
+    pub const fn down(&self) -> DotMatrix<'a> {
+        self.down
+    }
+
+    #[must_use]
+    pub const fn limit(&self) -> f32 {
+        self.limit
+    }
+
     /// The gate and up projections of `x` and their clamped SwiGLU, each `inter` long.
     pub fn activate(
         &self,
@@ -453,6 +473,21 @@ impl<'a> Glm5Router<'a> {
         self.top_k
     }
 
+    #[must_use]
+    pub const fn weight(&self) -> &'a [f32] {
+        self.weight
+    }
+
+    #[must_use]
+    pub const fn bias(&self) -> &'a [f32] {
+        self.bias
+    }
+
+    #[must_use]
+    pub const fn scale(&self) -> f32 {
+        self.scale
+    }
+
     /// The router logits of `x` (`ggml_mul_mat` of `f32` rows: [`vec_dot_f32`] per expert).
     pub fn logits(&self, x: &[f32], out: &mut [f32]) -> Result<(), FfnError> {
         check_len("router input", self.hidden, x.len())?;
@@ -602,6 +637,22 @@ impl<'a> ExpertStack<'a> {
     #[must_use]
     pub const fn experts(&self) -> usize {
         self.experts
+    }
+
+    #[must_use]
+    pub const fn weight(&self) -> DotWeight {
+        self.weight
+    }
+
+    #[must_use]
+    pub const fn data(&self) -> &'a [u8] {
+        self.data
+    }
+
+    /// Raw byte length of one expert's matrix inside this stack.
+    #[must_use]
+    pub const fn expert_bytes(&self) -> usize {
+        self.data.len() / self.experts
     }
 
     fn matrix(&self, id: usize) -> Option<DotMatrix<'a>> {
@@ -823,6 +874,12 @@ impl<'a> Glm5Moe<'a> {
     #[must_use]
     pub const fn shared(&self) -> &SwiGlu<'a> {
         &self.shared
+    }
+
+    /// The routed expert bank or source.
+    #[must_use]
+    pub const fn experts(&self) -> &RoutedExperts<'a> {
+        &self.experts
     }
 
     /// Hidden width (`hidden`).

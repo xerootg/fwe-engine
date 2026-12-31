@@ -303,6 +303,84 @@ impl CudaContext {
         stream.synchronize()
     }
 
+    /// Synchronously copies `src` into writable device memory `[dev_addr, dev_addr + src.len())`
+    /// over `stream`.
+    ///
+    /// # Safety
+    /// Caller must ensure `[dev_addr, dev_addr + src.len())` belongs to a live writable device or
+    /// mapped host allocation in this context.
+    pub unsafe fn write_bytes(
+        &self,
+        dev_addr: CuDevicePtr,
+        src: &[u8],
+        stream: &CudaStream,
+    ) -> Result<(), BackendError> {
+        if src.is_empty() {
+            return stream.synchronize();
+        }
+        self.make_current()?;
+        // SAFETY: `src` stays alive until `stream.synchronize()` completes, and caller guarantees
+        // `[dev_addr, dev_addr + src.len())` is live writable memory in this context.
+        let copy_res = check_cu(
+            unsafe {
+                (self.api.cu_memcpy_h_to_d_async)(
+                    dev_addr,
+                    src.as_ptr().cast::<c_void>(),
+                    src.len(),
+                    stream.raw(),
+                )
+            },
+            "cuMemcpyHtoDAsync failed",
+        );
+        let sync_res = stream.synchronize();
+        copy_res?;
+        sync_res
+    }
+
+    /// Enqueues an asynchronous device-to-device copy of `bytes` from `src_addr` to `dst_addr`.
+    ///
+    /// # Safety
+    /// Both ranges must belong to live allocations in this context, `dst_addr` must be writable,
+    /// and the ranges must not overlap.
+    pub unsafe fn copy_d2d_async(
+        &self,
+        dst_addr: CuDevicePtr,
+        src_addr: CuDevicePtr,
+        bytes: usize,
+        stream: &CudaStream,
+    ) -> Result<(), BackendError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.make_current()?;
+        // SAFETY: caller guarantees both ranges are live, non-overlapping, and `dst_addr` is writable.
+        check_cu(
+            unsafe { (self.api.cu_memcpy_d_to_d_async)(dst_addr, src_addr, bytes, stream.raw()) },
+            "cuMemcpyDtoDAsync failed",
+        )
+    }
+
+    /// Enqueues an asynchronous zero-fill of `bytes` at `dst_addr` on `stream`.
+    ///
+    /// # Safety
+    /// `[dst_addr, dst_addr + bytes)` must belong to a live writable allocation in this context.
+    pub unsafe fn zero_bytes_async(
+        &self,
+        dst_addr: CuDevicePtr,
+        bytes: usize,
+        stream: &CudaStream,
+    ) -> Result<(), BackendError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.make_current()?;
+        // SAFETY: caller guarantees `[dst_addr, dst_addr + bytes)` is live writable device memory.
+        check_cu(
+            unsafe { (self.api.cu_memset_d8_async)(dst_addr, 0, bytes, stream.raw()) },
+            "cuMemsetD8Async failed",
+        )
+    }
+
     /// Returns `(free_bytes, total_bytes)` on the bound CUDA device.
     pub fn mem_info(&self) -> Result<(u64, u64), BackendError> {
         self.make_current()?;

@@ -341,6 +341,26 @@ impl McHyperConnection {
         })
     }
 
+    #[must_use]
+    pub const fn scale(&self) -> &[f32; 3] {
+        &self.scale
+    }
+
+    #[must_use]
+    pub const fn base(&self) -> &[f32; HC_MIX] {
+        &self.base
+    }
+
+    #[must_use]
+    pub const fn eps(&self) -> f32 {
+        self.eps
+    }
+
+    #[must_use]
+    pub const fn sinkhorn_iterations(&self) -> u32 {
+        self.sinkhorn_iterations
+    }
+
     /// `pre`, `post` and `comb` from the projection output, as the fork computes them:
     /// `pre = sigmoid(m * s0 + b) + eps` and `post = 2 sigmoid(m * s1 + b)` with the multiply and
     /// the add rounded separately (two ggml ops); `comb` by the fused `dsv4_hc_comb`: per source

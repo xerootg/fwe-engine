@@ -363,6 +363,95 @@ impl HipContext {
         copy_res?;
         sync_res
     }
+
+    /// Synchronously copies `src` into writable device memory `[dst_dev_ptr, dst_dev_ptr + src.len())`.
+    ///
+    /// # Safety
+    /// `[dst_dev_ptr, dst_dev_ptr + src.len())` must belong to a live writable device or mapped
+    /// allocation in `self`.
+    pub unsafe fn write_bytes(
+        &self,
+        dst_dev_ptr: u64,
+        src: &[u8],
+        stream: &HipStream,
+    ) -> Result<(), BackendError> {
+        if src.is_empty() {
+            return stream.synchronize();
+        }
+        let dst_raw = usize::try_from(dst_dev_ptr)
+            .map_err(|_| BackendError::InvalidCapability("HIP device pointer overflow"))?
+            as *mut c_void;
+        self.make_current()?;
+        // SAFETY: caller guarantees `[dst_raw, dst_raw + src.len())` is writable live device memory,
+        // and `src` stays alive across the immediate `stream.synchronize()` below.
+        let copy_res = check_hip(
+            unsafe {
+                (self.api.hip_memcpy_h_to_d_async)(
+                    dst_raw,
+                    src.as_ptr().cast::<c_void>(),
+                    src.len(),
+                    stream.raw(),
+                )
+            },
+            "hipMemcpyHtoDAsync failed",
+        );
+        let sync_res = stream.synchronize();
+        copy_res?;
+        sync_res
+    }
+
+    /// Enqueues an asynchronous device-to-device copy of `bytes` from `src_dev_ptr` to `dst_dev_ptr`.
+    ///
+    /// # Safety
+    /// Both ranges must belong to live allocations in `self`, `dst_dev_ptr` must be writable,
+    /// and the ranges must not overlap.
+    pub unsafe fn copy_d2d_async(
+        &self,
+        dst_dev_ptr: u64,
+        src_dev_ptr: u64,
+        bytes: usize,
+        stream: &HipStream,
+    ) -> Result<(), BackendError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let dst_raw = usize::try_from(dst_dev_ptr)
+            .map_err(|_| BackendError::InvalidCapability("HIP device pointer overflow"))?
+            as *mut c_void;
+        let src_raw = usize::try_from(src_dev_ptr)
+            .map_err(|_| BackendError::InvalidCapability("HIP device pointer overflow"))?
+            as *mut c_void;
+        self.make_current()?;
+        // SAFETY: caller guarantees both ranges are live, non-overlapping, and `dst_raw` is writable.
+        check_hip(
+            unsafe { (self.api.hip_memcpy_d_to_d_async)(dst_raw, src_raw, bytes, stream.raw()) },
+            "hipMemcpyDtoDAsync failed",
+        )
+    }
+
+    /// Enqueues an asynchronous zero-fill of `bytes` at `dst_dev_ptr` on `stream`.
+    ///
+    /// # Safety
+    /// `[dst_dev_ptr, dst_dev_ptr + bytes)` must belong to a live writable allocation in `self`.
+    pub unsafe fn zero_bytes_async(
+        &self,
+        dst_dev_ptr: u64,
+        bytes: usize,
+        stream: &HipStream,
+    ) -> Result<(), BackendError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let dst_raw = usize::try_from(dst_dev_ptr)
+            .map_err(|_| BackendError::InvalidCapability("HIP device pointer overflow"))?
+            as *mut c_void;
+        self.make_current()?;
+        // SAFETY: caller guarantees `[dst_raw, dst_raw + bytes)` is live writable device memory.
+        check_hip(
+            unsafe { (self.api.hip_memset_async)(dst_raw, 0, bytes, stream.raw()) },
+            "hipMemsetAsync failed",
+        )
+    }
 }
 
 impl Drop for HipContext {

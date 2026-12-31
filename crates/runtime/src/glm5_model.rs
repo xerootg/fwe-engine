@@ -16,6 +16,7 @@
 use core::fmt;
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use fwe_core::attention::KvPrecision;
 use fwe_core::backend::BackendError;
@@ -36,6 +37,7 @@ use fwe_core::quant::QuantError;
 use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 
 use crate::cache::{CacheError, LayerCache, PrefixEpochRuns};
+use crate::glm5_ieee_ref::Glm5GpuPrefillPolicy;
 use crate::runner::ModelRunner;
 use crate::seq_state::{SeqFamily, SeqState};
 use crate::stage_digest::{StageDigest, StageId, fork_fnv1a64_f32, fork_fnv1a64_update_f32};
@@ -114,6 +116,113 @@ pub struct Glm5TrunkLayerWeights<'a> {
     pub ffn: Glm5FfnWeights<'a>,
 }
 
+/// Borrowed KDA compact state view passed into [`Glm5GpuTrunk::upload_slot_compact_state`] and
+/// [`Glm5GpuTrunk::upload_slot_full_state`].
+#[derive(Debug, Clone, Copy)]
+pub struct Glm5TrunkKdaCompact<'a> {
+    pub conv_windows: &'a [f32],
+    pub recurrent_state: &'a [f32],
+}
+
+/// Borrowed DSA full state view passed into [`Glm5GpuTrunk::upload_slot_full_state`].
+#[derive(Debug, Clone, Copy)]
+pub struct Glm5TrunkDsaFullUpload<'a> {
+    pub latent_rows: &'a [u16],
+    pub open_rows: &'a [u16],
+    pub pooled_keys: &'a [u16],
+    pub tail_count: usize,
+}
+
+/// Multi-slot device-resident GLM-5.3-Flash accelerator hook shared by CUDA and HIP (`IeeeLane32`
+/// + `IeeeInt8Tile`).
+pub trait Glm5GpuTrunk {
+    /// Active prefill tiling policy (`IeeeInt8Tile` vs `IeeeLane32Only`).
+    fn prefill_policy(&self) -> Glm5GpuPrefillPolicy;
+
+    /// Ensures the device state arena can hold `slot_id + 1` concurrent conversations.
+    fn ensure_slot(&mut self, slot_id: u32) -> Result<(), Glm5RunnerError>;
+
+    /// Zeroes `slot_id`'s KDA (`conv`, `S`) and DSA (`latent`, `open`, `pooled`) device buffers.
+    fn reset_slot(&mut self, slot_id: u32) -> Result<(), Glm5RunnerError>;
+
+    /// Runs multi-token prefill on `slot_id` starting at `start_pos` from host-embedded
+    /// `embeddings` (`[tokens * hidden]`), writing post-`output_norm` hidden states into
+    /// `trunk_out` and the final column's pre-norm `hc_mean` into `last_hc_mean`.
+    fn forward_prefill_slot(
+        &mut self,
+        slot_id: u32,
+        start_pos: usize,
+        embeddings: &[f32],
+        trunk_out: &mut [f32],
+        last_hc_mean: &mut [f32],
+        stage_out: Option<&mut Vec<(StageId, u64)>>,
+    ) -> Result<(u64, u64), Glm5RunnerError>;
+
+    /// Runs 1-token batched decode across `k = slot_ids.len()` (`1..=8`) distinct `slot_ids` at
+    /// `positions[0..k]` AND projects `lm_head` on GPU in ONE batched pass.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_decode_batch_slots(
+        &mut self,
+        slot_ids: &[u32],
+        positions: &[u32],
+        embeddings: &[f32],
+        trunk_outs: &mut [f32],
+        hc_means: &mut [f32],
+        logits_out: &mut [f32],
+        ties_out: &mut [(u64, u64)],
+        stage_out: Option<&mut Vec<(StageId, u64)>>,
+    ) -> Result<(), Glm5RunnerError>;
+
+    /// Projects `[hidden]` post-`output_norm` state on GPU into `[vocab_size]` `logits_out`.
+    fn project_lm_head_gpu(
+        &mut self,
+        hidden: &[f32],
+        logits_out: &mut [f32],
+    ) -> Result<(), Glm5RunnerError>;
+
+    /// Downloads `slot_id`'s compact checkpointable state (KDA `conv + S` and DSA `open_rows` +
+    /// `pooled_keys`), leaving MLA latent rows resident on GPU.
+    #[allow(clippy::type_complexity)]
+    fn download_slot_compact_state(
+        &self,
+        slot_id: u32,
+        seq_len: usize,
+        kda_out: &mut Vec<Glm5KdaPrefixState>,
+        dsa_out: &mut Vec<(Box<[u16]>, Box<[u16]>, usize)>,
+    ) -> Result<(), Glm5RunnerError>;
+
+    /// Uploads compact checkpoint state (KDA `conv + S` and DSA `open_rows` + `pooled_keys`)
+    /// into `slot_id` on GPU.
+    fn upload_slot_compact_state(
+        &mut self,
+        slot_id: u32,
+        new_seq_len: usize,
+        kda_in: &[Glm5TrunkKdaCompact<'_>],
+        dsa_in: &[(&[u16], &[u16], usize)],
+    ) -> Result<(), Glm5RunnerError>;
+
+    /// Downloads full slot state (including `[seq_len * latent]` F16 MLA latent rows) for
+    /// `write_state` (`StateIo`) and cold-cache prefix snapshots.
+    #[allow(clippy::type_complexity)]
+    fn download_slot_full_state(
+        &self,
+        slot_id: u32,
+        seq_len: usize,
+        kda_out: &mut Vec<Glm5KdaPrefixState>,
+        dsa_out: &mut Vec<(Box<[u16]>, Box<[u16]>, Box<[u16]>, usize)>,
+    ) -> Result<(), Glm5RunnerError>;
+
+    /// Uploads full slot state (including `[seq_len * latent]` F16 MLA latent rows) into
+    /// `slot_id` on GPU.
+    fn upload_slot_full_state(
+        &mut self,
+        slot_id: u32,
+        seq_len: usize,
+        kda_in: &[Glm5TrunkKdaCompact<'_>],
+        dsa_in: &[Glm5TrunkDsaFullUpload<'_>],
+    ) -> Result<(), Glm5RunnerError>;
+}
+
 /// Weight and row-projection provider for [`Glm5Runner`].
 pub trait Glm5WeightProvider {
     /// Model configuration validated at load time.
@@ -136,6 +245,21 @@ pub trait Glm5WeightProvider {
 
     /// Trunk final RMSNorm weight (`output_norm.weight`, `[hidden]`).
     fn output_norm(&self) -> &[f32];
+
+    /// Optional raw `lm_head` matrix view used by the pure-Rust `IeeeLane32` reference oracle.
+    fn lm_head_matrix(&self) -> Option<DotMatrix<'_>> {
+        None
+    }
+
+    /// Optional multi-slot GPU trunk executor (`CUDA` or `HIP` `IeeeLane32` + `IeeeInt8Tile`).
+    fn gpu_trunk(&self) -> Option<&dyn Glm5GpuTrunk> {
+        None
+    }
+
+    /// Mutable handle to the optional multi-slot GPU trunk executor.
+    fn gpu_trunk_mut(&mut self) -> Option<&mut dyn Glm5GpuTrunk> {
+        None
+    }
 
     /// Caching hint delivered after trunk layer `layer`'s weights were last read in a trunk
     /// pass: a streaming provider may advise the OS that the layer's mapped weight pages are no
@@ -913,12 +1037,47 @@ impl Glm5PrefixSnapshot {
     }
 }
 
+/// Reclaiming free-list allocator for multi-slot [`Glm5GpuTrunk`] device arena slot IDs.
+#[derive(Debug)]
+struct GpuSlotPool {
+    free: Vec<u32>,
+    next: u32,
+}
+
+impl GpuSlotPool {
+    const fn new() -> Self {
+        Self {
+            free: Vec::new(),
+            next: 0,
+        }
+    }
+
+    fn alloc(&mut self) -> Result<u32, Glm5RunnerError> {
+        if let Some(slot) = self.free.pop() {
+            return Ok(slot);
+        }
+        let slot = self.next;
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or(CacheError::CapacityOverflow)?;
+        Ok(slot)
+    }
+
+    fn release(&mut self, slot: u32) {
+        self.free.push(slot);
+    }
+}
+
 /// Heap-boxed per-sequence layer cache stack for GLM-5.3-Flash (`34` KDA + `11` DSA + optional
 /// NextN draft DSA).
 #[derive(Debug)]
 pub struct Glm5Cache {
     cache_id: u64,
     generation: u64,
+    gpu_slot_id: u32,
+    gpu_authoritative: bool,
+    gpu_slot_pool: Option<Arc<Mutex<GpuSlotPool>>>,
     config: Glm5Config,
     max_seq_len: usize,
     seq_len: usize,
@@ -965,6 +1124,47 @@ impl Glm5Cache {
         kv_precision: KvPrecision,
         allocator: &dyn ElasticAllocator,
     ) -> Result<Box<Self>, Glm5RunnerError> {
+        Self::new_boxed_inner(config, max_seq_len, kv_precision, allocator, 0, false, None)
+    }
+
+    /// Allocates a lightweight GPU-authoritative [`Glm5Cache`] bound to `gpu_slot_id`, avoiding
+    /// redundant host MLA/KDA arena allocations when the live state resides in a [`Glm5GpuTrunk`].
+    pub fn new_gpu_boxed(
+        config: Glm5Config,
+        max_seq_len: usize,
+        kv_precision: KvPrecision,
+        gpu_slot_id: u32,
+    ) -> Result<Box<Self>, Glm5RunnerError> {
+        Self::new_gpu_boxed_with_pool(config, max_seq_len, kv_precision, gpu_slot_id, None)
+    }
+
+    fn new_gpu_boxed_with_pool(
+        config: Glm5Config,
+        max_seq_len: usize,
+        kv_precision: KvPrecision,
+        gpu_slot_id: u32,
+        gpu_slot_pool: Option<Arc<Mutex<GpuSlotPool>>>,
+    ) -> Result<Box<Self>, Glm5RunnerError> {
+        Self::new_boxed_inner(
+            config,
+            max_seq_len,
+            kv_precision,
+            &fwe_core::elastic::EagerHeapAllocator,
+            gpu_slot_id,
+            true,
+            gpu_slot_pool,
+        )
+    }
+
+    fn new_boxed_inner(
+        config: Glm5Config,
+        max_seq_len: usize,
+        kv_precision: KvPrecision,
+        allocator: &dyn ElasticAllocator,
+        gpu_slot_id: u32,
+        gpu_authoritative: bool,
+        gpu_slot_pool: Option<Arc<Mutex<GpuSlotPool>>>,
+    ) -> Result<Box<Self>, Glm5RunnerError> {
         if kv_precision != KvPrecision::F16 {
             return Err(Glm5RunnerError::UnsupportedKvPrecision { got: kv_precision });
         }
@@ -983,31 +1183,39 @@ impl Glm5Cache {
             return Err(CacheError::UnsupportedMtpDepth { count: nextn }.into());
         }
 
-        let num_layers = checked_alloc_elems::<Glm5LayerSlot>(Some(config.spec().layers()))?;
         let hidden_len = checked_alloc_elems::<f32>(Some(config.hidden()))?;
-        let mut layers = Vec::with_capacity(num_layers);
         let idx_spec = config.indexer();
         let mla_spec = config.mla();
         let kda_spec = config.kda();
-        for &mixer in config.spec().mixers() {
-            match mixer {
-                Glm5Mixer::Kda => {
-                    layers.push(Glm5LayerSlot::Kda(KdaState::new_boxed(kda_spec)));
-                }
-                Glm5Mixer::Dsa => {
-                    let mla =
-                        MlaLatentBuffer::with_allocator(mla_spec.latent(), max_seq_len, allocator)?;
-                    let indexer = Box::new(KpoolIndexerCache::with_allocator(
-                        &idx_spec,
-                        max_seq_len,
-                        allocator,
-                    )?);
-                    layers.push(Glm5LayerSlot::Dsa { mla, indexer });
+        let layers = if gpu_authoritative {
+            Vec::new()
+        } else {
+            let num_layers = checked_alloc_elems::<Glm5LayerSlot>(Some(config.spec().layers()))?;
+            let mut layers = Vec::with_capacity(num_layers);
+            for &mixer in config.spec().mixers() {
+                match mixer {
+                    Glm5Mixer::Kda => {
+                        layers.push(Glm5LayerSlot::Kda(KdaState::new_boxed(kda_spec)));
+                    }
+                    Glm5Mixer::Dsa => {
+                        let mla = MlaLatentBuffer::with_allocator(
+                            mla_spec.latent(),
+                            max_seq_len,
+                            allocator,
+                        )?;
+                        let indexer = Box::new(KpoolIndexerCache::with_allocator(
+                            &idx_spec,
+                            max_seq_len,
+                            allocator,
+                        )?);
+                        layers.push(Glm5LayerSlot::Dsa { mla, indexer });
+                    }
                 }
             }
-        }
+            layers
+        };
 
-        let (mtp_mla, mtp_indexer, mtp_indexer_history) = if nextn == 1 {
+        let (mtp_mla, mtp_indexer, mtp_indexer_history) = if nextn == 1 && !gpu_authoritative {
             let hist_len = checked_alloc_elems::<u16>(
                 max_seq_len
                     .checked_mul(2)
@@ -1038,6 +1246,9 @@ impl Glm5Cache {
         Ok(Box::new(Self {
             cache_id: NEXT_GLM5_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             generation: 0,
+            gpu_slot_id,
+            gpu_authoritative,
+            gpu_slot_pool,
             config,
             max_seq_len,
             seq_len: 0,
@@ -1053,6 +1264,19 @@ impl Glm5Cache {
             trunk_epochs: PrefixEpochRuns::new(),
             mtp_epochs: PrefixEpochRuns::new(),
         }))
+    }
+
+    /// Assigned GPU state arena slot index for multi-slot [`Glm5GpuTrunk`] execution.
+    #[must_use]
+    pub const fn gpu_slot_id(&self) -> u32 {
+        self.gpu_slot_id
+    }
+
+    /// True when authoritative live layer state resides in a [`Glm5GpuTrunk`] rather than host
+    /// `self.layers`.
+    #[must_use]
+    pub const fn is_gpu_authoritative(&self) -> bool {
+        self.gpu_authoritative
     }
 
     #[must_use]
@@ -1108,6 +1332,9 @@ impl Glm5Cache {
     pub fn capture_prefix_snapshot(&self) -> Result<Glm5PrefixSnapshot, Glm5RunnerError> {
         if self.poisoned {
             return Err(Glm5RunnerError::CachePoisoned);
+        }
+        if self.gpu_authoritative {
+            return Err(Glm5RunnerError::AccelRollbackUnsupported);
         }
         let mut kda_layers = Vec::with_capacity(self.config.kda_layer_count());
         let mut dsa_layers = Vec::with_capacity(self.config.dsa_layer_count());
@@ -1270,27 +1497,27 @@ impl Glm5Cache {
         let max_pools = self.max_seq_len / pool;
         let open_cap = pool * 2 * d_idx;
         let pooled_cap = max_pools * d_idx;
+        let kda_spec = self.config.kda();
+        let expected_conv = 3usize
+            .checked_mul(KDA_CONV_KERNEL - 1)
+            .and_then(|n| n.checked_mul(kda_spec.inner()))
+            .unwrap_or(usize::MAX);
+        let expected_rec = kda_spec
+            .heads()
+            .checked_mul(kda_spec.head_dim())
+            .and_then(|n| n.checked_mul(kda_spec.head_dim()))
+            .unwrap_or(usize::MAX);
 
-        let mut kda_i = 0usize;
-        let mut dsa_i = 0usize;
-        for slot in &self.layers {
-            match slot {
-                Glm5LayerSlot::Kda(kda) => {
-                    let saved = &snap.kda_layers[kda_i];
-                    if saved.conv_windows.len() != kda.total_conv_len()
-                        || saved.recurrent_state.len() != kda.recurrent_state().len()
-                    {
-                        return false;
-                    }
-                    kda_i += 1;
-                }
-                Glm5LayerSlot::Dsa { .. } => {
-                    let saved = &snap.dsa_layers[dsa_i];
-                    if saved.open_rows.len() != open_cap || saved.pooled_keys.len() != pooled_cap {
-                        return false;
-                    }
-                    dsa_i += 1;
-                }
+        for saved in &snap.kda_layers {
+            if saved.conv_windows.len() != expected_conv
+                || saved.recurrent_state.len() != expected_rec
+            {
+                return false;
+            }
+        }
+        for saved in &snap.dsa_layers {
+            if saved.open_rows.len() != open_cap || saved.pooled_keys.len() != pooled_cap {
+                return false;
             }
         }
         true
@@ -1491,16 +1718,27 @@ impl LayerCache for Glm5Cache {
             checked_alloc_elems::<u16>(pool.checked_mul(2).and_then(|n| n.checked_mul(d_idx)))?;
         let pooled_cap = checked_alloc_elems::<u16>((self.max_seq_len / pool).checked_mul(d_idx))?;
 
-        for slot in &self.layers {
-            match slot {
-                Glm5LayerSlot::Kda(kda) => {
+        let kda_spec = self.config.kda();
+        let kda_conv_len = checked_alloc_elems::<f32>(
+            3usize
+                .checked_mul(KDA_CONV_KERNEL - 1)
+                .and_then(|n| n.checked_mul(kda_spec.inner())),
+        )?;
+        let kda_rec_len = checked_alloc_elems::<f32>(
+            kda_spec
+                .heads()
+                .checked_mul(kda_spec.head_dim())
+                .and_then(|n| n.checked_mul(kda_spec.head_dim())),
+        )?;
+        for &mixer in self.config.spec().mixers() {
+            match mixer {
+                Glm5Mixer::Kda => {
                     kda_layers.push(KdaSavedState {
-                        conv_windows: vec![0.0_f32; kda.total_conv_len()].into_boxed_slice(),
-                        recurrent_state: vec![0.0_f32; kda.recurrent_state().len()]
-                            .into_boxed_slice(),
+                        conv_windows: vec![0.0_f32; kda_conv_len].into_boxed_slice(),
+                        recurrent_state: vec![0.0_f32; kda_rec_len].into_boxed_slice(),
                     });
                 }
-                Glm5LayerSlot::Dsa { .. } => {
+                Glm5Mixer::Dsa => {
                     dsa_layers.push(DsaSavedIndexerTail {
                         open_rows: vec![0_u16; open_cap].into_boxed_slice(),
                         open_u16_len: 0,
@@ -1530,6 +1768,9 @@ impl LayerCache for Glm5Cache {
     fn capture_trunk_snapshot(&self, snapshot: &mut Self::Snapshot) -> Result<(), Self::Error> {
         if self.poisoned {
             return Err(Glm5RunnerError::CachePoisoned);
+        }
+        if self.gpu_authoritative {
+            return Err(Glm5RunnerError::AccelRollbackUnsupported);
         }
         if !self.snapshot_matches_geometry(snapshot) {
             return Err(Glm5RunnerError::InvalidSnapshot);
@@ -1742,6 +1983,15 @@ impl LayerCache for Glm5Cache {
     }
 
     fn reserve_kv_cells(&mut self, target_cells: usize) -> Result<(), Self::Error> {
+        if self.gpu_authoritative {
+            if target_cells > self.max_seq_len {
+                return Err(CacheError::SequenceFull {
+                    max_seq_len: self.max_seq_len,
+                }
+                .into());
+            }
+            return Ok(());
+        }
         for slot in &mut self.layers {
             if let Glm5LayerSlot::Dsa { mla, indexer } = slot {
                 mla.reserve_tokens(target_cells)
@@ -1978,6 +2228,18 @@ impl Glm5Scratch {
     }
 }
 
+impl Drop for Glm5Cache {
+    fn drop(&mut self) {
+        if self.gpu_authoritative
+            && let Some(pool) = self.gpu_slot_pool.take()
+        {
+            pool.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .release(self.gpu_slot_id);
+        }
+    }
+}
+
 /// Stateful, zero-hot-path-allocation trunk runner for GLM-5.3-Flash (`glm5-next`).
 #[derive(Debug)]
 pub struct Glm5Runner {
@@ -1988,6 +2250,8 @@ pub struct Glm5Runner {
     allocator: std::sync::Arc<dyn ElasticAllocator>,
     seq: Box<SeqState<Glm5Cache>>,
     scratch: Box<Glm5Scratch>,
+    gpu_mode: bool,
+    gpu_slot_pool: Option<Arc<Mutex<GpuSlotPool>>>,
     accel_state_latched: bool,
     stage_digests_enabled: bool,
     stage_digests: Vec<(StageId, u64)>,
@@ -2031,12 +2295,57 @@ impl Glm5Runner {
         kv_precision: KvPrecision,
         allocator: std::sync::Arc<dyn ElasticAllocator>,
     ) -> Result<Box<Self>, Glm5RunnerError> {
-        let cache = Glm5Cache::new_boxed_with_allocator(
-            config.clone(),
+        Self::new_boxed_inner(config, max_seq_len, kv_precision, allocator, false)
+    }
+
+    /// Pre-allocates a heap-boxed [`Glm5Runner`] for multi-slot [`Glm5GpuTrunk`] execution where
+    /// live KDA and DSA arenas reside on the GPU, avoiding redundant host KV allocations.
+    pub fn new_gpu_boxed(
+        config: Glm5Config,
+        max_seq_len: usize,
+        kv_precision: KvPrecision,
+    ) -> Result<Box<Self>, Glm5RunnerError> {
+        Self::new_boxed_inner(
+            config,
             max_seq_len,
             kv_precision,
-            &*allocator,
-        )?;
+            std::sync::Arc::new(fwe_core::elastic::EagerHeapAllocator),
+            true,
+        )
+    }
+
+    fn new_boxed_inner(
+        config: Glm5Config,
+        max_seq_len: usize,
+        kv_precision: KvPrecision,
+        allocator: std::sync::Arc<dyn ElasticAllocator>,
+        gpu_mode: bool,
+    ) -> Result<Box<Self>, Glm5RunnerError> {
+        let (gpu_slot_pool, cache) = if gpu_mode {
+            let pool = Arc::new(Mutex::new(GpuSlotPool::new()));
+            let slot0 = pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .alloc()?;
+            let cache = Glm5Cache::new_gpu_boxed_with_pool(
+                config.clone(),
+                max_seq_len,
+                kv_precision,
+                slot0,
+                Some(Arc::clone(&pool)),
+            )?;
+            (Some(pool), cache)
+        } else {
+            (
+                None,
+                Glm5Cache::new_boxed_with_allocator(
+                    config.clone(),
+                    max_seq_len,
+                    kv_precision,
+                    &*allocator,
+                )?,
+            )
+        };
         let max_batch_cols = max_seq_len.clamp(MAX_BATCH_COLUMNS, GLM5_MAX_UBATCH_COLUMNS);
         let scratch = Box::new(Glm5Scratch::new_with_allocator(
             &config,
@@ -2063,10 +2372,21 @@ impl Glm5Runner {
             allocator,
             seq,
             scratch,
+            gpu_mode,
+            gpu_slot_pool,
             accel_state_latched: false,
             stage_digests_enabled: false,
             stage_digests: Vec::with_capacity(stage_cap),
         }))
+    }
+
+    fn validate_gpu_mode(&self, weights: &dyn Glm5WeightProvider) -> Result<(), Glm5RunnerError> {
+        if self.gpu_mode != weights.gpu_trunk().is_some()
+            || self.seq.cache().is_gpu_authoritative() != self.gpu_mode
+        {
+            return Err(Glm5RunnerError::AccelStateMismatch);
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -2144,7 +2464,53 @@ impl Glm5Runner {
         if self.accel_state_latched && self.trunk_position() > 0 {
             return Err(Glm5RunnerError::AccelRollbackUnsupported);
         }
+        if self.seq.cache().is_gpu_authoritative() {
+            return Err(Glm5RunnerError::AccelRollbackUnsupported);
+        }
         self.seq.cache().capture_prefix_snapshot()
+    }
+
+    /// Captures a self-contained [`Glm5PrefixSnapshot`] of the currently bound conversation,
+    /// downloading full slot state from `weights.gpu_trunk()` when running on GPU.
+    pub fn capture_prefix_snapshot_with_weights<W: Glm5WeightProvider + ?Sized>(
+        &self,
+        weights: &W,
+    ) -> Result<Glm5PrefixSnapshot, Glm5RunnerError> {
+        if weights.config() != &self.config {
+            return Err(Glm5RunnerError::ConfigMismatch);
+        }
+        if self.gpu_mode != weights.gpu_trunk().is_some()
+            || self.seq.cache().is_gpu_authoritative() != self.gpu_mode
+        {
+            return Err(Glm5RunnerError::AccelStateMismatch);
+        }
+        if let Some(gpu) = weights.gpu_trunk() {
+            let cache = self.seq.cache();
+            if cache.is_poisoned() {
+                return Err(Glm5RunnerError::CachePoisoned);
+            }
+            let mut kda_layers = Vec::new();
+            let mut dsa_raw = Vec::new();
+            gpu.download_slot_full_state(
+                cache.gpu_slot_id(),
+                cache.seq_len(),
+                &mut kda_layers,
+                &mut dsa_raw,
+            )?;
+            let dsa_layers = dsa_raw
+                .into_iter()
+                .map(
+                    |(latent_rows, open_rows, pooled_keys, tail_count)| Glm5DsaPrefixState {
+                        latent_rows,
+                        open_rows,
+                        pooled_keys,
+                        tail_count,
+                    },
+                )
+                .collect();
+            return Glm5PrefixSnapshot::new(&self.config, cache.seq_len(), kda_layers, dsa_layers);
+        }
+        self.capture_prefix_snapshot()
     }
 
     /// Restores a self-contained [`Glm5PrefixSnapshot`] into the currently bound conversation.
@@ -2156,6 +2522,47 @@ impl Glm5Runner {
         self.stage_digests.clear();
         if weights.config() != &self.config {
             return Err(Glm5RunnerError::ConfigMismatch);
+        }
+        if self.gpu_mode != weights.gpu_trunk().is_some()
+            || self.seq.cache().is_gpu_authoritative() != self.gpu_mode
+        {
+            return Err(Glm5RunnerError::AccelStateMismatch);
+        }
+        if weights.gpu_trunk().is_some() {
+            self.seq.cache().validate_prefix_snapshot(snapshot)?;
+            let slot_id = self.seq.cache().gpu_slot_id();
+            let kda_in: Vec<Glm5TrunkKdaCompact<'_>> = snapshot
+                .kda_layers
+                .iter()
+                .map(|k| Glm5TrunkKdaCompact {
+                    conv_windows: &k.conv_windows,
+                    recurrent_state: &k.recurrent_state,
+                })
+                .collect();
+            let dsa_in: Vec<Glm5TrunkDsaFullUpload<'_>> = snapshot
+                .dsa_layers
+                .iter()
+                .map(|d| Glm5TrunkDsaFullUpload {
+                    latent_rows: &d.latent_rows,
+                    open_rows: &d.open_rows,
+                    pooled_keys: &d.pooled_keys,
+                    tail_count: d.tail_count,
+                })
+                .collect();
+            if let Some(gpu) = weights.gpu_trunk_mut()
+                && let Err(err) =
+                    gpu.upload_slot_full_state(slot_id, snapshot.seq_len, &kda_in, &dsa_in)
+            {
+                self.seq.cache_mut().poisoned = true;
+                self.seq.cache_mut().has_last_hc_mean = false;
+                self.seq.trunk_mut().clear();
+                self.seq.draft_mut().clear();
+                return Err(err);
+            }
+            self.seq.cache_mut().restore_prefix_snapshot(snapshot)?;
+            self.seq.trunk_mut().clear();
+            self.seq.draft_mut().clear();
+            return Ok(());
         }
         if (self.accel_state_latched || weights.has_accel_state()) && snapshot.seq_len > 0 {
             return Err(Glm5RunnerError::AccelRollbackUnsupported);
@@ -2747,12 +3154,30 @@ impl ModelRunner for Glm5Runner {
     type Error = Glm5RunnerError;
 
     fn new_sequence(&self) -> Result<Box<SeqState<Self::Cache>>, Self::Error> {
-        let cache = Glm5Cache::new_boxed_with_allocator(
-            self.config.clone(),
-            self.max_seq_len,
-            self.config.cache_precision(),
-            &*self.allocator,
-        )?;
+        let cache = if self.gpu_mode {
+            let pool = self
+                .gpu_slot_pool
+                .as_ref()
+                .ok_or(Glm5RunnerError::AccelStateMismatch)?;
+            let slot_id = pool
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .alloc()?;
+            Glm5Cache::new_gpu_boxed_with_pool(
+                self.config.clone(),
+                self.max_seq_len,
+                self.config.cache_precision(),
+                slot_id,
+                Some(Arc::clone(pool)),
+            )?
+        } else {
+            Glm5Cache::new_boxed_with_allocator(
+                self.config.clone(),
+                self.max_seq_len,
+                self.config.cache_precision(),
+                &*self.allocator,
+            )?
+        };
         let hidden = self.config.hidden();
         SeqState::new(self.family, cache, hidden, self.max_batch_cols, hidden)
             .ok_or_else(|| CacheError::CapacityOverflow.into())
@@ -2794,6 +3219,24 @@ impl ModelRunner for Glm5Runner {
         self.stage_digests.clear();
         if weights.config() != &self.config {
             return Err(Glm5RunnerError::ConfigMismatch);
+        }
+        self.validate_gpu_mode(weights)?;
+        if weights.gpu_trunk().is_some() {
+            let slot_id = self.seq.cache().gpu_slot_id();
+            if let Some(gpu) = weights.gpu_trunk_mut()
+                && let Err(err) = gpu.reset_slot(slot_id)
+            {
+                self.seq.cache_mut().poisoned = true;
+                self.seq.cache_mut().has_last_hc_mean = false;
+                self.seq.trunk_mut().clear();
+                self.seq.draft_mut().clear();
+                return Err(err);
+            }
+            self.accel_state_latched = false;
+            self.seq.cache_mut().reset();
+            self.seq.trunk_mut().clear();
+            self.seq.draft_mut().clear();
+            return Ok(());
         }
         if weights.has_accel_state() {
             self.accel_state_latched = true;
@@ -2850,7 +3293,87 @@ impl ModelRunner for Glm5Runner {
     ) -> Result<Option<&[f32]>, Self::Error> {
         self.stage_digests.clear();
         self.validate_pass_inputs(weights, tokens, self.max_batch_cols)?;
+        self.validate_gpu_mode(weights)?;
         let start_pos = self.seq.cache().seq_len();
+        let k = tokens.len();
+        let hidden = self.config.hidden();
+
+        if weights.gpu_trunk().is_some() {
+            self.seq.trunk_mut().clear();
+            self.seq.draft_mut().clear();
+            for (col, &tok) in tokens.iter().enumerate() {
+                weights.embed_token(
+                    tok,
+                    &mut self.scratch.normed_cols[col * hidden..(col + 1) * hidden],
+                )?;
+            }
+            let slot_id = self.seq.cache().gpu_slot_id();
+            let stage_opt = if self.stage_digests_enabled {
+                Some(&mut self.stage_digests)
+            } else {
+                None
+            };
+            let run_res = if let Some(gpu) = weights.gpu_trunk_mut() {
+                gpu.forward_prefill_slot(
+                    slot_id,
+                    start_pos,
+                    &self.scratch.normed_cols[..k * hidden],
+                    &mut self.scratch.trunk_out_cols[..k * hidden],
+                    &mut self.seq.cache_mut().last_hc_mean,
+                    stage_opt,
+                )
+            } else {
+                return Err(Glm5RunnerError::AccelStateMismatch);
+            };
+            let (router_ties, idx_ties) = match run_res {
+                Ok(ties) => ties,
+                Err(err) => {
+                    self.seq.cache_mut().poisoned = true;
+                    self.seq.cache_mut().has_last_hc_mean = false;
+                    self.seq.trunk_mut().clear();
+                    self.seq.draft_mut().clear();
+                    self.stage_digests.clear();
+                    return Err(err);
+                }
+            };
+            {
+                let cache = self.seq.cache_mut();
+                cache.seq_len = start_pos + k;
+                cache.has_last_hc_mean = true;
+                cache.router_ties = cache.router_ties.saturating_add(router_ties);
+                cache.indexer_cut_ties = cache.indexer_cut_ties.saturating_add(idx_ties);
+                cache.trunk_epochs.record_advance(cache.seq_len);
+            }
+            self.seq.trunk_mut().buffer_mut()[..k * hidden]
+                .copy_from_slice(&self.scratch.trunk_out_cols[..k * hidden]);
+            self.seq.trunk_mut().set_valid(start_pos, k);
+
+            if !compute_last_logits {
+                return Ok(None);
+            }
+            let last_col = &self.seq.trunk().buffer()[(k - 1) * hidden..k * hidden];
+            let lm_res = if let Some(gpu) = weights.gpu_trunk_mut() {
+                gpu.project_lm_head_gpu(last_col, &mut self.scratch.logits)
+            } else {
+                return Err(Glm5RunnerError::AccelStateMismatch);
+            };
+            if let Err(err) = lm_res {
+                self.seq.cache_mut().poisoned = true;
+                self.seq.cache_mut().has_last_hc_mean = false;
+                self.seq.trunk_mut().clear();
+                self.seq.draft_mut().clear();
+                self.stage_digests.clear();
+                return Err(err);
+            }
+            if self.stage_digests_enabled {
+                self.stage_digests
+                    .push((StageId::FinalNorm, fork_fnv1a64_f32(last_col)));
+                self.stage_digests
+                    .push((StageId::Logits, fork_fnv1a64_f32(&self.scratch.logits)));
+            }
+            return Ok(Some(&self.scratch.logits));
+        }
+
         let use_accel = weights.has_accel_state();
         if (use_accel && start_pos > 0 && !self.accel_state_latched)
             || (!use_accel && self.accel_state_latched)
@@ -2860,8 +3383,6 @@ impl ModelRunner for Glm5Runner {
         if use_accel {
             self.accel_state_latched = true;
         }
-        let k = tokens.len();
-        let hidden = self.config.hidden();
         self.seq.trunk_mut().clear();
         self.seq.draft_mut().clear();
 
@@ -2919,6 +3440,7 @@ impl ModelRunner for Glm5Runner {
         if weights.config() != &self.config {
             return Err(Glm5RunnerError::ConfigMismatch);
         }
+        self.validate_gpu_mode(weights)?;
         if self.seq.cache().is_poisoned() {
             return Err(Glm5RunnerError::CachePoisoned);
         }
@@ -2929,7 +3451,11 @@ impl ModelRunner for Glm5Runner {
                 valid_cols,
             });
         };
-        weights.project_lm_head(col_hidden, &mut self.scratch.xq, &mut self.scratch.logits)?;
+        if let Some(gpu) = weights.gpu_trunk_mut() {
+            gpu.project_lm_head_gpu(col_hidden, &mut self.scratch.logits)?;
+        } else {
+            weights.project_lm_head(col_hidden, &mut self.scratch.xq, &mut self.scratch.logits)?;
+        }
         if self.stage_digests_enabled {
             self.stage_digests
                 .push((StageId::FinalNorm, fork_fnv1a64_f32(col_hidden)));
@@ -2966,6 +3492,128 @@ impl ModelRunner for Glm5Runner {
                 tokens: k,
             });
         }
+        self.validate_gpu_mode(weights)?;
+
+        if weights.gpu_trunk().is_some() {
+            let vocab_size = self.config.vocab_size();
+            let hidden = self.config.hidden();
+            let mut slot_ids = [0_u32; MAX_DECODE_COLUMNS];
+            let mut positions = [0_u32; MAX_DECODE_COLUMNS];
+            for (col, &tok) in tokens.iter().enumerate() {
+                let seq_ref: &SeqState<Glm5Cache> = if col == 0 {
+                    &self.seq
+                } else {
+                    &other_seqs[col - 1]
+                };
+                if seq_ref.family() != self.family {
+                    return Err(Glm5RunnerError::SequenceFamilyMismatch);
+                }
+                if seq_ref.cache().is_gpu_authoritative() != self.gpu_mode {
+                    return Err(Glm5RunnerError::AccelStateMismatch);
+                }
+                if seq_ref.cache().is_poisoned() {
+                    return Err(Glm5RunnerError::CachePoisoned);
+                }
+                let pos = seq_ref.cache().seq_len();
+                let end_pos = pos.checked_add(1).ok_or(CacheError::CapacityOverflow)?;
+                if end_pos > self.max_seq_len {
+                    return Err(CacheError::SequenceFull {
+                        max_seq_len: self.max_seq_len,
+                    }
+                    .into());
+                }
+                if (tok as usize) >= vocab_size {
+                    return Err(Glm5RunnerError::TokenOutOfVocabulary {
+                        token_id: tok,
+                        vocab_size,
+                    });
+                }
+                let sid = seq_ref.cache().gpu_slot_id();
+                if slot_ids[..col].contains(&sid) {
+                    return Err(Glm5RunnerError::InvalidSnapshot);
+                }
+                slot_ids[col] = sid;
+                positions[col] = u32::try_from(pos).map_err(|_| CacheError::CapacityOverflow)?;
+            }
+
+            for (col, &tok) in tokens.iter().enumerate() {
+                weights.embed_token(
+                    tok,
+                    &mut self.scratch.normed_cols[col * hidden..(col + 1) * hidden],
+                )?;
+            }
+            let mut ties = [(0_u64, 0_u64); MAX_DECODE_COLUMNS];
+            let stage_opt = if self.stage_digests_enabled && k == 1 {
+                Some(&mut self.stage_digests)
+            } else {
+                None
+            };
+            let run_res = if let Some(gpu) = weights.gpu_trunk_mut() {
+                gpu.forward_decode_batch_slots(
+                    &slot_ids[..k],
+                    &positions[..k],
+                    &self.scratch.normed_cols[..k * hidden],
+                    &mut self.scratch.trunk_out_cols[..k * hidden],
+                    &mut self.scratch.sublayer_cols[..k * hidden],
+                    &mut self.scratch.batch_logits[..k * vocab_size],
+                    &mut ties[..k],
+                    stage_opt,
+                )
+            } else {
+                return Err(Glm5RunnerError::AccelStateMismatch);
+            };
+            if let Err(err) = run_res {
+                self.seq.cache_mut().poisoned = true;
+                self.seq.cache_mut().has_last_hc_mean = false;
+                self.seq.trunk_mut().clear();
+                self.seq.draft_mut().clear();
+                for seq in other_seqs.iter_mut() {
+                    seq.cache_mut().poisoned = true;
+                    seq.cache_mut().has_last_hc_mean = false;
+                    seq.trunk_mut().clear();
+                    seq.draft_mut().clear();
+                }
+                self.stage_digests.clear();
+                return Err(err);
+            }
+            for col in 0..k {
+                let seq_mut: &mut SeqState<Glm5Cache> = if col == 0 {
+                    &mut self.seq
+                } else {
+                    &mut other_seqs[col - 1]
+                };
+                let old_pos = seq_mut.cache().seq_len();
+                let (rt, it) = ties[col];
+                {
+                    let cache = seq_mut.cache_mut();
+                    cache.seq_len = old_pos + 1;
+                    cache.last_hc_mean.copy_from_slice(
+                        &self.scratch.sublayer_cols[col * hidden..(col + 1) * hidden],
+                    );
+                    cache.has_last_hc_mean = true;
+                    cache.router_ties = cache.router_ties.saturating_add(rt);
+                    cache.indexer_cut_ties = cache.indexer_cut_ties.saturating_add(it);
+                    cache.trunk_epochs.record_advance(cache.seq_len);
+                }
+                seq_mut.trunk_mut().buffer_mut()[..hidden].copy_from_slice(
+                    &self.scratch.trunk_out_cols[col * hidden..(col + 1) * hidden],
+                );
+                seq_mut.trunk_mut().set_valid(old_pos, 1);
+                seq_mut.draft_mut().clear();
+            }
+            if k == 1 && self.stage_digests_enabled {
+                self.stage_digests.push((
+                    StageId::FinalNorm,
+                    fork_fnv1a64_f32(&self.scratch.trunk_out_cols[..hidden]),
+                ));
+                self.stage_digests.push((
+                    StageId::Logits,
+                    fork_fnv1a64_f32(&self.scratch.batch_logits[..vocab_size]),
+                ));
+            }
+            return Ok(&self.scratch.batch_logits[..k * vocab_size]);
+        }
+
         if k == 1 {
             return self.forward_columns(weights, tokens);
         }
@@ -3087,7 +3735,9 @@ impl ModelRunner for Glm5Runner {
             });
         }
         self.validate_pass_inputs(weights, tokens, max_verify)?;
-        if self.accel_state_latched || weights.has_accel_state() {
+        self.validate_gpu_mode(weights)?;
+        if weights.gpu_trunk().is_none() && (self.accel_state_latched || weights.has_accel_state())
+        {
             return Err(Glm5RunnerError::AccelRollbackUnsupported);
         }
         if !self.seq.cache().snapshot_matches_geometry(snap_col0) {
@@ -3101,6 +3751,112 @@ impl ModelRunner for Glm5Runner {
         snap_col0.saved_col0_pos = None;
         self.seq.trunk_mut().clear();
         self.seq.draft_mut().clear();
+
+        if weights.gpu_trunk().is_some() {
+            // Embed all tokens up front before mutating GPU slot state so any embedding failure
+            // leaves the conversation clean and unpoisoned.
+            for (col, &tok) in tokens.iter().enumerate() {
+                weights.embed_token(
+                    tok,
+                    &mut self.scratch.normed_cols[col * hidden..(col + 1) * hidden],
+                )?;
+            }
+            let slot_id = self.seq.cache().gpu_slot_id();
+            for col in 0..k {
+                let stage_opt = if self.stage_digests_enabled {
+                    Some(&mut self.stage_digests)
+                } else {
+                    None
+                };
+                let step_res = if let Some(gpu) = weights.gpu_trunk_mut() {
+                    gpu.forward_prefill_slot(
+                        slot_id,
+                        start_pos + col,
+                        &self.scratch.normed_cols[col * hidden..(col + 1) * hidden],
+                        &mut self.scratch.trunk_out_cols[col * hidden..(col + 1) * hidden],
+                        &mut self.seq.cache_mut().last_hc_mean,
+                        stage_opt,
+                    )
+                } else {
+                    return Err(Glm5RunnerError::AccelStateMismatch);
+                };
+                let (rt, it) = match step_res {
+                    Ok(ties) => ties,
+                    Err(err) => {
+                        self.seq.cache_mut().poisoned = true;
+                        self.seq.cache_mut().has_last_hc_mean = false;
+                        self.seq.trunk_mut().clear();
+                        self.seq.draft_mut().clear();
+                        snap_col0.generation = None;
+                        snap_col0.saved_col0_pos = None;
+                        self.stage_digests.clear();
+                        return Err(err);
+                    }
+                };
+                {
+                    let cache = self.seq.cache_mut();
+                    cache.seq_len = start_pos + col + 1;
+                    cache.has_last_hc_mean = true;
+                    cache.router_ties = cache.router_ties.saturating_add(rt);
+                    cache.indexer_cut_ties = cache.indexer_cut_ties.saturating_add(it);
+                    cache.trunk_epochs.record_advance(cache.seq_len);
+                }
+                if col == 0 {
+                    let mut kda_dl = Vec::new();
+                    let mut dsa_dl = Vec::new();
+                    let dl_res = if let Some(gpu) = weights.gpu_trunk() {
+                        gpu.download_slot_compact_state(
+                            slot_id,
+                            start_pos + 1,
+                            &mut kda_dl,
+                            &mut dsa_dl,
+                        )
+                    } else {
+                        return Err(Glm5RunnerError::AccelStateMismatch);
+                    };
+                    if let Err(err) = dl_res {
+                        self.seq.cache_mut().poisoned = true;
+                        self.seq.cache_mut().has_last_hc_mean = false;
+                        self.seq.trunk_mut().clear();
+                        self.seq.draft_mut().clear();
+                        snap_col0.generation = None;
+                        snap_col0.saved_col0_pos = None;
+                        self.stage_digests.clear();
+                        return Err(err);
+                    }
+                    for (dst, src) in snap_col0.kda_layers.iter_mut().zip(kda_dl.iter()) {
+                        dst.conv_windows.copy_from_slice(&src.conv_windows);
+                        dst.recurrent_state.copy_from_slice(&src.recurrent_state);
+                    }
+                    let d_idx = self.config.indexer().head_dim();
+                    for (dst, (open, pooled, tail)) in
+                        snap_col0.dsa_layers.iter_mut().zip(dsa_dl.iter())
+                    {
+                        dst.open_rows[..open.len()].copy_from_slice(open);
+                        dst.open_u16_len = open.len();
+                        dst.tail_count = *tail;
+                        dst.pooled_keys[..pooled.len()].copy_from_slice(pooled);
+                        dst.pooled_count = pooled.len() / d_idx;
+                    }
+                    snap_col0.seq_len = start_pos + 1;
+                    snap_col0.mtp_seq_len = self.seq.cache().mtp_seq_len();
+                    snap_col0.router_ties = self.seq.cache().router_ties;
+                    snap_col0.indexer_cut_ties = self.seq.cache().indexer_cut_ties;
+                    snap_col0.generation = Some(self.seq.cache().generation);
+                    snap_col0
+                        .saved_col0_hidden
+                        .copy_from_slice(&self.scratch.trunk_out_cols[..hidden]);
+                    snap_col0
+                        .saved_col0_hc_mean
+                        .copy_from_slice(&self.seq.cache().last_hc_mean);
+                    snap_col0.saved_col0_pos = Some(start_pos);
+                }
+            }
+            self.seq.trunk_mut().buffer_mut()[..k * hidden]
+                .copy_from_slice(&self.scratch.trunk_out_cols[..k * hidden]);
+            self.seq.trunk_mut().set_valid(start_pos, k);
+            return Ok(());
+        }
 
         // `exact_verify`: advance one token per step (`n == 1`) so every verified column uses the
         // exact single-token decode attention path (including `split_kv` past 512 cells), and
@@ -3166,8 +3922,53 @@ impl ModelRunner for Glm5Runner {
         if weights.config() != &self.config {
             return Err(Glm5RunnerError::ConfigMismatch);
         }
-        if self.accel_state_latched || weights.has_accel_state() {
+        self.validate_gpu_mode(weights)?;
+        if weights.gpu_trunk().is_none() && (self.accel_state_latched || weights.has_accel_state())
+        {
             return Err(Glm5RunnerError::AccelRollbackUnsupported);
+        }
+        if weights.gpu_trunk().is_some() {
+            let slot_id = self.seq.cache().gpu_slot_id();
+            let d_idx = self.config.indexer().head_dim();
+            self.seq.cache_mut().restore_trunk(snapshot)?;
+            let kda_in: Vec<Glm5TrunkKdaCompact<'_>> = snapshot
+                .kda_layers
+                .iter()
+                .map(|k| Glm5TrunkKdaCompact {
+                    conv_windows: &k.conv_windows,
+                    recurrent_state: &k.recurrent_state,
+                })
+                .collect();
+            let dsa_in: Vec<(&[u16], &[u16], usize)> = snapshot
+                .dsa_layers
+                .iter()
+                .map(|d| {
+                    (
+                        &d.open_rows[..d.open_u16_len],
+                        &d.pooled_keys[..d.pooled_count * d_idx],
+                        d.tail_count,
+                    )
+                })
+                .collect();
+            if let Some(gpu) = weights.gpu_trunk_mut()
+                && let Err(err) =
+                    gpu.upload_slot_compact_state(slot_id, snapshot.seq_len, &kda_in, &dsa_in)
+            {
+                self.seq.cache_mut().poisoned = true;
+                self.seq.trunk_mut().clear();
+                self.seq.draft_mut().clear();
+                return Err(err);
+            }
+            if let Some(pos0) = snapshot.saved_col0_pos {
+                let hidden = self.config.hidden();
+                self.seq.trunk_mut().buffer_mut()[..hidden]
+                    .copy_from_slice(&snapshot.saved_col0_hidden);
+                self.seq.trunk_mut().set_valid(pos0, 1);
+            } else {
+                self.seq.trunk_mut().clear();
+            }
+            self.seq.draft_mut().clear();
+            return Ok(());
         }
         self.seq.cache_mut().restore_trunk(snapshot)?;
         if let Some(pos0) = snapshot.saved_col0_pos {
@@ -3185,7 +3986,12 @@ impl ModelRunner for Glm5Runner {
     type Checkpoint = Glm5Checkpoint;
 
     fn supports_checkpoints(&self, weights: &Self::Weights) -> bool {
-        !self.accel_state_latched && !weights.has_accel_state()
+        if self.gpu_mode != weights.gpu_trunk().is_some()
+            || self.seq.cache().is_gpu_authoritative() != self.gpu_mode
+        {
+            return false;
+        }
+        weights.gpu_trunk().is_some() || (!self.accel_state_latched && !weights.has_accel_state())
     }
 
     fn capture_checkpoint(
@@ -3193,6 +3999,7 @@ impl ModelRunner for Glm5Runner {
         weights: &Self::Weights,
         last_trunk_col: Option<usize>,
     ) -> Result<Self::Checkpoint, Self::Error> {
+        self.validate_gpu_mode(weights)?;
         let cache = self.seq.cache();
         if cache.poisoned {
             return Err(Glm5RunnerError::CachePoisoned);
@@ -3229,24 +4036,44 @@ impl ModelRunner for Glm5Runner {
         };
         let mut kda_layers = Vec::with_capacity(cache.config.kda_layer_count());
         let mut dsa_layers = Vec::with_capacity(cache.config.dsa_layer_count());
-        for slot in &cache.layers {
-            match slot {
-                Glm5LayerSlot::Kda(kda) => {
-                    let mut conv_windows = vec![0.0_f32; kda.total_conv_len()].into_boxed_slice();
-                    let mut recurrent_state =
-                        vec![0.0_f32; kda.recurrent_state().len()].into_boxed_slice();
-                    kda.write_snapshot(&mut conv_windows, &mut recurrent_state)?;
-                    kda_layers.push(KdaSavedState {
-                        conv_windows,
-                        recurrent_state,
-                    });
-                }
-                Glm5LayerSlot::Dsa { indexer, .. } => {
-                    dsa_layers.push(DsaCheckpointIndexer {
-                        open_rows: indexer.open_raw().to_vec().into_boxed_slice(),
-                        pooled_keys: indexer.pooled_raw().to_vec().into_boxed_slice(),
-                        tail_count: indexer.open_len(),
-                    });
+        if let Some(gpu) = weights.gpu_trunk() {
+            let mut kda_dl = Vec::new();
+            let mut dsa_dl = Vec::new();
+            gpu.download_slot_compact_state(cache.gpu_slot_id(), n, &mut kda_dl, &mut dsa_dl)?;
+            for k in kda_dl {
+                kda_layers.push(KdaSavedState {
+                    conv_windows: k.conv_windows,
+                    recurrent_state: k.recurrent_state,
+                });
+            }
+            for (open_rows, pooled_keys, tail_count) in dsa_dl {
+                dsa_layers.push(DsaCheckpointIndexer {
+                    open_rows,
+                    pooled_keys,
+                    tail_count,
+                });
+            }
+        } else {
+            for slot in &cache.layers {
+                match slot {
+                    Glm5LayerSlot::Kda(kda) => {
+                        let mut conv_windows =
+                            vec![0.0_f32; kda.total_conv_len()].into_boxed_slice();
+                        let mut recurrent_state =
+                            vec![0.0_f32; kda.recurrent_state().len()].into_boxed_slice();
+                        kda.write_snapshot(&mut conv_windows, &mut recurrent_state)?;
+                        kda_layers.push(KdaSavedState {
+                            conv_windows,
+                            recurrent_state,
+                        });
+                    }
+                    Glm5LayerSlot::Dsa { indexer, .. } => {
+                        dsa_layers.push(DsaCheckpointIndexer {
+                            open_rows: indexer.open_raw().to_vec().into_boxed_slice(),
+                            pooled_keys: indexer.pooled_raw().to_vec().into_boxed_slice(),
+                            tail_count: indexer.open_len(),
+                        });
+                    }
                 }
             }
         }
@@ -3286,6 +4113,7 @@ impl ModelRunner for Glm5Runner {
         if weights.config() != &self.config {
             return Err(Glm5RunnerError::ConfigMismatch);
         }
+        self.validate_gpu_mode(weights)?;
         if !self.supports_checkpoints(weights) {
             return Err(Glm5RunnerError::CheckpointUnsupported);
         }
@@ -3298,6 +4126,7 @@ impl ModelRunner for Glm5Runner {
         {
             return Err(Glm5RunnerError::InvalidSnapshot);
         }
+        let slot_id = self.seq.cache().gpu_slot_id();
         self.seq
             .cache_mut()
             .restore_checkpoint_state(Glm5CheckpointState {
@@ -3315,6 +4144,31 @@ impl ModelRunner for Glm5Runner {
                     .as_ref()
                     .map(|saved| &*saved.hc_mean),
             })?;
+        if let Some(gpu) = weights.gpu_trunk_mut() {
+            let kda_in: Vec<Glm5TrunkKdaCompact<'_>> = checkpoint
+                .data
+                .kda_layers
+                .iter()
+                .map(|k| Glm5TrunkKdaCompact {
+                    conv_windows: &k.conv_windows,
+                    recurrent_state: &k.recurrent_state,
+                })
+                .collect();
+            let dsa_in: Vec<(&[u16], &[u16], usize)> = checkpoint
+                .data
+                .dsa_layers
+                .iter()
+                .map(|d| (&*d.open_rows, &*d.pooled_keys, d.tail_count))
+                .collect();
+            if let Err(err) =
+                gpu.upload_slot_compact_state(slot_id, checkpoint.data.seq_len, &kda_in, &dsa_in)
+            {
+                self.seq.cache_mut().poisoned = true;
+                self.seq.trunk_mut().clear();
+                self.seq.draft_mut().clear();
+                return Err(err);
+            }
+        }
         self.seq.draft_mut().clear();
         if let Some(saved) = &checkpoint.data.saved_hidden {
             self.seq.trunk_mut().buffer_mut()[..hidden].copy_from_slice(&saved.hidden);
@@ -3367,6 +4221,7 @@ impl ModelRunner for Glm5Runner {
         last_trunk_col: Option<usize>,
         dst: &mut dyn std::io::Write,
     ) -> Result<usize, Self::Error> {
+        self.validate_gpu_mode(weights)?;
         if !self.supports_checkpoints(weights) {
             return Err(Glm5RunnerError::CheckpointUnsupported);
         }
@@ -3379,7 +4234,7 @@ impl ModelRunner for Glm5Runner {
         }
         let mut w = HashingWriter::new(dst);
         self.write_config_stream(&mut w, state_io::STATE_MAGIC)?;
-        self.write_state_body(&mut w, last_trunk_col)?;
+        self.write_state_body(weights, &mut w, last_trunk_col)?;
         w.finish_trailer()?;
         Ok(w.total_bytes())
     }
@@ -3389,12 +4244,13 @@ impl ModelRunner for Glm5Runner {
         weights: &mut Self::Weights,
         src: &mut dyn std::io::Read,
     ) -> Result<usize, Self::Error> {
+        self.validate_gpu_mode(weights)?;
         if !self.supports_checkpoints(weights) {
             return Err(Glm5RunnerError::CheckpointUnsupported);
         }
         let mut r = HashingReader::new(src);
         let mut mutated = false;
-        if let Err(err) = self.read_state_body(&mut r, &mut mutated) {
+        if let Err(err) = self.read_state_body(weights, &mut r, &mut mutated) {
             if mutated {
                 // No half-written state may survive: reset the bound conversation clean.
                 let _ = self.reset(weights);
@@ -3781,6 +4637,7 @@ impl Glm5Runner {
     /// Writes the bound conversation's full state payload after the header.
     fn write_state_body(
         &self,
+        weights: &dyn Glm5WeightProvider,
         w: &mut HashingWriter<'_>,
         last_trunk_col: Option<usize>,
     ) -> Result<(), Glm5RunnerError> {
@@ -3819,26 +4676,57 @@ impl Glm5Runner {
             }
             None => w.byte(0)?,
         }
-        for slot in &cache.layers {
-            match slot {
-                Glm5LayerSlot::Kda(kda) => {
-                    let mut conv_windows = vec![0.0_f32; kda.total_conv_len()].into_boxed_slice();
-                    let mut recurrent_state =
-                        vec![0.0_f32; kda.recurrent_state().len()].into_boxed_slice();
-                    kda.write_snapshot(&mut conv_windows, &mut recurrent_state)?;
-                    state_io::write_len_u32(w, conv_windows.len())?;
-                    w.f32_slice(&conv_windows)?;
-                    state_io::write_len_u32(w, recurrent_state.len())?;
-                    w.f32_slice(&recurrent_state)?;
+        if let Some(gpu) = weights.gpu_trunk() {
+            let mut kda_dl = Vec::new();
+            let mut dsa_dl = Vec::new();
+            gpu.download_slot_full_state(cache.gpu_slot_id(), n, &mut kda_dl, &mut dsa_dl)?;
+            let mut kda_iter = kda_dl.iter();
+            let mut dsa_iter = dsa_dl.iter();
+            for mixer in self.config.spec().mixers() {
+                match mixer {
+                    Glm5Mixer::Kda => {
+                        let k = kda_iter.next().ok_or(Glm5RunnerError::InvalidSnapshot)?;
+                        state_io::write_len_u32(w, k.conv_windows.len())?;
+                        w.f32_slice(&k.conv_windows)?;
+                        state_io::write_len_u32(w, k.recurrent_state.len())?;
+                        w.f32_slice(&k.recurrent_state)?;
+                    }
+                    Glm5Mixer::Dsa => {
+                        let (latent, open, pooled, tail) =
+                            dsa_iter.next().ok_or(Glm5RunnerError::InvalidSnapshot)?;
+                        state_io::write_len_u32(w, latent.len())?;
+                        w.u16_slice(latent)?;
+                        state_io::write_len_u32(w, open.len())?;
+                        w.u16_slice(open)?;
+                        state_io::write_len_u32(w, pooled.len())?;
+                        w.u16_slice(pooled)?;
+                        state_io::write_len_u32(w, *tail)?;
+                    }
                 }
-                Glm5LayerSlot::Dsa { mla, indexer } => {
-                    state_io::write_len_u32(w, mla.active_rows().len())?;
-                    w.u16_slice(mla.active_rows())?;
-                    state_io::write_len_u32(w, indexer.open_raw().len())?;
-                    w.u16_slice(indexer.open_raw())?;
-                    state_io::write_len_u32(w, indexer.pooled_raw().len())?;
-                    w.u16_slice(indexer.pooled_raw())?;
-                    state_io::write_len_u32(w, indexer.open_len())?;
+            }
+        } else {
+            for slot in &cache.layers {
+                match slot {
+                    Glm5LayerSlot::Kda(kda) => {
+                        let mut conv_windows =
+                            vec![0.0_f32; kda.total_conv_len()].into_boxed_slice();
+                        let mut recurrent_state =
+                            vec![0.0_f32; kda.recurrent_state().len()].into_boxed_slice();
+                        kda.write_snapshot(&mut conv_windows, &mut recurrent_state)?;
+                        state_io::write_len_u32(w, conv_windows.len())?;
+                        w.f32_slice(&conv_windows)?;
+                        state_io::write_len_u32(w, recurrent_state.len())?;
+                        w.f32_slice(&recurrent_state)?;
+                    }
+                    Glm5LayerSlot::Dsa { mla, indexer } => {
+                        state_io::write_len_u32(w, mla.active_rows().len())?;
+                        w.u16_slice(mla.active_rows())?;
+                        state_io::write_len_u32(w, indexer.open_raw().len())?;
+                        w.u16_slice(indexer.open_raw())?;
+                        state_io::write_len_u32(w, indexer.pooled_raw().len())?;
+                        w.u16_slice(indexer.pooled_raw())?;
+                        state_io::write_len_u32(w, indexer.open_len())?;
+                    }
                 }
             }
         }
@@ -3868,6 +4756,7 @@ impl Glm5Runner {
     /// bounds, finiteness, or checksum failure leaves the bound conversation untouched.
     fn read_state_body(
         &mut self,
+        weights: &mut dyn Glm5WeightProvider,
         r: &mut HashingReader<'_>,
         mutated: &mut bool,
     ) -> Result<(), Glm5RunnerError> {
@@ -3978,21 +4867,43 @@ impl Glm5Runner {
         // Payload and trailer verified: commit atomically.
         *mutated = true;
         self.seq.cache_mut().poisoned = true;
-        let mut kda_i = 0usize;
-        let mut dsa_i = 0usize;
         let idx_spec = self.config.indexer();
-        for slot in &mut self.seq.cache_mut().layers {
-            match slot {
-                Glm5LayerSlot::Kda(kda) => {
-                    let saved = &kda_layers[kda_i];
-                    kda.restore_snapshot(&saved.conv_windows, &saved.recurrent_state)?;
-                    kda_i += 1;
-                }
-                Glm5LayerSlot::Dsa { mla, indexer } => {
-                    let saved = &dsa_layers[dsa_i];
-                    mla.restore_rows(&saved.latent_rows, n)?;
-                    indexer.restore_raw(&idx_spec, &saved.open_rows, &saved.pooled_keys)?;
-                    dsa_i += 1;
+        if let Some(gpu) = weights.gpu_trunk_mut() {
+            let slot_id = self.seq.cache().gpu_slot_id();
+            let pool = idx_spec.pool();
+            let kda_in: Vec<Glm5TrunkKdaCompact<'_>> = kda_layers
+                .iter()
+                .map(|k| Glm5TrunkKdaCompact {
+                    conv_windows: &k.conv_windows,
+                    recurrent_state: &k.recurrent_state,
+                })
+                .collect();
+            let dsa_in: Vec<Glm5TrunkDsaFullUpload<'_>> = dsa_layers
+                .iter()
+                .map(|d| Glm5TrunkDsaFullUpload {
+                    latent_rows: &d.latent_rows,
+                    open_rows: &d.open_rows,
+                    pooled_keys: &d.pooled_keys,
+                    tail_count: n % pool,
+                })
+                .collect();
+            gpu.upload_slot_full_state(slot_id, n, &kda_in, &dsa_in)?;
+        } else {
+            let mut kda_i = 0usize;
+            let mut dsa_i = 0usize;
+            for slot in &mut self.seq.cache_mut().layers {
+                match slot {
+                    Glm5LayerSlot::Kda(kda) => {
+                        let saved = &kda_layers[kda_i];
+                        kda.restore_snapshot(&saved.conv_windows, &saved.recurrent_state)?;
+                        kda_i += 1;
+                    }
+                    Glm5LayerSlot::Dsa { mla, indexer } => {
+                        let saved = &dsa_layers[dsa_i];
+                        mla.restore_rows(&saved.latent_rows, n)?;
+                        indexer.restore_raw(&idx_spec, &saved.open_rows, &saved.pooled_keys)?;
+                        dsa_i += 1;
+                    }
                 }
             }
         }

@@ -131,6 +131,7 @@ dependencies = [
  "fwe-backend-cpu",
  "fwe-backend-cuda",
  "fwe-backend-fpga",
+ "fwe-backend-gpu-kernels",
  "fwe-backend-hip",
  "fwe-core",
  "fwe-expert-store",

@@ -11,7 +11,6 @@
 //! assignment ([`ExpertBank::void`]). The store's bank keeps no state of its own.
 
 use std::num::NonZeroUsize;
-use std::ptr::NonNull;
 use std::sync::{Mutex, PoisonError};
 
 use fwe_core::expert_bank::{
@@ -420,20 +419,11 @@ pub(crate) fn read_fills(
 ) -> Result<(), Error> {
     jobs.clear();
     for fill in read.fills {
-        let slot = region.slot_mut(read.group, fill.slot)?;
-        let len = slot.len();
-        // SAFETY: the job's destination is this slot alone, a part of the region this call
-        // holds alone until the pool returns, which is only after every read into it ended.
-        // The fills are one plan's, and the bank gives no slot twice in a plan, so no two jobs
-        // overlap.
-        jobs.push(unsafe {
-            ReadJob::new(
-                read.layer,
-                fill.expert,
-                NonNull::from(slot).cast::<u8>(),
-                len,
-            )
-        });
+        let (ptr, len) = region.slot_ptr_mut(read.group, fill.slot)?;
+        // SAFETY: the job's destination is this slot alone inside `region`, which this call holds
+        // exclusively until the pool returns (after every read into it has ended). The fills are
+        // one plan's, and the bank gives no slot twice in a plan, so no two jobs overlap.
+        jobs.push(unsafe { ReadJob::new(read.layer, fill.expert, ptr, len) });
     }
     pool.run(
         source,

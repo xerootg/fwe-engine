@@ -8,7 +8,10 @@
 //! that read beyond the last expert, is not a slot here and stays zero.
 
 use std::ops::Range;
+use std::ptr::NonNull;
+use std::sync::Arc;
 
+use fwe_core::backend::{BackendError, SharedHostRegion};
 use fwe_core::expert_bank::BankGeometry;
 
 use crate::aligned::{AlignedBytes, PageSize, page_size};
@@ -170,10 +173,20 @@ pub enum MemoryLock {
     Locked,
 }
 
+/// Reference-counted pin keeping a [`BankRegion`]'s anonymous mapping alive while registered in a
+/// GPU device address space via [`fwe_core::backend::DeviceAllocator::register_host`].
+struct BankRegionPin(Arc<AlignedBytes>);
+
+impl AsRef<[u8]> for BankRegionPin {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// One page-aligned host allocation holding every group's slots.
 #[derive(Debug)]
 pub struct BankRegion {
-    memory: AlignedBytes,
+    memory: Arc<AlignedBytes>,
     layout: RegionLayout,
 }
 
@@ -200,7 +213,7 @@ impl BankRegion {
             memory.lock()?;
         }
         Ok(Self {
-            memory,
+            memory: Arc::new(memory),
             layout: layout.clone(),
         })
     }
@@ -211,16 +224,45 @@ impl BankRegion {
         &self.layout
     }
 
+    /// Creates a [`SharedHostRegion`] retaining the underlying `Arc<AlignedBytes>` mapping for
+    /// one-time registration via [`fwe_core::backend::DeviceAllocator::register_host`].
+    ///
+    /// Subsequent [`crate::StoreBank::fill`] writes go through raw slot pointers
+    /// ([`Self::slot_ptr_mut`]) while GPU streams are synchronized before any eviction/fill.
+    pub fn shared_host_pin(&self) -> Result<SharedHostRegion, BackendError> {
+        SharedHostRegion::new(BankRegionPin(Arc::clone(&self.memory)))
+    }
+
     /// The bytes of slot `slot` of group `group`: the record the slot holds, and none of the
     /// rest of its stride.
     pub fn slot(&self, group: usize, slot: u32) -> Result<&[u8], Error> {
         Ok(&self.memory[self.locate(group, slot)?])
     }
 
+    /// Raw destination pointer and byte length for slot `slot` of group `group`, avoiding any
+    /// overlapping `&mut [u8]` reference to the full region while a [`SharedHostRegion`] pin is
+    /// registered with a GPU backend.
+    pub fn slot_ptr_mut(&mut self, group: usize, slot: u32) -> Result<(NonNull<u8>, usize), Error> {
+        let range = self.locate(group, slot)?;
+        // SAFETY: `locate` verified `range.start <= range.end <= self.memory.byte_len()`, so
+        // `raw_ptr + range.start` stays within the live `mmap` allocation.
+        let ptr =
+            unsafe { NonNull::new_unchecked(self.memory.raw_ptr().as_ptr().add(range.start)) };
+        Ok((ptr, range.len()))
+    }
+
     /// The bytes of slot `slot` of group `group`, to read a record into.
+    ///
+    /// Requires exclusive ownership of the backing allocation (no active GPU [`SharedHostRegion`]
+    /// pin); when registered with a device backend, fills write via [`Self::slot_ptr_mut`].
     pub fn slot_mut(&mut self, group: usize, slot: u32) -> Result<&mut [u8], Error> {
         let range = self.locate(group, slot)?;
-        Ok(&mut self.memory[range])
+        let memory = Arc::get_mut(&mut self.memory).ok_or_else(|| {
+            Error::Io(std::io::Error::other(
+                "bank region is shared with an active device pin; use slot_ptr_mut",
+            ))
+        })?;
+        Ok(&mut memory[range])
     }
 
     /// Where the record of slot `slot` of group `group` lies in the region.
@@ -240,7 +282,7 @@ impl BankRegion {
             .checked_add(plan.record_bytes)
             .ok_or(Error::SizeOverflow)?;
         // The record has to lie inside the allocation.
-        if end > self.memory.len() {
+        if end > self.memory.byte_len() {
             return Err(missing());
         }
         Ok(start..end)

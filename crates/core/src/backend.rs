@@ -753,6 +753,52 @@ pub trait DigestHook {
     fn readback_digest(&self, ptr: DevicePtr, bytes: usize) -> Result<u64, BackendError>;
 }
 
+/// Host<->Device, Device<->Device, and zero-fill transfer contract on a GPU backend.
+pub trait DeviceTransfer {
+    /// Synchronously copies `src` into writable device range `[dst.raw(), dst.raw() + src.len())`.
+    /// Rejects `dst.is_read_only()` and out-of-bounds lengths.
+    fn copy_host_to_device(&mut self, dst: DevicePtr, src: &[u8]) -> Result<(), BackendError>;
+
+    /// Synchronously copies `dst.len()` bytes from live device range `src` into `dst`.
+    fn copy_device_to_host(&self, src: DevicePtr, dst: &mut [u8]) -> Result<(), BackendError>;
+
+    /// Enqueues an asynchronous device-to-device copy of `bytes` from `src` to writable `dst`
+    /// on `stream`. Rejects `dst.is_read_only()`, overlapping ranges, or out-of-bounds lengths.
+    fn copy_device_to_device(
+        &mut self,
+        dst: DevicePtr,
+        src: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> Result<(), BackendError>;
+
+    /// Enqueues an asynchronous zero-fill of writable device range `dst` on `stream`.
+    /// Rejects `dst.is_read_only()`.
+    fn zero_device(&mut self, dst: DevicePtr, stream: StreamHandle) -> Result<(), BackendError>;
+}
+
+/// Cohesive vendor-neutral GPU device backend contract shared by CUDA and HIP executors.
+pub trait GpuDeviceBackend:
+    DeviceAllocator + Launch + DeviceTransfer + DigestHook + fmt::Debug
+{
+    /// Active compute target descriptor (`compute_XY` or `gfx*`).
+    fn target(&self) -> &dyn DeviceTarget;
+
+    /// Static hardware capabilities and memory topology.
+    fn capabilities(&self) -> &DeviceCapabilities;
+
+    /// Runtime device-code compiler (`NVRTC` or `hipRTC`).
+    fn compiler(&self) -> &dyn DeviceCodeCompiler;
+
+    /// Per-vendor device prelude prepended before shared `.cu` units.
+    fn kernel_prelude(&self) -> &'static str;
+
+    /// Allocates and populates a read-only device-accessible weight tensor (`alloc_weight_slice`
+    /// on a HIP coarse-grained arena when active; `alloc_device` + `copy_host_to_device`
+    /// otherwise).
+    fn upload_readonly_weight(&mut self, bytes: &[u8]) -> Result<DevicePtr, BackendError>;
+}
+
 /// Borrowed multi-column IQ4_XS x Q8_K row-slice matmul job.
 #[derive(Debug)]
 pub struct RowSliceJob<'a> {
@@ -1165,7 +1211,7 @@ mod tests {
             }
         }
 
-        #[derive(Default)]
+        #[derive(Debug)]
         struct SyntheticDevice {
             next_addr: u64,
             dev_mem: HashMap<u64, Vec<u8>>,
@@ -1173,6 +1219,7 @@ mod tests {
             reg_mem: HashMap<u64, SharedHostRegion>,
             modules: Vec<String>,
             fns: Vec<(usize, String)>,
+            caps: DeviceCapabilities,
         }
 
         impl DeviceAllocator for SyntheticDevice {
@@ -1339,6 +1386,144 @@ mod tests {
             }
         }
 
+        impl DeviceTransfer for SyntheticDevice {
+            fn copy_host_to_device(
+                &mut self,
+                dst: DevicePtr,
+                src: &[u8],
+            ) -> Result<(), BackendError> {
+                if dst.is_read_only() {
+                    return Err(BackendError::InvalidCapability(
+                        "cannot write to read-only DevicePtr",
+                    ));
+                }
+                if src.len() > dst.byte_len() {
+                    return Err(BackendError::BufferBoundsExceeded {
+                        buffer_len: dst.byte_len(),
+                        offset: 0,
+                        len: src.len(),
+                    });
+                }
+                let mem = self
+                    .dev_mem
+                    .get_mut(&dst.raw())
+                    .ok_or(BackendError::InvalidCapability("unknown device pointer"))?;
+                mem[..src.len()].copy_from_slice(src);
+                Ok(())
+            }
+
+            fn copy_device_to_host(
+                &self,
+                src: DevicePtr,
+                dst: &mut [u8],
+            ) -> Result<(), BackendError> {
+                if dst.len() > src.byte_len() {
+                    return Err(BackendError::BufferBoundsExceeded {
+                        buffer_len: src.byte_len(),
+                        offset: 0,
+                        len: dst.len(),
+                    });
+                }
+                if let Some(mem) = self.dev_mem.get(&src.raw()) {
+                    dst.copy_from_slice(&mem[..dst.len()]);
+                    return Ok(());
+                }
+                if let Some(reg) = self.reg_mem.get(&src.raw()) {
+                    dst.copy_from_slice(&reg.as_bytes()[..dst.len()]);
+                    return Ok(());
+                }
+                Err(BackendError::InvalidCapability("unknown device pointer"))
+            }
+
+            fn copy_device_to_device(
+                &mut self,
+                dst: DevicePtr,
+                src: DevicePtr,
+                bytes: usize,
+                stream: StreamHandle,
+            ) -> Result<(), BackendError> {
+                if stream != StreamHandle::DEFAULT {
+                    return Err(BackendError::InvalidCapability("unknown stream"));
+                }
+                if dst.is_read_only() {
+                    return Err(BackendError::InvalidCapability(
+                        "cannot copy into read-only DevicePtr",
+                    ));
+                }
+                if bytes > dst.byte_len() {
+                    return Err(BackendError::BufferBoundsExceeded {
+                        buffer_len: dst.byte_len(),
+                        offset: 0,
+                        len: bytes,
+                    });
+                }
+                if bytes > src.byte_len() {
+                    return Err(BackendError::BufferBoundsExceeded {
+                        buffer_len: src.byte_len(),
+                        offset: 0,
+                        len: bytes,
+                    });
+                }
+                let src_end = src.raw().saturating_add(bytes as u64);
+                let dst_end = dst.raw().saturating_add(bytes as u64);
+                if bytes > 0 && src.raw() < dst_end && dst.raw() < src_end {
+                    return Err(BackendError::InvalidCapability(
+                        "overlapping device-to-device copy",
+                    ));
+                }
+                let mut tmp = vec![0u8; bytes];
+                self.copy_device_to_host(src, &mut tmp)?;
+                self.copy_host_to_device(dst, &tmp)
+            }
+
+            fn zero_device(
+                &mut self,
+                dst: DevicePtr,
+                stream: StreamHandle,
+            ) -> Result<(), BackendError> {
+                if stream != StreamHandle::DEFAULT {
+                    return Err(BackendError::InvalidCapability("unknown stream"));
+                }
+                if dst.is_read_only() {
+                    return Err(BackendError::InvalidCapability(
+                        "cannot zero read-only DevicePtr",
+                    ));
+                }
+                let mem = self
+                    .dev_mem
+                    .get_mut(&dst.raw())
+                    .ok_or(BackendError::InvalidCapability("unknown device pointer"))?;
+                mem[..dst.byte_len()].fill(0);
+                Ok(())
+            }
+        }
+
+        impl GpuDeviceBackend for SyntheticDevice {
+            fn target(&self) -> &dyn DeviceTarget {
+                const TARGET: SyntheticTarget = SyntheticTarget;
+                &TARGET
+            }
+
+            fn capabilities(&self) -> &DeviceCapabilities {
+                &self.caps
+            }
+
+            fn compiler(&self) -> &dyn DeviceCodeCompiler {
+                const COMPILER: SyntheticCompiler = SyntheticCompiler;
+                &COMPILER
+            }
+
+            fn kernel_prelude(&self) -> &'static str {
+                "#define FWE_WARP 32\n"
+            }
+
+            fn upload_readonly_weight(&mut self, bytes: &[u8]) -> Result<DevicePtr, BackendError> {
+                let ptr = self.alloc_device(bytes.len())?;
+                self.copy_host_to_device(ptr, bytes)?;
+                DevicePtr::new_read_only(ptr.raw(), ptr.byte_len())
+            }
+        }
+
         assert!(KernelUnit::new("", "void f() {}").is_err());
         assert!(KernelUnit::new("   ", "void f() {}").is_err());
         assert!(KernelUnit::new("k.cu", "  \n\t ").is_err());
@@ -1365,13 +1550,54 @@ mod tests {
         assert!(ieee_opts.with_fast_math().fp_contract());
         let compiled = compiler.compile(&bundle.units()[0], target.id(), &opts)?;
 
-        let mut dev = SyntheticDevice::default();
+        let mut dev = SyntheticDevice {
+            next_addr: 0,
+            dev_mem: HashMap::new(),
+            host_mem: HashMap::new(),
+            reg_mem: HashMap::new(),
+            modules: Vec::new(),
+            fns: Vec::new(),
+            caps: DeviceCapabilities::new(
+                DeviceKind::Cuda,
+                "Synthetic",
+                MemoryTopology::UnifiedFlat,
+                1024 * 1024,
+                100.0,
+                65_536,
+                Vec::new(),
+                vec![QuantType::Q8_0],
+            )?,
+        };
         let m = dev.load_module(&compiled)?;
         let f = dev.function(m, bundle.entry_points()[0])?;
         let dptr = dev.alloc_device(32)?;
         let sub = dptr.slice(8, 16)?;
         assert_eq!(sub.raw(), dptr.raw() + 8);
         assert_eq!(sub.byte_len(), 16);
+
+        let dptr2 = dev.alloc_device(32)?;
+        dev.copy_host_to_device(dptr2, &[0xAB; 32])?;
+        let mut rb = [0u8; 32];
+        dev.copy_device_to_host(dptr2, &mut rb)?;
+        assert_eq!(rb, [0xAB; 32]);
+        dev.copy_device_to_device(dptr, dptr2, 32, StreamHandle::DEFAULT)?;
+        dev.copy_device_to_host(dptr, &mut rb)?;
+        assert_eq!(rb, [0xAB; 32]);
+        assert!(
+            dev.copy_device_to_device(dptr, dptr, 16, StreamHandle::DEFAULT)
+                .is_err()
+        );
+        dev.zero_device(dptr2, StreamHandle::DEFAULT)?;
+        dev.copy_device_to_host(dptr2, &mut rb)?;
+        assert_eq!(rb, [0u8; 32]);
+        let ro_w = dev.upload_readonly_weight(&[1, 2, 3, 4])?;
+        assert!(ro_w.is_read_only());
+        assert!(dev.copy_host_to_device(ro_w, &[5, 6, 7, 8]).is_err());
+        assert!(dev.zero_device(ro_w, StreamHandle::DEFAULT).is_err());
+        assert_eq!(dev.target().id(), "synthetic_32");
+        assert_eq!(dev.capabilities().name(), "Synthetic");
+        assert_eq!(dev.kernel_prelude(), "#define FWE_WARP 32\n");
+        dev.free_device(dptr2)?;
 
         dev.launch(
             f,
