@@ -35,6 +35,7 @@ use metrics::MetricsState;
 
 mod anthropic;
 mod checkpoint;
+mod elastic_kv;
 #[cfg(test)]
 mod fake;
 mod http;
@@ -205,6 +206,9 @@ struct ServerConfig {
     created_unix: u64,
     /// Whether `GET /metrics` serves the Prometheus endpoint (`--metrics`).
     endpoint_metrics: bool,
+    /// Elastic KV policy (`--elastic-kv*`); `enabled == false` commits every slot's whole
+    /// context at load.
+    elastic: elastic_kv::ElasticKvPolicy,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -232,6 +236,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("static_dir", &self.static_dir)
             .field("created_unix", &self.created_unix)
             .field("endpoint_metrics", &self.endpoint_metrics)
+            .field("elastic", &self.elastic)
             .finish()
     }
 }
@@ -241,6 +246,9 @@ enum StreamEvent {
     /// The request's pin was refused at admission (`§Slot pinning`): the worker admitted
     /// nothing. Always sent before any delta, so the HTTP side can still answer 409.
     Refused(SlotConflict),
+    /// The elastic KV policy refused the request's reservation (admission or mid-decode):
+    /// the HTTP side answers `503 Service Unavailable` (or an in-stream error event).
+    Unavailable(String),
     Finished(Result<GenerationOutcome, String>),
 }
 
@@ -607,6 +615,172 @@ fn resolve_cache_ram(
     }
 }
 
+/// Raw `fwe serve` elastic KV CLI flags resolved into [`elastic_kv::ElasticKvPolicy`] by
+/// [`resolve_elastic_kv`].
+#[derive(Debug, Clone, Default)]
+struct ElasticKvCliFlags {
+    enabled: Option<bool>,
+    refuse: Option<bool>,
+    floor_mib: Option<u64>,
+    stream_max: Option<usize>,
+    floor_cells: Option<usize>,
+    gen_reserve: Option<usize>,
+    margin: Option<usize>,
+    shrink: Option<usize>,
+}
+
+/// Parses an on/off setting value (`1`/`true` vs `0`/`false`).
+fn parse_on_off(flag: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim() {
+        "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        other => Err(format!(
+            "invalid {flag} value `{other}` (expected `1`, `true`, `0`, or `false`)"
+        )),
+    }
+}
+
+/// Resolves one non-negative integer setting: the CLI flag wins over `FWE_*`, which wins
+/// over the `LLAMA_*` fallback; empty environment values count as unset and negative
+/// values fail.
+fn resolve_elastic_count(
+    cli: Option<usize>,
+    fwe_var: &str,
+    llama_var: &str,
+    default: usize,
+    env_lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<usize, String> {
+    if let Some(v) = cli {
+        return Ok(v);
+    }
+    for var in [fwe_var, llama_var] {
+        let Some(raw) = env_lookup(var) else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('-') {
+            return Err(format!("{var} must be >= 0, got `{trimmed}`"));
+        }
+        return trimmed
+            .parse::<usize>()
+            .map_err(|_| format!("invalid {var} `{trimmed}` (expected a non-negative integer)"));
+    }
+    Ok(default)
+}
+
+/// Resolves the elastic KV policy: `FWE_ELASTIC_KV*` overrides `LLAMA_ELASTIC_KV*`, the
+/// CLI overrides both, and malformed or negative values fail before the model load.
+fn resolve_elastic_kv(
+    flags: ElasticKvCliFlags,
+    env_lookup: &impl Fn(&str) -> Option<String>,
+) -> Result<elastic_kv::ElasticKvPolicy, String> {
+    let read_bool = |cli: Option<bool>,
+                     fwe_var: &str,
+                     llama_var: &str,
+                     default: bool|
+     -> Result<bool, String> {
+        if let Some(v) = cli {
+            return Ok(v);
+        }
+        for var in [fwe_var, llama_var] {
+            let Some(raw) = env_lookup(var) else {
+                continue;
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            return parse_on_off(var, trimmed);
+        }
+        Ok(default)
+    };
+    let enabled = read_bool(flags.enabled, "FWE_ELASTIC_KV", "LLAMA_ELASTIC_KV", false)?;
+    let refuse = read_bool(
+        flags.refuse,
+        "FWE_ELASTIC_KV_REFUSE",
+        "LLAMA_ELASTIC_KV_REFUSE",
+        false,
+    )?;
+    let floor_mib = match flags.floor_mib {
+        Some(v) => v,
+        None => {
+            let mut parsed = None;
+            for var in ["FWE_ELASTIC_KV_FLOOR_MIB", "LLAMA_ELASTIC_KV_FLOOR_MIB"] {
+                let Some(raw) = env_lookup(var) else {
+                    continue;
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.starts_with('-') {
+                    return Err(format!("{var} must be >= 0, got `{trimmed}`"));
+                }
+                parsed = Some(trimmed.parse::<u64>().map_err(|_| {
+                    format!("invalid {var} `{trimmed}` (expected a non-negative integer)")
+                })?);
+                break;
+            }
+            parsed.unwrap_or(2048)
+        }
+    };
+    let floor_bytes = floor_mib.saturating_mul(1024 * 1024);
+    let stream_max = resolve_elastic_count(
+        flags.stream_max,
+        "FWE_ELASTIC_KV_STREAM_MAX",
+        "LLAMA_ELASTIC_KV_STREAM_MAX",
+        0,
+        env_lookup,
+    )?;
+    let floor_cells = resolve_elastic_count(
+        flags.floor_cells,
+        "FWE_ELASTIC_KV_FLOOR_CELLS",
+        "LLAMA_ELASTIC_KV_FLOOR_CELLS",
+        0,
+        env_lookup,
+    )?;
+    let gen_reserve = resolve_elastic_count(
+        flags.gen_reserve,
+        "FWE_ELASTIC_KV_GEN_RESERVE",
+        "LLAMA_ELASTIC_KV_GEN_RESERVE",
+        8192,
+        env_lookup,
+    )?;
+    let margin = resolve_elastic_count(
+        flags.margin,
+        "FWE_ELASTIC_KV_MARGIN",
+        "LLAMA_ELASTIC_KV_MARGIN",
+        4096,
+        env_lookup,
+    )?;
+    let shrink = resolve_elastic_count(
+        flags.shrink,
+        "FWE_ELASTIC_KV_SHRINK",
+        "LLAMA_ELASTIC_KV_SHRINK",
+        65536,
+        env_lookup,
+    )?;
+    if !enabled && (refuse || stream_max > 0 || floor_cells > 0) {
+        return Err(
+            "--elastic-kv-refuse, --elastic-kv-stream-max, and --elastic-kv-floor-cells need --elastic-kv (or FWE_ELASTIC_KV=1)"
+                .to_owned(),
+        );
+    }
+    Ok(elastic_kv::ElasticKvPolicy {
+        enabled,
+        refuse,
+        floor_bytes,
+        stream_max,
+        floor_cells,
+        gen_reserve,
+        margin,
+        shrink,
+    })
+}
+
 /// Resolves `--slot-reserve` or `FWE_SLOT_RESERVE` (default `0`).
 fn resolve_slot_reserve(
     slot_reserve_arg: Option<usize>,
@@ -822,7 +996,7 @@ fn resolve_sched_policy(flags: SchedCliFlags) -> Result<SchedPolicy, String> {
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [(-cram | --cache-ram) MIB] [--cache-disk DIR [--cache-disk-mib MIB] [--cache-disk-min-free-pct PCT] [--cache-disk-queue N] [--cache-disk-stream-mib MIB]] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [--elastic-kv [--elastic-kv-refuse] [--elastic-kv-floor-mib N] [--elastic-kv-stream-max N] [--elastic-kv-floor-cells N] [--elastic-kv-gen-reserve N] [--elastic-kv-margin N] [--elastic-kv-shrink N]] [(-cram | --cache-ram) MIB] [--cache-disk DIR [--cache-disk-mib MIB] [--cache-disk-min-free-pct PCT] [--cache-disk-queue N] [--cache-disk-stream-mib MIB]] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
@@ -868,6 +1042,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut expert_bank_mib: Option<std::num::NonZeroU64> = None;
     let mut expert_bank_records: Option<std::num::NonZeroU32> = None;
     let mut expert_bank_lru = false;
+    let mut elastic_flags = ElasticKvCliFlags::default();
 
     let mut i = 1usize;
     while i < args.len() {
@@ -1253,6 +1428,63 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             "--expert-bank-lru" => {
                 expert_bank_lru = true;
             }
+            "--elastic-kv" => {
+                elastic_flags.enabled = Some(true);
+            }
+            "--elastic-kv-refuse" => {
+                elastic_flags.refuse = Some(true);
+            }
+            "--elastic-kv-refuse=false" | "--elastic-kv-refuse=0" => {
+                elastic_flags.refuse = Some(false);
+            }
+            "--elastic-kv-floor-mib" => {
+                i += 1;
+                elastic_flags.floor_mib = Some(
+                    args.get(i)
+                        .ok_or("--elastic-kv-floor-mib requires a value")?
+                        .parse()?,
+                );
+            }
+            "--elastic-kv-stream-max" => {
+                i += 1;
+                elastic_flags.stream_max = Some(
+                    args.get(i)
+                        .ok_or("--elastic-kv-stream-max requires a value")?
+                        .parse()?,
+                );
+            }
+            "--elastic-kv-floor-cells" => {
+                i += 1;
+                elastic_flags.floor_cells = Some(
+                    args.get(i)
+                        .ok_or("--elastic-kv-floor-cells requires a value")?
+                        .parse()?,
+                );
+            }
+            "--elastic-kv-gen-reserve" => {
+                i += 1;
+                elastic_flags.gen_reserve = Some(
+                    args.get(i)
+                        .ok_or("--elastic-kv-gen-reserve requires a value")?
+                        .parse()?,
+                );
+            }
+            "--elastic-kv-margin" => {
+                i += 1;
+                elastic_flags.margin = Some(
+                    args.get(i)
+                        .ok_or("--elastic-kv-margin requires a value")?
+                        .parse()?,
+                );
+            }
+            "--elastic-kv-shrink" => {
+                i += 1;
+                elastic_flags.shrink = Some(
+                    args.get(i)
+                        .ok_or("--elastic-kv-shrink requires a value")?
+                        .parse()?,
+                );
+            }
             other => return Err(format!("unknown flag `{other}` for `fwe serve`").into()),
         }
         i += 1;
@@ -1274,6 +1506,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         ctx_per_slot_arg.as_deref(),
     )?;
     let slot_reserve = resolve_slot_reserve(slot_reserve_arg, |k| std::env::var(k).ok())?;
+    let elastic_policy = resolve_elastic_kv(elastic_flags, &|k| std::env::var(k).ok())?;
     let ctx_checkpoints = resolve_non_negative_count(
         "--ctx-checkpoints",
         "FWE_CTX_CHECKPOINTS",
@@ -1402,6 +1635,11 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     default_sampling.validate_for_dialect(dialect.as_ref())?;
     let page_bytes = u64::try_from(fwe_expert_store::page_size()?.bytes())?;
     let model_weights = signals::weights_identity(&checkpoint, page_bytes)?;
+    let elastic_allocator: Option<std::sync::Arc<dyn fwe_core::elastic::ElasticAllocator>> =
+        elastic_policy.is_enabled().then(|| {
+            std::sync::Arc::new(fwe_expert_store::elastic_vm::VirtualElasticAllocator)
+                as std::sync::Arc<dyn fwe_core::elastic::ElasticAllocator>
+        });
     let LoadedEngine {
         tokenizer,
         engine,
@@ -1420,6 +1658,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             accel_qsa: !no_cuda_qsa,
             mmap_release_after_use: false,
             expert_store: expert_store_options.as_ref(),
+            allocator: elastic_allocator,
         },
     )?;
     let order_id = serve_order_id(compute_placement);
@@ -1510,10 +1749,19 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         static_dir: canonical_static,
         created_unix,
         endpoint_metrics,
+        elastic: elastic_policy,
     };
     let settings = cfg.slot;
     let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tokenizer), dialect)?;
     // The engine stays on this thread, the one that initialized the CUDA context.
+    let elastic_state = elastic_policy.is_enabled().then(|| {
+        elastic_kv::ElasticKvState::new(
+            elastic_policy,
+            Arc::new(fwe_expert_store::elastic_vm::host_mem_available_bytes),
+            engine.kv_bytes_per_cell(),
+            parallel,
+        )
+    });
     let mut slot = ModelSlot::with_slot_contexts(
         engine,
         settings,
@@ -1521,6 +1769,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         vocab_size,
         stop_token_ids,
         &slot_contexts_for_engine,
+        elastic_state,
     )?;
     if let Some(disk_settings) = disk_settings
         && let Some(disk) = PromptCacheDisk::open(DiskCacheConfig {
@@ -1821,6 +2070,10 @@ fn admit_pinned_job(
                         reasoning: String::new(),
                     });
                 }
+                Err(slot::AdmitError::Unavailable(msg)) => {
+                    publish_elastic_refusal_state(engine, shared, id_slot);
+                    let _ = event_tx.send(StreamEvent::Unavailable(msg));
+                }
                 Err(err) => {
                     let _ = event_tx.send(StreamEvent::Finished(Err(err.to_string())));
                 }
@@ -1878,9 +2131,29 @@ fn admit_planned_job(
                 reasoning: String::new(),
             });
         }
+        Err(slot::AdmitError::Unavailable(msg)) => {
+            publish_elastic_refusal_state(engine, shared, target_seq);
+            let _ = event_tx.send(StreamEvent::Unavailable(msg));
+        }
         Err(err) => {
             let _ = event_tx.send(StreamEvent::Finished(Err(err.to_string())));
         }
+    }
+}
+
+/// Synchronizes `/fwe/v1/signals` after an elastic admission refusal: when non-floor mode
+/// yielded and cleared the slot (`n_tokens == 0`), publishes the bumped epoch with an idle
+/// empty resident chain; when floor mode preserved a resident conversation (`n_tokens > 0`),
+/// leaves the slot's published `epoch`, `cached_tokens`, and `prefix` chain untouched.
+fn publish_elastic_refusal_state(engine: &mut dyn SlotEngine, shared: &SharedState, seq: SeqId) {
+    let (epoch, n_tokens) = engine
+        .slot_infos()
+        .into_iter()
+        .find(|info| info.id == seq)
+        .map(|info| (info.epoch, info.prompt_tokens.len()))
+        .unwrap_or((0, 0));
+    if n_tokens == 0 {
+        publish_slot_admission_state(shared, seq, epoch, SlotState::Idle(None), 0);
     }
 }
 
@@ -1970,6 +2243,15 @@ fn settle_active_job(
         Ok(StepStatus::Finished) => engine.retire(seq),
         Err(err) => {
             let _ = engine.retire(seq);
+            // A mid-decode elastic refusal streams a `503` refusal for THIS request
+            // only, leaving every other conversation in the batch untouched: the slot
+            // publishes idle and empty (the step cleared and shrank it).
+            if elastic_kv::is_unavailable(&err) {
+                publish_slot_state(shared, seq, SlotState::Idle(None), engine.resident_len(seq));
+                job.seq = None;
+                job.backlog.push_back(StreamEvent::Unavailable(err));
+                return;
+            }
             Err(err)
         }
     };

@@ -192,6 +192,21 @@ pub trait ModelRunner {
     /// Number of trunk tokens currently committed in the bound conversation.
     fn trunk_position(&self) -> usize;
 
+    /// Exact per-token byte cost of one conversation across every KV-carrying layer
+    /// (trunk full attention, indexer histories, and the MTP draft layer).
+    fn kv_bytes_per_cell(&self) -> usize;
+
+    /// Bytes physically backing the bound conversation's KV-carrying layers right now.
+    fn committed_kv_bytes(&self) -> usize;
+
+    /// Commits physical backing for at least `target_cells` cells of the bound
+    /// conversation's KV-carrying layers. Idempotent below the committed length.
+    fn reserve_kv_cells(&mut self, target_cells: usize) -> Result<(), Self::Error>;
+
+    /// Releases backing past `keep_cells` cells, never discarding the bound
+    /// conversation's active resident tokens.
+    fn shrink_kv_cells(&mut self, keep_cells: usize) -> Result<(), Self::Error>;
+
     /// Maximum prompt columns accepted by [`Self::forward_prefill_chunk`] in a single call.
     fn max_prefill_columns(&self) -> usize {
         fwe_core::tensor::MAX_BATCH_COLUMNS

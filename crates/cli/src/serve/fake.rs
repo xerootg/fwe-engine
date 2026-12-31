@@ -24,6 +24,7 @@ use fwe_runtime::reasoning_budget::ReasoningBudgetState;
 use fwe_runtime::sampling::SamplingParams;
 
 use super::checkpoint::{SeqCheckpointEntry, SeqCheckpointRing};
+use super::elastic_kv::{self, ElasticKvState, GrowthCheck};
 use super::metrics::MetricsState;
 use super::prompt_cache::{
     PromptCache, PromptCacheEntry, PromptCacheLimit, TwoTierChoice, claim_best_two_tier,
@@ -283,6 +284,9 @@ pub(super) struct FakeEngine {
     disk_cache: Option<PromptCacheDisk>,
     /// Metrics accumulated since the worker last drained, prompt window included.
     pending: MetricsState,
+    /// Elastic KV scheduling state (`None` by default; a test installs it to drive the
+    /// shared admission and growth policy).
+    elastic: Option<ElasticKvState>,
 }
 
 /// One conversation: its context limit, resident tokens, and the request in flight, if any.
@@ -419,9 +423,92 @@ impl FakeEngine {
                 prompt_cache: PromptCache::new(PromptCacheLimit::Disabled),
                 disk_cache: None,
                 pending: MetricsState::default(),
+                elastic: None,
             },
             log,
         ))
+    }
+
+    /// Installs the elastic KV scheduling state, mirroring `--elastic-kv` on the
+    /// model-backed slot. The fake's cells are its resident tokens and one cell costs
+    /// one byte.
+    pub(super) fn set_elastic_kv(
+        &mut self,
+        policy: elastic_kv::ElasticKvPolicy,
+        mem_probe: std::sync::Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+    ) {
+        let capacity = self.conversations.len();
+        self.elastic = Some(ElasticKvState::new(policy, mem_probe, 1, capacity));
+    }
+
+    /// Runs one elastic growth decision for slot `seq` through the shared policy; the
+    /// fake's commit is the cell bookkeeping itself and never fails.
+    fn elastic_reserve(&mut self, seq: SeqId, need: usize) -> Result<usize, String> {
+        let Some(state) = self.elastic.as_mut() else {
+            return Ok(0);
+        };
+        let slot_n_ctx = self.conversations[seq].n_ctx;
+        let n_ctxs: Vec<usize> = self.conversations.iter().map(|c| c.n_ctx).collect();
+        let committed = std::cell::Cell::new(state.committed_cells[seq]);
+        let check = GrowthCheck {
+            policy: &state.policy,
+            mem_probe: state.mem_probe.as_ref(),
+            bytes_per_cell: state.bytes_per_cell,
+            slot_n_ctx,
+            cur_cells: state.committed_cells[seq],
+            need,
+            other_floor_deficit_bytes: state.other_floor_deficit_bytes(seq, &n_ctxs),
+        };
+        let plan = elastic_kv::check_and_commit(check, &mut |tgt| {
+            committed.set(tgt);
+            Ok(())
+        })?;
+        state.committed_cells[seq] = plan.target_cells;
+        state.active_reserved_cells[seq] =
+            state.active_reserved_cells[seq].max(plan.need.min(slot_n_ctx));
+        Ok(plan.target_cells)
+    }
+
+    fn elastic_reserve_for_move(
+        &mut self,
+        src: SeqId,
+        dst: SeqId,
+        need: usize,
+    ) -> Result<usize, String> {
+        let Some(state) = self.elastic.as_mut() else {
+            return Ok(0);
+        };
+        let dst_n_ctx = self.conversations[dst].n_ctx;
+        let n_ctxs: Vec<usize> = self.conversations.iter().map(|c| c.n_ctx).collect();
+        let check = GrowthCheck {
+            policy: &state.policy,
+            mem_probe: state.mem_probe.as_ref(),
+            bytes_per_cell: state.bytes_per_cell,
+            slot_n_ctx: dst_n_ctx,
+            cur_cells: state.committed_cells[src],
+            need,
+            other_floor_deficit_bytes: state.other_floor_deficit_for_move(src, dst, &n_ctxs),
+        };
+        let plan = elastic_kv::check_and_commit(check, &mut |_| Ok(()))?;
+        state.committed_cells[src] = plan.target_cells;
+        state.active_reserved_cells[src] =
+            state.active_reserved_cells[src].max(plan.need.min(dst_n_ctx));
+        Ok(plan.target_cells)
+    }
+
+    fn elastic_yield_slot(&mut self, seq: SeqId) {
+        if let Some(state) = &mut self.elastic {
+            state.committed_cells[seq] = 0;
+            state.active_reserved_cells[seq] = 0;
+        }
+        if let Some(conv) = self.conversations.get_mut(seq) {
+            conv.committed.clear();
+            conv.checkpoints.clear();
+            conv.last_priority = 0;
+            if let Some(req) = conv.request.as_mut() {
+                req.finished = false;
+            }
+        }
     }
 
     /// Sets the wall-clock throughput every conversation reports, so a test can drive
@@ -815,6 +902,31 @@ impl SlotEngine for FakeEngine {
                 slot_n_ctx: conv.n_ctx,
             });
         }
+        // The elastic admission reservation runs BEFORE the reuse decision or any other
+        // admission state changes, the same rule the model-backed slot follows: a refusal
+        // leaves the resident conversation and epochs untouched (floor mode) or yields
+        // the slot cleanly (non-floor mode).
+        if let Some(policy) = self.elastic.as_ref().map(|state| state.policy) {
+            let n_need = elastic_kv::admission_cells(
+                request.prompt_tokens.len(),
+                request.requested_max_tokens,
+                &policy,
+                conv.n_ctx,
+            );
+            let was_empty = conv.committed.is_empty();
+            if let Err(msg) = self.elastic_reserve(seq, n_need) {
+                if policy.floor_cells == 0 {
+                    // Yield the slot's memory: clear the resident conversation and its
+                    // committed cell tracking.
+                    self.elastic_yield_slot(seq);
+                    if !was_empty {
+                        self.admissions += 1;
+                        self.conversations[seq].last_admitted = self.admissions;
+                    }
+                }
+                return Err(AdmitError::Unavailable(msg));
+            }
+        }
         // The reuse decision runs on the conversation itself, matching `ModelSlot::reuse_prefix`
         // end to end: the resident state parks when a different prompt displaces it or a parked
         // entry replaces it, a better parked entry from the RAM cache or its disk tier upgrades
@@ -1036,6 +1148,12 @@ impl SlotEngine for FakeEngine {
                 self.conversations[dst].n_ctx, self.conversations[src].n_ctx
             ));
         }
+        // Commit the moving conversation's headroom on `src` against `dst`'s context
+        // ceiling BEFORE parking `dst` or swapping conversations.
+        if self.elastic.is_some() {
+            let need = self.conversations[src].committed.len().saturating_add(1);
+            self.elastic_reserve_for_move(src, dst, need)?;
+        }
         if self.prompt_cache.is_enabled() || self.disk_cache.is_some() {
             let dst_conv = &mut self.conversations[dst];
             if !dst_conv.committed.is_empty() {
@@ -1059,6 +1177,11 @@ impl SlotEngine for FakeEngine {
         let dst_n_ctx = self.conversations[dst].n_ctx;
         let src_epoch = self.conversations[src].last_admitted;
         self.conversations.swap(src, dst);
+        if let Some(state) = &mut self.elastic {
+            // The conversation states swapped, so the cell bookkeeping swaps alongside.
+            state.committed_cells.swap(src, dst);
+            state.active_reserved_cells.swap(src, dst);
+        }
         self.conversations[src].n_ctx = src_n_ctx;
         self.conversations[dst].n_ctx = dst_n_ctx;
         self.conversations[src].last_admitted = src_epoch;
@@ -1069,6 +1192,10 @@ impl SlotEngine for FakeEngine {
         self.conversations[src].task_seq = 0;
         self.conversations[src].prompt_turn = 0;
         self.conversations[src].decode_turn = 0;
+        if let Some(state) = &mut self.elastic {
+            state.committed_cells[src] = 0;
+            state.active_reserved_cells[src] = 0;
+        }
 
         self.admissions += 1;
         self.conversations[dst].last_admitted = self.admissions;
@@ -1102,6 +1229,16 @@ impl SlotEngine for FakeEngine {
             .iter()
             .filter(|conv| conv.request.is_some())
             .count() as u64;
+        let elastic_need = self.elastic.as_ref().and_then(|state| {
+            let conv = self.conversations.get(seq)?;
+            let req = conv.request.as_ref()?;
+            Some(elastic_kv::admission_cells(
+                req.request.prompt_tokens.len(),
+                req.request.requested_max_tokens,
+                &state.policy,
+                conv.n_ctx,
+            ))
+        });
         let conv = self
             .conversations
             .get_mut(seq)
@@ -1124,6 +1261,21 @@ impl SlotEngine for FakeEngine {
             .push(FakeRound::Prefill(seq));
         self.pending.record_ubatch(1, busy.max(1), 0);
 
+        // The elastic reservation for this prompt's cells precedes the prefill advance.
+        if let Some(need) = elastic_need
+            && let Err(msg) = self.elastic_reserve(seq, need)
+        {
+            let conv = self.conversations.get_mut(seq);
+            if let Some(req) = conv.and_then(|c| c.request.as_mut()) {
+                req.finished = true;
+            }
+            return Err(msg);
+        }
+        let conv = self
+            .conversations
+            .get_mut(seq)
+            .ok_or("no such conversation")?;
+        let req = conv.request.as_mut().ok_or("no request")?;
         let total = req.prefill_steps_total;
         let idx = total - req.prefill_steps_left;
         let processed = req.request.prompt_tokens.len() - req.reused;
@@ -1210,6 +1362,29 @@ impl SlotEngine for FakeEngine {
 
         for task in tasks {
             let seq = task.seq;
+            // The elastic growth check for this step's next cell runs before the step
+            // advances: a refusal fails ONLY this conversation.
+            let elastic_need = self.elastic.as_ref().and_then(|state| {
+                let conv = self.conversations.get(seq)?;
+                let req = conv.request.as_ref()?;
+                if req.prefill_steps_left > 0 {
+                    return None;
+                }
+                let need = conv
+                    .committed
+                    .len()
+                    .saturating_add(req.unfed.len().max(1))
+                    .saturating_add(1)
+                    .min(conv.n_ctx);
+                (need > state.committed_cells[seq]).then_some(need)
+            });
+            if let Some(need) = elastic_need
+                && let Err(msg) = self.elastic_reserve(seq, need)
+            {
+                self.elastic_yield_slot(seq);
+                out.push((seq, Err(msg)));
+                continue;
+            }
             let res = (|| -> Result<StepStatus, String> {
                 let conv = self
                     .conversations
@@ -1333,21 +1508,41 @@ impl SlotEngine for FakeEngine {
     }
 
     fn retire(&mut self, seq: SeqId) -> Result<GenerationOutcome, String> {
-        let conv = self
-            .conversations
-            .get_mut(seq)
-            .ok_or("no such conversation")?;
-        conv.task_priority = 0;
-        conv.task_seq = 0;
-        conv.prompt_turn = 0;
-        conv.decode_turn = 0;
-        let mut req = conv.request.take().ok_or("no request")?;
+        let (mut req, slot_n_ctx) = {
+            let conv = self
+                .conversations
+                .get_mut(seq)
+                .ok_or("no such conversation")?;
+            conv.task_priority = 0;
+            conv.task_seq = 0;
+            conv.prompt_turn = 0;
+            conv.decode_turn = 0;
+            (conv.request.take().ok_or("no request")?, conv.n_ctx)
+        };
         self.log.admitted.fetch_sub(1, Ordering::AcqRel);
         if !req.finished {
+            let conv = self
+                .conversations
+                .get_mut(seq)
+                .ok_or("no such conversation")?;
             conv.committed.clear();
             conv.checkpoints.clear();
             conv.last_priority = 0;
+            if let Some(state) = self.elastic.as_mut() {
+                state.active_reserved_cells[seq] = 0;
+                if state.committed_cells[seq] > state.policy.shrink {
+                    state.committed_cells[seq] = 0;
+                }
+            }
             return Err("request did not finish".to_owned());
+        }
+        let keep_need = self.conversations.get(seq).map_or(0, |c| c.committed.len());
+        if let Some(state) = self.elastic.as_mut() {
+            state.active_reserved_cells[seq] = 0;
+            let keep_tgt = elastic_kv::target_cells(keep_need, state.policy.margin, slot_n_ctx);
+            if state.committed_cells[seq] > keep_tgt.saturating_add(state.policy.shrink) {
+                state.committed_cells[seq] = keep_tgt;
+            }
         }
         let timings = req.timings();
         let matched_stop = req.request.splitter.matched_stop().map(ToOwned::to_owned);

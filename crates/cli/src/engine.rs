@@ -376,6 +376,21 @@ pub(crate) trait EngineHandle {
     /// pointer swaps, rejecting runners whose layers hold non-swappable accelerator state.
     fn swap_conversations(&mut self, a: usize, b: usize) -> Result<(), String>;
 
+    /// Exact per-token byte cost of one conversation across every KV-carrying layer.
+    fn kv_bytes_per_cell(&self) -> usize;
+
+    /// Bytes physically backing conversation `seq_id`'s KV-carrying layers right now.
+    fn conversation_committed_kv_bytes(&self, seq_id: usize) -> Result<usize, String>;
+
+    /// Commits physical backing for at least `target_cells` cells of conversation
+    /// `seq_id`'s KV-carrying layers, without binding it.
+    fn reserve_conversation_kv(&mut self, seq_id: usize, target_cells: usize)
+    -> Result<(), String>;
+
+    /// Releases backing past `keep_cells` cells of conversation `seq_id`, never
+    /// discarding its active resident tokens, without binding it.
+    fn shrink_conversation_kv(&mut self, seq_id: usize, keep_cells: usize) -> Result<(), String>;
+
     fn reset(&mut self) -> Result<(), String>;
     fn set_profile_enabled(&mut self, enabled: bool);
     fn reset_profile(&mut self);
@@ -646,6 +661,65 @@ where
             self.bound = b;
         }
         Ok(())
+    }
+
+    fn kv_bytes_per_cell(&self) -> usize {
+        self.runner.kv_bytes_per_cell()
+    }
+
+    fn conversation_committed_kv_bytes(&self, seq_id: usize) -> Result<usize, String> {
+        if seq_id == self.bound {
+            return Ok(self.runner.committed_kv_bytes());
+        }
+        let Some(Some(parked)) = self.parked.get(seq_id) else {
+            return Err(format!(
+                "conversation {seq_id} out of range for capacity {}",
+                self.parked.len()
+            ));
+        };
+        Ok(parked.seq.committed_kv_bytes())
+    }
+
+    fn reserve_conversation_kv(
+        &mut self,
+        seq_id: usize,
+        target_cells: usize,
+    ) -> Result<(), String> {
+        if seq_id == self.bound {
+            return self
+                .runner
+                .reserve_kv_cells(target_cells)
+                .map_err(|err| err.to_string());
+        }
+        let Some(Some(parked)) = self.parked.get_mut(seq_id) else {
+            return Err(format!(
+                "conversation {seq_id} out of range for capacity {}",
+                self.parked.len()
+            ));
+        };
+        parked
+            .seq
+            .reserve_kv_cells(target_cells)
+            .map_err(|err| err.to_string())
+    }
+
+    fn shrink_conversation_kv(&mut self, seq_id: usize, keep_cells: usize) -> Result<(), String> {
+        if seq_id == self.bound {
+            return self
+                .runner
+                .shrink_kv_cells(keep_cells)
+                .map_err(|err| err.to_string());
+        }
+        let Some(Some(parked)) = self.parked.get_mut(seq_id) else {
+            return Err(format!(
+                "conversation {seq_id} out of range for capacity {}",
+                self.parked.len()
+            ));
+        };
+        parked
+            .seq
+            .shrink_kv_cells(keep_cells)
+            .map_err(|err| err.to_string())
     }
 
     fn reset(&mut self) -> Result<(), String> {
@@ -1639,7 +1713,7 @@ fn format_qwen4_moe_profile(model: &Qwen4GgufModel, steps: usize) -> String {
 }
 
 /// Validated checkpoint options forwarded through [`ModelLoaderRegistry`] to [`ModelLoader::load`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct ModelLoadArgs<'a> {
     pub(crate) threads: usize,
     pub(crate) max_seq_len: usize,
@@ -1654,12 +1728,15 @@ pub(crate) struct ModelLoadArgs<'a> {
     /// The expert store the routed experts come from, checked against the checkpoint, for a
     /// loader that serves them ([`ModelLoader::supports_expert_store`]).
     pub(crate) expert_store: Option<&'a CheckedExpertStore>,
+    /// Elastic KV backing allocator for every sequence cache (never `None` here:
+    /// [`ModelLoaderRegistry::load_opened`] fills the eager heap allocator in).
+    pub(crate) allocator: std::sync::Arc<dyn fwe_core::elastic::ElasticAllocator>,
 }
 
 /// How a model is loaded, the single argument bundle of [`ModelLoaderRegistry::load_path`],
 /// [`ModelLoaderRegistry::load_opened`], and [`load_engine`] after the checkpoint itself.
 /// Every field is written explicitly at each call site; there is no default load.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct EngineLoadOptions<'a> {
     pub(crate) threads: usize,
     pub(crate) max_seq_len: usize,
@@ -1675,6 +1752,9 @@ pub(crate) struct EngineLoadOptions<'a> {
     /// The expert store the routed experts come from, checked against the checkpoint before any
     /// loader runs, for a loader that serves them ([`ModelLoader::supports_expert_store`]).
     pub(crate) expert_store: Option<&'a ExpertStoreOptions>,
+    /// Elastic KV backing allocator for every sequence cache (`None` = the eager heap
+    /// allocator, which commits each cache's whole context span at load).
+    pub(crate) allocator: Option<std::sync::Arc<dyn fwe_core::elastic::ElasticAllocator>>,
 }
 
 /// Opened checkpoint payload resolved once before dispatching to a registered [`ModelLoader`].
@@ -1798,10 +1878,11 @@ impl ModelLoader for Qwen35Loader {
                     args.fpga_cfg,
                 )?;
                 let compute_placement = model.compute_placement();
-                let runner = Qwen35Runner::new_boxed(
+                let runner = Qwen35Runner::new_boxed_with_allocator(
                     model.config().clone(),
                     args.max_seq_len,
                     args.kv_precision,
+                    std::sync::Arc::clone(&args.allocator),
                 )?;
                 let engine = Engine::new(model, runner, args.use_speculative)?;
                 Ok((tokenizer, Box::new(engine), compute_placement))
@@ -1822,10 +1903,11 @@ impl ModelLoader for Qwen35Loader {
                     args.fpga_cfg,
                 )?;
                 let compute_placement = model.compute_placement();
-                let runner = Qwen35Runner::new_boxed(
+                let runner = Qwen35Runner::new_boxed_with_allocator(
                     model.config().clone(),
                     args.max_seq_len,
                     args.kv_precision,
+                    std::sync::Arc::clone(&args.allocator),
                 )?;
                 let engine = Engine::new(model, runner, args.use_speculative)?;
                 Ok((tokenizer, Box::new(engine), compute_placement))
@@ -1869,10 +1951,11 @@ impl ModelLoader for Qwen4Loader {
                     args.fpga_cfg,
                 )?;
                 let compute_placement = model.compute_placement();
-                let runner = Qwen4Runner::new_boxed(
+                let runner = Qwen4Runner::new_boxed_with_allocator(
                     model.config().clone(),
                     args.max_seq_len,
                     args.kv_precision,
+                    std::sync::Arc::clone(&args.allocator),
                 )?;
                 let engine = Engine::new(model, runner, args.use_speculative)?;
                 Ok((tokenizer, Box::new(engine), compute_placement))
@@ -2101,10 +2184,11 @@ impl ModelLoader for Glm5Loader {
                 if args.mmap_release_after_use {
                     model.enable_mmap_release_after_use();
                 }
-                let runner = Glm5Runner::new_boxed(
+                let runner = Glm5Runner::new_boxed_with_allocator(
                     model.config().clone(),
                     args.max_seq_len,
                     args.kv_precision,
+                    std::sync::Arc::clone(&args.allocator),
                 )?;
                 let engine = Engine::without_draft_head(model, runner, args.use_speculative)?;
                 // This loader refuses GPU VRAM and FPGA split above, so the compute is
@@ -2162,10 +2246,11 @@ impl ModelLoader for Qwen3NextLoader {
                     args.fpga_cfg,
                 )?;
                 let placement = model.compute_placement();
-                let runner = Qwen35Runner::new_boxed(
+                let runner = Qwen35Runner::new_boxed_with_allocator(
                     model.trunk_config().clone(),
                     args.max_seq_len,
                     args.kv_precision,
+                    std::sync::Arc::clone(&args.allocator),
                 )?;
                 let engine = Engine::new(model, runner, args.use_speculative)?;
                 Ok((tokenizer, Box::new(engine), placement))
@@ -2257,7 +2342,10 @@ impl ModelLoaderRegistry {
             accel_qsa,
             mmap_release_after_use,
             expert_store,
+            allocator,
         } = options;
+        let allocator =
+            allocator.unwrap_or_else(|| std::sync::Arc::new(fwe_core::elastic::EagerHeapAllocator));
         let loader = self.resolve(arch)?;
         if mmap_release_after_use && !loader.supports_mmap_release_after_use() {
             return Err(format!(
@@ -2303,6 +2391,7 @@ impl ModelLoaderRegistry {
             use_speculative,
             mmap_release_after_use,
             expert_store: checked.as_ref(),
+            allocator,
         };
         let (tokenizer, engine, compute_placement) = loader.load(checkpoint, &args)?;
         Ok(LoadedEngine {
@@ -2481,6 +2570,21 @@ pub(crate) mod tests {
             seq: &mut Box<SeqState<Self::Cache>>,
         ) -> Result<(), Self::Error> {
             self.0.swap_sequence(seq)
+        }
+        fn kv_bytes_per_cell(&self) -> usize {
+            self.0.kv_bytes_per_cell()
+        }
+
+        fn committed_kv_bytes(&self) -> usize {
+            self.0.committed_kv_bytes()
+        }
+
+        fn reserve_kv_cells(&mut self, target_cells: usize) -> Result<(), Self::Error> {
+            self.0.reserve_kv_cells(target_cells)
+        }
+
+        fn shrink_kv_cells(&mut self, keep_cells: usize) -> Result<(), Self::Error> {
+            self.0.shrink_kv_cells(keep_cells)
         }
 
         fn allocate_trunk_snapshot(&self) -> Result<Box<TrunkSnapshot>, Self::Error> {
@@ -2777,6 +2881,7 @@ pub(crate) mod tests {
                 accel_qsa: true,
                 mmap_release_after_use: false,
                 expert_store: None,
+                allocator: None,
             },
         )?
         .engine;
@@ -2792,6 +2897,7 @@ pub(crate) mod tests {
                 accel_qsa: true,
                 mmap_release_after_use: false,
                 expert_store: None,
+                allocator: None,
             },
         )?
         .engine;
@@ -2930,6 +3036,7 @@ pub(crate) mod tests {
                 accel_qsa: true,
                 mmap_release_after_use: false,
                 expert_store: None,
+                allocator: None,
             },
         )?
         .engine;
@@ -3216,6 +3323,7 @@ pub(crate) mod tests {
                         accel_qsa: true,
                         mmap_release_after_use: false,
                         expert_store: Some(&options),
+                        allocator: None,
                     },
                 ) {
                     Ok(_) => "loaded".to_owned(),
@@ -3280,6 +3388,7 @@ pub(crate) mod tests {
                             accel_qsa: true,
                             mmap_release_after_use,
                             expert_store: None,
+                            allocator: None,
                         },
                     ) {
                         Ok(_) => {
@@ -3321,6 +3430,7 @@ pub(crate) mod tests {
                 accel_qsa: true,
                 mmap_release_after_use: false,
                 expert_store: None,
+                allocator: None,
             },
         )?;
         assert_eq!(q35_loaded.engine.arch_label(), "qwen35");
@@ -3351,6 +3461,7 @@ pub(crate) mod tests {
                 accel_qsa: true,
                 mmap_release_after_use: false,
                 expert_store: None,
+                allocator: None,
             },
         )?
         .engine;
@@ -3373,6 +3484,7 @@ pub(crate) mod tests {
                 accel_qsa: true,
                 mmap_release_after_use: false,
                 expert_store: None,
+                allocator: None,
             },
         )?;
         assert_eq!(q4_loaded.engine.arch_label(), "qwen4exp");
@@ -3398,6 +3510,7 @@ pub(crate) mod tests {
                 accel_qsa: true,
                 mmap_release_after_use: false,
                 expert_store: None,
+                allocator: None,
             },
         )?;
         assert_eq!(glm5_loaded.engine.arch_label(), "glm5-next");
@@ -3419,6 +3532,7 @@ pub(crate) mod tests {
                 accel_qsa: true,
                 mmap_release_after_use: false,
                 expert_store: None,
+                allocator: None,
             },
         )?;
         assert_eq!(q3n_loaded.engine.arch_label(), "qwen3next");
@@ -3450,6 +3564,7 @@ pub(crate) mod tests {
                     accel_qsa: true,
                     mmap_release_after_use: false,
                     expert_store: None,
+                    allocator: None,
                 },
             ) {
                 Ok(_) => return Err("unknown architecture unexpectedly loaded".into()),
@@ -3491,6 +3606,7 @@ pub(crate) mod tests {
                 accel_qsa: true,
                 mmap_release_after_use: false,
                 expert_store: None,
+                allocator: None,
             },
         ) {
             Ok(_) => return Err("missing architecture unexpectedly loaded".into()),
@@ -3531,6 +3647,7 @@ pub(crate) mod tests {
                     accel_qsa: true,
                     mmap_release_after_use: false,
                     expert_store: None,
+                    allocator: None,
                 },
             ) {
                 Ok(_) => return Err("invalid architecture metadata unexpectedly loaded".into()),
@@ -3570,6 +3687,7 @@ pub(crate) mod tests {
             use_speculative: false,
             mmap_release_after_use: false,
             expert_store: None,
+            allocator: std::sync::Arc::new(fwe_core::elastic::EagerHeapAllocator),
         };
         let q35_multi_err = match Qwen35Loader.load(ModelCheckpoint::Gguf(multi), &default_args) {
             Ok(_) => return Err("Qwen35Loader unexpectedly accepted multi-shard GGUF".into()),
@@ -3636,6 +3754,7 @@ pub(crate) mod tests {
                 accel_qsa: true,
                 mmap_release_after_use: false,
                 expert_store: None,
+                allocator: None,
             },
         ) {
             Ok(_) => return Err("synthetic loader unexpectedly returned Ok".into()),

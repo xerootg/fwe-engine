@@ -28,6 +28,7 @@ compile_error!(
 
 pub mod aligned;
 pub mod bank;
+pub mod elastic_vm;
 pub mod error;
 pub mod file;
 pub mod nvme_p2p;

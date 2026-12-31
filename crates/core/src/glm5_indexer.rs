@@ -39,6 +39,7 @@
 
 use core::fmt;
 
+use crate::elastic::{ElasticAllocError, ElasticAllocator as _, ElasticSlice};
 use crate::ggml_dot::DotMatrix;
 use crate::ggml_ops::{F32_DOT_STEP, OpError, norm, soft_max_f32, vec_dot_f32};
 use crate::quant::{QuantError, f16_to_f32, f32_to_f16};
@@ -63,6 +64,8 @@ pub enum IndexerError {
     Quant(QuantError),
     /// A ggml op refused its input.
     Op(OpError),
+    /// Elastic backing allocation, commit, or shrink failed.
+    Elastic(ElasticAllocError),
 }
 
 impl From<QuantError> for IndexerError {
@@ -74,6 +77,12 @@ impl From<QuantError> for IndexerError {
 impl From<OpError> for IndexerError {
     fn from(e: OpError) -> Self {
         Self::Op(e)
+    }
+}
+
+impl From<ElasticAllocError> for IndexerError {
+    fn from(e: ElasticAllocError) -> Self {
+        Self::Elastic(e)
     }
 }
 
@@ -93,6 +102,7 @@ impl fmt::Display for IndexerError {
             ),
             Self::Quant(e) => write!(f, "indexer weight: {e}"),
             Self::Op(e) => write!(f, "indexer op: {e}"),
+            Self::Elastic(e) => write!(f, "indexer storage: {e}"),
         }
     }
 }
@@ -432,7 +442,7 @@ impl IndexerSpec {
         check_len("scores", out, visible)?;
         for (o, pooled) in out
             .iter_mut()
-            .zip(cache.pooled.chunks_exact(d).take(visible))
+            .zip(cache.pooled.as_slice().chunks_exact(d).take(visible))
         {
             for (k, &h) in key_scratch.iter_mut().zip(pooled) {
                 *k = f16_to_f32(h);
@@ -579,41 +589,57 @@ impl IndexerSpec {
 
 /// One sequence's indexer cache for one layer: the pooled key of every closed pool and the key
 /// and gate rows of the open pool's members, all F16 as in the fork's indexer cache at its
-/// default type. Cloning it is a snapshot.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// default type.
+///
+/// The closed-pool keys live on elastic backing: an allocator decides whether the whole
+/// reserved span is committed up front (the eager default) or committed per closed pool
+/// through [`Self::reserve_tokens`]. The open pool is tiny (bounded by one pool's rows)
+/// and stays a plain `Vec`.
+#[derive(Debug)]
 pub struct KpoolIndexerCache {
     head_dim: usize,
     pool: usize,
     /// `[members][key | gate]` of the open pool, fewer than `pool` rows.
     open: Vec<u16>,
-    /// `[pools][head_dim]`.
-    pooled: Vec<u16>,
+    /// `[pools][head_dim]` committed closed-pool keys.
+    pooled: Box<dyn ElasticSlice<u16>>,
+    /// Closed pools whose keys are written in `pooled`.
+    closed_pools: usize,
 }
 
 impl KpoolIndexerCache {
-    /// An empty cache for `spec`'s shape.
-    #[must_use]
-    pub fn new(spec: &IndexerSpec) -> Self {
-        Self {
+    /// An empty cache for `spec`'s shape whose closed-pool storage grows as pools close
+    /// (the elastic heap commits only what is used). Pre-size with [`Self::with_capacity`]
+    /// (or [`Self::with_allocator`]) on hot paths instead.
+    pub fn new(spec: &IndexerSpec) -> Result<Self, IndexerError> {
+        // An effectively unbounded closed-pool element ceiling: every commit is still
+        // byte-overflow-checked, and nothing is allocated before the first pool closes.
+        let pooled_cap = (isize::MAX as usize) / core::mem::size_of::<u16>();
+        Ok(Self {
             head_dim: spec.head_dim,
             pool: spec.pool,
             open: Vec::new(),
-            pooled: Vec::new(),
-        }
+            pooled: crate::elastic::ElasticHeapAllocator
+                .alloc_u16(pooled_cap, 0)
+                .map_err(|_| IndexerError::InvalidSpec("indexer pooled allocation failed"))?,
+            closed_pools: 0,
+        })
     }
 
     /// Pre-allocates `open` and `pooled` buffers for up to `max_tokens` tokens so [`Self::push_with_scratch`]
     /// and [`Self::restore_raw`] never reallocate on the hot path.
     pub fn with_capacity(spec: &IndexerSpec, max_tokens: usize) -> Result<Self, IndexerError> {
-        let open_cap = spec
-            .pool
-            .checked_mul(2)
-            .and_then(|n| n.checked_mul(spec.head_dim))
-            .filter(|&n| {
-                n.checked_mul(core::mem::size_of::<u16>())
-                    .is_some_and(|b| isize::try_from(b).is_ok())
-            })
-            .ok_or(IndexerError::InvalidSpec("indexer open capacity overflows"))?;
+        Self::with_allocator(spec, max_tokens, &crate::elastic::EagerHeapAllocator)
+    }
+
+    /// Pre-allocates the indexer storage over `allocator`'s backing for up to `max_tokens`
+    /// tokens: the whole closed-pool span is reserved, the allocator decides how much is
+    /// committed now.
+    pub fn with_allocator(
+        spec: &IndexerSpec,
+        max_tokens: usize,
+        allocator: &dyn crate::elastic::ElasticAllocator,
+    ) -> Result<Self, IndexerError> {
         let max_pools = max_tokens / spec.pool;
         let pooled_cap = max_pools
             .checked_mul(spec.head_dim)
@@ -624,27 +650,83 @@ impl KpoolIndexerCache {
             .ok_or(IndexerError::InvalidSpec(
                 "indexer pooled capacity overflows",
             ))?;
+        Self::with_pooled_cap(spec, pooled_cap, allocator)
+    }
+
+    fn with_pooled_cap(
+        spec: &IndexerSpec,
+        pooled_cap: usize,
+        allocator: &dyn crate::elastic::ElasticAllocator,
+    ) -> Result<Self, IndexerError> {
+        let open_cap = spec
+            .pool
+            .checked_mul(2)
+            .and_then(|n| n.checked_mul(spec.head_dim))
+            .filter(|&n| {
+                n.checked_mul(core::mem::size_of::<u16>())
+                    .is_some_and(|b| isize::try_from(b).is_ok())
+            })
+            .ok_or(IndexerError::InvalidSpec("indexer open capacity overflows"))?;
         Ok(Self {
             head_dim: spec.head_dim,
             pool: spec.pool,
             open: Vec::with_capacity(open_cap),
-            pooled: Vec::with_capacity(pooled_cap),
+            pooled: allocator
+                .alloc_u16(pooled_cap, 0)
+                .map_err(IndexerError::Elastic)?,
+            closed_pools: 0,
         })
     }
 
-    /// Clears all open and pooled entries while preserving pre-allocated buffer capacity.
+    /// Commits closed-pool storage for at least `target_tokens` tokens (one extra pool of
+    /// headroom is never reserved; only closed pools consume pooled storage).
+    pub fn reserve_tokens(&mut self, target_tokens: usize) -> Result<(), IndexerError> {
+        let pools = target_tokens / self.pool;
+        self.pooled
+            .commit_to(pools.saturating_mul(self.head_dim))
+            .map_err(IndexerError::Elastic)
+    }
+
+    /// Releases closed-pool storage past `keep_tokens`, never discarding the cache's
+    /// active tokens.
+    pub fn shrink_tokens(&mut self, keep_tokens: usize) -> Result<(), IndexerError> {
+        let keep_pools = (keep_tokens.max(self.tokens()) / self.pool).max(self.closed_pools);
+        self.pooled
+            .shrink_to(keep_pools.saturating_mul(self.head_dim))
+            .map_err(IndexerError::Elastic)
+    }
+
+    /// Bytes physically backing the closed-pool keys and the open pool right now.
+    #[must_use]
+    pub fn committed_bytes(&self) -> usize {
+        self.pooled
+            .committed_bytes()
+            .saturating_add(self.open.len() * core::mem::size_of::<u16>())
+    }
+
+    /// Exact per-token byte cost of the closed-pool storage (`2 bytes * head_dim / pool`
+    /// for the pooled keys; the open pool is bounded by one pool's rows and contributes a
+    /// constant).
+    #[must_use]
+    pub const fn bytes_per_token(&self) -> usize {
+        // `head_dim * 2 / pool` rounded up: the pooled keys are the only per-token storage.
+        (self.head_dim * 2).div_ceil(self.pool)
+    }
+
+    /// Clears all open and pooled entries while preserving the reserved capacity (a
+    /// zero-length shrink always succeeds).
     pub fn reset(&mut self) {
         self.open.clear();
-        self.pooled.clear();
+        self.closed_pools = 0;
+        let _ = self.pooled.shrink_to(0);
     }
 
     /// Total heap bytes reserved by `open` and `pooled`.
     #[must_use]
     pub fn allocated_bytes(&self) -> usize {
-        self.open
-            .capacity()
-            .saturating_add(self.pooled.capacity())
-            .saturating_mul(core::mem::size_of::<u16>())
+        self.pooled
+            .reserved_bytes()
+            .saturating_add(self.open.capacity() * core::mem::size_of::<u16>())
     }
 
     /// Raw F16 `[open_len][key | gate]` slice of the currently open pool (`< pool` rows).
@@ -656,7 +738,7 @@ impl KpoolIndexerCache {
     /// Raw F16 `[pools][head_dim]` slice of closed pool keys.
     #[must_use]
     pub fn pooled_raw(&self) -> &[u16] {
-        &self.pooled
+        &self.pooled.as_slice()[..self.closed_pools * self.head_dim]
     }
 
     /// Restores `open` and `pooled` from snapshot slices, validating exact row geometry.
@@ -686,10 +768,14 @@ impl KpoolIndexerCache {
             .ok_or(IndexerError::InvalidSpec(
                 "indexer snapshot token count overflows",
             ))?;
+        // Auto-commit: the restored closed-pool span's backing exists before the copy.
+        self.pooled
+            .commit_to(pooled.len())
+            .map_err(IndexerError::Elastic)?;
         self.open.clear();
         self.open.extend_from_slice(open);
-        self.pooled.clear();
-        self.pooled.extend_from_slice(pooled);
+        self.pooled.as_mut_slice()[..pooled.len()].copy_from_slice(pooled);
+        self.closed_pools = new_pools;
         Ok(())
     }
 
@@ -713,7 +799,10 @@ impl KpoolIndexerCache {
                 "invalid open-pool row slice in indexer rewind",
             ));
         }
-        self.pooled.truncate(keep_pools * self.head_dim);
+        self.pooled
+            .shrink_to(keep_pools * self.head_dim)
+            .map_err(IndexerError::Elastic)?;
+        self.closed_pools = keep_pools;
         self.open.clear();
         self.open.extend_from_slice(open);
         Ok(())
@@ -732,7 +821,7 @@ impl KpoolIndexerCache {
     /// Closed pools.
     #[must_use]
     pub fn pools(&self) -> usize {
-        self.pooled.len() / self.head_dim
+        self.closed_pools
     }
 
     /// Members of the open pool.
@@ -752,7 +841,8 @@ impl KpoolIndexerCache {
     /// Pool `g`'s key, F16, if pool `g` is closed.
     #[must_use]
     pub fn pooled_key(&self, g: usize) -> Option<&[u16]> {
-        (g < self.pools()).then(|| &self.pooled[g * self.head_dim..(g + 1) * self.head_dim])
+        let pooled = self.pooled.as_slice();
+        (g < self.pools()).then(|| &pooled[g * self.head_dim..(g + 1) * self.head_dim])
     }
 
     /// Zero-allocation variant of [`Self::push`] using caller-owned `logits_probs_scratch`
@@ -803,9 +893,19 @@ impl KpoolIndexerCache {
             }
             *out = acc as f32;
         }
-        for &v in pooled.iter() {
-            self.pooled.push(f32_to_f16(v));
+        // Auto-commit: the closing pool's storage exists before its key is written.
+        let base = self.closed_pools * self.head_dim;
+        self.pooled
+            .commit_to(base + self.head_dim)
+            .map_err(IndexerError::Elastic)?;
+        let pooled_store = self.pooled.as_mut_slice();
+        for (dst, &v) in pooled_store[base..base + self.head_dim]
+            .iter_mut()
+            .zip(pooled.iter())
+        {
+            *dst = f32_to_f16(v);
         }
+        self.closed_pools += 1;
         self.open.clear();
         Ok(true)
     }
@@ -835,6 +935,7 @@ impl KpoolIndexerCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::elastic::ElasticHeapAllocator;
 
     type R = Result<(), IndexerError>;
 
@@ -859,7 +960,7 @@ mod tests {
 
     /// A cache holding `tokens` tokens with zero keys and gates.
     fn cache(spec: &IndexerSpec, tokens: usize) -> Result<KpoolIndexerCache, IndexerError> {
-        let mut c = KpoolIndexerCache::new(spec);
+        let mut c = KpoolIndexerCache::new(spec)?;
         let zero = vec![0.0; spec.head_dim()];
         let ape = vec![0.0; spec.pool() * spec.head_dim()];
         let w = weights(&ape);
@@ -869,6 +970,45 @@ mod tests {
             assert_eq!(closed, (t + 1) % spec.pool() == 0);
         }
         Ok(c)
+    }
+
+    #[test]
+    fn elastic_pooled_backing_matches_eager_across_pool_boundaries() -> R {
+        let s = spec()?;
+        let ape = vec![0.0; s.pool() * s.head_dim()];
+        let w = weights(&ape);
+        let zero = vec![0.0; s.head_dim()];
+        let mut pooled = vec![0.0; s.head_dim()];
+
+        let mut eager = KpoolIndexerCache::with_capacity(&s, 24)?;
+        let mut elastic = KpoolIndexerCache::with_allocator(&s, 24, &ElasticHeapAllocator)?;
+        assert_eq!(elastic.committed_bytes(), 0);
+        assert_eq!(elastic.allocated_bytes(), eager.allocated_bytes());
+
+        // Every `N mod pool` boundary: pushes stay bit-identical as pools close.
+        for t in 0..19 {
+            for c in [&mut eager, &mut elastic] {
+                let closed = c.push(&s, &w, &zero, &zero, &mut pooled)?;
+                assert_eq!(closed, (t + 1) % s.pool() == 0);
+            }
+            assert_eq!(eager.pools(), elastic.pools());
+            assert_eq!(eager.open_raw(), elastic.open_raw());
+            assert_eq!(eager.pooled_raw(), elastic.pooled_raw());
+            assert_eq!(eager.tokens(), elastic.tokens());
+        }
+
+        // Rewind to 8 tokens, shrink the released pools, and re-grow: the re-committed
+        // pools observe clean zeroes and the cache stays identical to the eager one.
+        elastic.rewind_to(&s, 2, &[])?;
+        elastic.shrink_tokens(8)?;
+        elastic.reserve_tokens(19)?;
+        for t in 8..19 {
+            let closed = elastic.push(&s, &w, &zero, &zero, &mut pooled)?;
+            assert_eq!(closed, (t + 1) % s.pool() == 0);
+        }
+        assert_eq!(eager.pooled_raw(), elastic.pooled_raw());
+        assert_eq!(eager.open_raw(), elastic.open_raw());
+        Ok(())
     }
 
     #[test]
@@ -983,7 +1123,7 @@ mod tests {
     #[test]
     fn scores_sum_the_heads_rectified_dots_as_fused_multiply_adds() -> R {
         let s = spec()?;
-        let mut c = KpoolIndexerCache::new(&s);
+        let mut c = KpoolIndexerCache::new(&s)?;
         let ape = vec![0.0; 4 * 16];
         let w = weights(&ape);
         let gate = vec![0.0; 16];
@@ -1015,7 +1155,7 @@ mod tests {
     fn a_cache_of_another_shape_is_refused() -> R {
         let s = spec()?;
         let other = IndexerSpec::new(2, 32, 4, 8, 1e-6)?;
-        let c = KpoolIndexerCache::new(&other);
+        let c = KpoolIndexerCache::new(&other)?;
         assert!(s.select(&c, 0, &[]).is_err());
         Ok(())
     }
@@ -1038,7 +1178,7 @@ mod tests {
                 history.push(raw[raw.len() - 32..].to_vec());
             } else {
                 // Reconstruct 4th row via a 1-row scratch cache for history test.
-                let mut one = KpoolIndexerCache::new(&s);
+                let mut one = KpoolIndexerCache::new(&s)?;
                 one.push(&s, &w, &key, &gate, &mut pooled)?;
                 history.push(one.open_raw().to_vec());
             }
@@ -1073,12 +1213,52 @@ mod tests {
         assert!(KpoolIndexerCache::with_capacity(&s, usize::MAX).is_err());
         let huge_pool_spec =
             IndexerSpec::new(1, 16, 100_000_000_000_000, 100_000_000_000_000, 1e-6)?;
-        let mut huge_c = KpoolIndexerCache::new(&huge_pool_spec);
+        let mut huge_c = KpoolIndexerCache::new(&huge_pool_spec)?;
         let overflow_pooled = vec![0_u16; 200_000 * 16];
         assert!(
             huge_c
                 .restore_raw(&huge_pool_spec, &[], &overflow_pooled)
                 .is_err()
+        );
+
+        // Shrinking an elastic `KpoolIndexerCache` below `tokens()` clamps to the closed
+        // pool count so `pooled_raw()` and subsequent scoring never index past committed
+        // backing, and `ElasticAllocError::CommitFailed` preserves its OS error detail.
+        let mut elastic_c =
+            KpoolIndexerCache::with_allocator(&s, 24, &crate::elastic::ElasticHeapAllocator)?;
+        let saved_open = vec![1_u16; 2 * 2 * s.head_dim()];
+        let saved_pooled = vec![2_u16; 2 * s.head_dim()];
+        elastic_c.restore_raw(&s, &saved_open, &saved_pooled)?;
+        assert_eq!(elastic_c.tokens(), 10);
+        assert_eq!(elastic_c.pools(), 2);
+        let active_committed = elastic_c.committed_bytes();
+        elastic_c.reserve_tokens(24)?;
+        assert!(elastic_c.committed_bytes() > active_committed);
+        elastic_c.shrink_tokens(0)?;
+        assert_eq!(
+            elastic_c.committed_bytes(),
+            active_committed,
+            "shrink_tokens(0) must clamp to closed_pools instead of truncating live pools"
+        );
+        assert_eq!(elastic_c.pooled_raw(), saved_pooled.as_slice());
+
+        let err = elastic_c
+            .reserve_tokens(28)
+            .err()
+            .ok_or(IndexerError::InvalidSpec("expected capacity refusal"))?;
+        assert!(
+            matches!(
+                err,
+                IndexerError::Elastic(ElasticAllocError::OutOfRange { .. })
+            ),
+            "elastic errors must surface as IndexerError::Elastic: {err}"
+        );
+        let commit_err = IndexerError::from(ElasticAllocError::CommitFailed(
+            "os-enomem-detail".to_owned(),
+        ));
+        assert!(
+            commit_err.to_string().contains("os-enomem-detail"),
+            "OS commit error detail must be preserved: {commit_err}"
         );
         Ok(())
     }

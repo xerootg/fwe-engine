@@ -1410,6 +1410,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             accel_qsa: !no_cuda_qsa,
             mmap_release_after_use,
             expert_store: expert_store_options.as_ref(),
+            allocator: None,
         },
     )?;
     let load_secs = t_load.elapsed().as_secs_f64();

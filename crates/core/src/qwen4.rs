@@ -15,6 +15,7 @@ use core::num::NonZeroUsize;
 use crate::config::{
     AttentionSpec, ConfigError, LayerKind, LinearAttentionSpec, MtpSpec, RopeSpec,
 };
+use crate::elastic::{EagerHeapAllocator, ElasticAllocError, ElasticAllocator, ElasticSlice};
 use crate::ops::{
     MathError, RmsNormConvention, grouped_rms_norm_with_convention, rms_norm_with_convention,
     sigmoid, silu,
@@ -1248,18 +1249,24 @@ pub fn ple_gate_conv_and_inject(
 }
 
 /// Heap-allocated QSA Indexer key cache (raw per-token keys + compressed block-pooled keys).
-#[derive(Debug, Clone)]
+///
+/// The raw keys, pooled block keys, and block positions live on elastic backing: an
+/// allocator decides whether the whole `max_seq_len` span is committed up front (the
+/// eager default) or committed per token through [`Self::reserve_tokens`]. Newly
+/// committed elements read as zero, which is what the pool accumulation and the
+/// `MropePosition::text(0)` default require.
+#[derive(Debug)]
 pub struct QsaIndexerCache {
     spec: QsaIndexerSpec,
     max_seq_len: usize,
     seq_len: usize,
     pooled_blocks: usize,
     /// Raw un-normed, un-rotated keys `[max_seq_len * head_dim]`.
-    raw_k: Box<[f32]>,
+    raw_k: Box<dyn ElasticSlice<f32>>,
     /// Compressed, RMSNorm'd, IMRoPE'd block keys `[max_seq_len / compress_ratio * head_dim]`.
-    pooled_k: Box<[f32]>,
+    pooled_k: Box<dyn ElasticSlice<f32>>,
     /// M-RoPE position of the first token (`r*g`) in each started block `[max_seq_len.div_ceil(compress_ratio)]`.
-    block_first_pos: Box<[MropePosition]>,
+    block_first_pos: Box<dyn ElasticSlice<MropePosition>>,
     /// Reusable head scratch for block mean + norm + RoPE (zero hot-path allocs).
     mean_scratch: Box<[f32]>,
     pooled_scratch: Box<[f32]>,
@@ -1268,6 +1275,17 @@ pub struct QsaIndexerCache {
 impl QsaIndexerCache {
     /// Allocates QSA indexer storage on the heap for up to `max_seq_len` tokens.
     pub fn new_boxed(spec: QsaIndexerSpec, max_seq_len: usize) -> Result<Box<Self>, Qwen4Error> {
+        Self::new_boxed_with_allocator(spec, max_seq_len, &EagerHeapAllocator)
+    }
+
+    /// Allocates the QSA indexer storage over `allocator`'s backing for up to
+    /// `max_seq_len` tokens: the whole span is reserved, the allocator decides how much
+    /// is committed now.
+    pub fn new_boxed_with_allocator(
+        spec: QsaIndexerSpec,
+        max_seq_len: usize,
+        allocator: &dyn ElasticAllocator,
+    ) -> Result<Box<Self>, Qwen4Error> {
         if max_seq_len == 0 {
             return Err(Qwen4Error::ZeroDimension("max_seq_len"));
         }
@@ -1280,17 +1298,91 @@ impl QsaIndexerCache {
         let pooled_elems = max_blocks
             .checked_mul(head_dim)
             .ok_or(Qwen4Error::CapacityOverflow)?;
+        let alloc = |err: ElasticAllocError| match err {
+            ElasticAllocError::CapacityOverflow => Qwen4Error::CapacityOverflow,
+            other => Qwen4Error::Elastic(other),
+        };
         Ok(Box::new(Self {
             spec,
             max_seq_len,
             seq_len: 0,
             pooled_blocks: 0,
-            raw_k: vec![0.0_f32; raw_elems].into_boxed_slice(),
-            pooled_k: vec![0.0_f32; pooled_elems].into_boxed_slice(),
-            block_first_pos: vec![MropePosition::text(0); max_started_blocks].into_boxed_slice(),
+            raw_k: allocator.alloc_f32(raw_elems, 0).map_err(alloc)?,
+            pooled_k: allocator.alloc_f32(pooled_elems, 0).map_err(alloc)?,
+            block_first_pos: allocator
+                .alloc_mrope(max_started_blocks, 0)
+                .map_err(alloc)?,
             mean_scratch: vec![0.0_f32; head_dim].into_boxed_slice(),
             pooled_scratch: vec![0.0_f32; head_dim].into_boxed_slice(),
         }))
+    }
+
+    /// Commits raw-key, pooled-key, and block-position storage for at least
+    /// `target_tokens` tokens (the pooled span follows the completed blocks of the same
+    /// count, plus the started block's position).
+    pub fn reserve_tokens(&mut self, target_tokens: usize) -> Result<(), Qwen4Error> {
+        if target_tokens > self.max_seq_len {
+            return Err(Qwen4Error::IndexerCacheFull {
+                max_seq_len: self.max_seq_len,
+            });
+        }
+        let head_dim = self.spec.head_dim();
+        let r = self.spec.compress_ratio();
+        let raw_elems = target_tokens
+            .checked_mul(head_dim)
+            .ok_or(Qwen4Error::CapacityOverflow)?;
+        let pooled_elems = (target_tokens / r)
+            .checked_mul(head_dim)
+            .ok_or(Qwen4Error::CapacityOverflow)?;
+        let pos_elems = target_tokens.div_ceil(r);
+        self.raw_k
+            .commit_to(raw_elems)
+            .map_err(Qwen4Error::Elastic)?;
+        self.pooled_k
+            .commit_to(pooled_elems)
+            .map_err(Qwen4Error::Elastic)?;
+        self.block_first_pos
+            .commit_to(pos_elems)
+            .map_err(Qwen4Error::Elastic)?;
+        Ok(())
+    }
+
+    /// Releases storage past `keep_tokens`, never discarding the cache's active tokens.
+    pub fn shrink_tokens(&mut self, keep_tokens: usize) -> Result<(), Qwen4Error> {
+        let keep = keep_tokens.max(self.seq_len).min(self.max_seq_len);
+        let head_dim = self.spec.head_dim();
+        let r = self.spec.compress_ratio();
+        self.raw_k
+            .shrink_to(keep.saturating_mul(head_dim))
+            .map_err(Qwen4Error::Elastic)?;
+        self.pooled_k
+            .shrink_to((keep / r).saturating_mul(head_dim))
+            .map_err(Qwen4Error::Elastic)?;
+        self.block_first_pos
+            .shrink_to(keep.div_ceil(r))
+            .map_err(Qwen4Error::Elastic)?;
+        Ok(())
+    }
+
+    /// Bytes physically backing the raw keys, pooled keys, and block positions right now.
+    #[must_use]
+    pub fn committed_bytes(&self) -> usize {
+        self.raw_k
+            .committed_bytes()
+            .saturating_add(self.pooled_k.committed_bytes())
+            .saturating_add(self.block_first_pos.committed_bytes())
+    }
+
+    /// Exact per-token byte cost of the raw keys, pooled keys, and block positions
+    /// (`raw_k + pooled_k / r + one position per started block`).
+    #[must_use]
+    pub fn bytes_per_token(spec: QsaIndexerSpec) -> usize {
+        let head_dim = spec.head_dim();
+        let r = spec.compress_ratio();
+        let raw = head_dim.saturating_mul(core::mem::size_of::<f32>());
+        let pooled = raw.div_ceil(r);
+        let positions = core::mem::size_of::<MropePosition>().div_ceil(r);
+        raw.saturating_add(pooled).saturating_add(positions)
     }
 
     #[must_use]
@@ -1313,12 +1405,14 @@ impl QsaIndexerCache {
         self.pooled_blocks
     }
 
-    /// Total heap bytes backing raw keys, pooled block keys, block positions, and scratch slices.
+    /// Total heap bytes reserved by raw keys, pooled block keys, block positions, and
+    /// scratch slices.
     #[must_use]
     pub fn allocated_bytes(&self) -> usize {
-        core::mem::size_of_val(&*self.raw_k)
-            .saturating_add(core::mem::size_of_val(&*self.pooled_k))
-            .saturating_add(core::mem::size_of_val(&*self.block_first_pos))
+        self.raw_k
+            .reserved_bytes()
+            .saturating_add(self.pooled_k.reserved_bytes())
+            .saturating_add(self.block_first_pos.reserved_bytes())
             .saturating_add(core::mem::size_of_val(&*self.mean_scratch))
             .saturating_add(core::mem::size_of_val(&*self.pooled_scratch))
     }
@@ -1326,13 +1420,13 @@ impl QsaIndexerCache {
     /// Returns the flat `[pooled_blocks * head_dim]` slice of completed pooled indexer keys.
     #[must_use]
     pub fn pooled_k_slice(&self) -> &[f32] {
-        &self.pooled_k[..self.pooled_blocks * self.spec.head_dim()]
+        &self.pooled_k.as_slice()[..self.pooled_blocks * self.spec.head_dim()]
     }
 
     /// The `[seq_len * head_dim]` slice of raw per-token indexer keys written so far.
     #[must_use]
     pub fn raw_k_active(&self) -> &[f32] {
-        &self.raw_k[..self.seq_len * self.spec.head_dim()]
+        &self.raw_k.as_slice()[..self.seq_len * self.spec.head_dim()]
     }
 
     /// The first-token M-RoPE position of every block started so far: the `seq_len /
@@ -1344,7 +1438,7 @@ impl QsaIndexerCache {
     /// completed ones.
     #[must_use]
     pub fn block_first_pos_active(&self) -> &[MropePosition] {
-        &self.block_first_pos[..self.seq_len.div_ceil(self.spec.compress_ratio())]
+        &self.block_first_pos.as_slice()[..self.seq_len.div_ceil(self.spec.compress_ratio())]
     }
 
     /// Restores raw keys, pooled block keys, and block first-positions from streamed state,
@@ -1398,9 +1492,11 @@ impl QsaIndexerCache {
         if !raw_k.iter().all(|v| v.is_finite()) || !pooled_k.iter().all(|v| v.is_finite()) {
             return Err(Qwen4Error::Math(MathError::NonFiniteValue));
         }
-        self.raw_k[..expected_raw].copy_from_slice(raw_k);
-        self.pooled_k[..expected_pooled].copy_from_slice(pooled_k);
-        self.block_first_pos[..expected_pos].copy_from_slice(block_first_pos);
+        // Auto-commit: the restored spans' backing exists before any byte lands in it.
+        self.reserve_tokens(seq_len)?;
+        self.raw_k.as_mut_slice()[..expected_raw].copy_from_slice(raw_k);
+        self.pooled_k.as_mut_slice()[..expected_pooled].copy_from_slice(pooled_k);
+        self.block_first_pos.as_mut_slice()[..expected_pos].copy_from_slice(block_first_pos);
         self.seq_len = seq_len;
         self.pooled_blocks = seq_len / r;
         Ok(())
@@ -1457,6 +1553,10 @@ impl QsaIndexerCache {
             return Err(Qwen4Error::Math(MathError::NonFiniteValue));
         }
 
+        // Auto-commit: the token's raw key and its block's pooled key/position storage
+        // exist before any write touches them.
+        self.reserve_tokens(self.seq_len + 1)?;
+
         let pos_idx = self.seq_len;
         let block_idx = pos_idx / r;
         let offset_in_block = pos_idx % r;
@@ -1468,7 +1568,7 @@ impl QsaIndexerCache {
             for (d, &rk_d) in raw_k_in.iter().enumerate() {
                 let mut sum = 0.0_f64;
                 for j in 0..(r - 1) {
-                    sum += f64::from(self.raw_k[(block_start_tok + j) * head_dim + d]);
+                    sum += f64::from(self.raw_k.as_slice()[(block_start_tok + j) * head_dim + d]);
                 }
                 sum += f64::from(rk_d);
                 let mean = (sum * inv_r) as f32;
@@ -1487,20 +1587,21 @@ impl QsaIndexerCache {
             let first_pos = if offset_in_block == 0 {
                 position
             } else {
-                self.block_first_pos[block_idx]
+                self.block_first_pos.as_slice()[block_idx]
             };
             rope.apply_head_in_place(&mut self.pooled_scratch, first_pos)?;
             if !self.pooled_scratch.iter().all(|v| v.is_finite()) {
                 return Err(Qwen4Error::Math(MathError::NonFiniteValue));
             }
-            self.pooled_k[block_idx * head_dim..(block_idx + 1) * head_dim]
+            self.pooled_k.as_mut_slice()[block_idx * head_dim..(block_idx + 1) * head_dim]
                 .copy_from_slice(&self.pooled_scratch);
             self.pooled_blocks = block_idx + 1;
         } else if offset_in_block == 0 {
-            self.block_first_pos[block_idx] = position;
+            self.block_first_pos.as_mut_slice()[block_idx] = position;
         }
 
-        self.raw_k[pos_idx * head_dim..(pos_idx + 1) * head_dim].copy_from_slice(raw_k_in);
+        self.raw_k.as_mut_slice()[pos_idx * head_dim..(pos_idx + 1) * head_dim]
+            .copy_from_slice(raw_k_in);
         self.seq_len = pos_idx + 1;
         Ok(())
     }
@@ -1603,7 +1704,7 @@ impl QsaIndexerCache {
         let scores = &mut block_scores_scratch[..g_vis];
         score_qsa_indexer_blocks_reference(
             self.spec,
-            &self.pooled_k[..g_vis * head_dim],
+            &self.pooled_k.as_slice()[..g_vis * head_dim],
             g_vis,
             q_idx,
             scores,
@@ -1983,6 +2084,8 @@ fn router_cmp(logit_a: f32, idx_a: usize, logit_b: f32, idx_b: usize) -> Orderin
 pub enum Qwen4Error {
     ZeroDimension(&'static str),
     CapacityOverflow,
+    /// An elastic backing allocator refused an allocation, commit, or shrink.
+    Elastic(ElasticAllocError),
     InvalidHyperConnectionCount(usize),
     UnsupportedIndexerKvHeads(usize),
     InvalidIndexerCompression {
@@ -2049,6 +2152,7 @@ impl fmt::Display for Qwen4Error {
         match self {
             Self::ZeroDimension(name) => write!(f, "Qwen4 dimension `{name}` must be non-zero"),
             Self::CapacityOverflow => write!(f, "Qwen4 size or capacity calculation overflowed"),
+            Self::Elastic(err) => write!(f, "elastic indexer backing error: {err}"),
             Self::InvalidHyperConnectionCount(n) => {
                 write!(f, "hyper_connection count must be >= 2, got {n}")
             }
@@ -2117,6 +2221,7 @@ impl std::error::Error for Qwen4Error {}
 mod tests {
     use super::*;
     use crate::attention::{KvCacheView, gqa_decode_step, sparse_gqa_decode_step};
+    use crate::elastic::ElasticHeapAllocator;
     use crate::gdn::{GdnDecayConvention, GdnHeadMapping, GdnLayerState};
     use crate::ops::{GdnOutputGateAct, grouped_rms_norm};
 
@@ -2295,6 +2400,74 @@ mod tests {
                 ),
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn qsa_indexer_elastic_backing_matches_eager_bit_for_bit() -> Result<(), Qwen4Error> {
+        let idx_spec = QsaIndexerSpec::new(4, 1, 16, 4, 8)?;
+        let rope_spec = RopeSpec::new(10_000.0, 8, 16, true, [2, 1, 1])?;
+        let rope = RopeTable::from_spec(rope_spec);
+        let k_norm_w = [1.0_f32; 16];
+
+        let mut eager = QsaIndexerCache::new_boxed(idx_spec, 40)?;
+        let mut elastic =
+            QsaIndexerCache::new_boxed_with_allocator(idx_spec, 40, &ElasticHeapAllocator)?;
+        // An elastic cache starts with nothing committed.
+        assert_eq!(elastic.committed_bytes(), 0);
+        assert_eq!(
+            elastic.allocated_bytes(),
+            eager.allocated_bytes(),
+            "reserved spans match"
+        );
+
+        // Growth across block/pool boundaries for every `N mod 4`: append tokens one at a
+        // time, checking the committed spans grow and the outputs stay bit-identical.
+        for t in 0..19_usize {
+            let mut raw_k = [0.0_f32; 16];
+            raw_k[t % 16] = (t as f32) + 1.0;
+            raw_k[8] = ((t * 7) % 13) as f32 - 6.0;
+            for cache in [&mut eager, &mut elastic] {
+                cache.append_raw_k_and_pool(
+                    &raw_k,
+                    &k_norm_w,
+                    RmsNormConvention::Effective,
+                    1e-6,
+                    &rope,
+                    MropePosition::text(t as u32),
+                )?;
+            }
+            assert_eq!(eager.seq_len(), elastic.seq_len());
+            assert_eq!(eager.pooled_blocks(), elastic.pooled_blocks());
+            assert_eq!(eager.raw_k_active(), elastic.raw_k_active());
+            assert_eq!(eager.pooled_k_slice(), elastic.pooled_k_slice());
+            assert_eq!(
+                eager.block_first_pos_active(),
+                elastic.block_first_pos_active()
+            );
+            assert!(elastic.committed_bytes() > 0);
+        }
+
+        // Shrink (with the matching cursor rewind) releases backing and re-grow observes
+        // clean zeroes; outputs stay identical.
+        elastic.shrink_tokens(8)?;
+        elastic.truncate_to(8)?;
+        elastic.reserve_tokens(19)?;
+        for t in 8..19_usize {
+            let mut raw_k = [0.0_f32; 16];
+            raw_k[t % 16] = (t as f32) + 1.0;
+            raw_k[8] = ((t * 7) % 13) as f32 - 6.0;
+            elastic.append_raw_k_and_pool(
+                &raw_k,
+                &k_norm_w,
+                RmsNormConvention::Effective,
+                1e-6,
+                &rope,
+                MropePosition::text(t as u32),
+            )?;
+        }
+        assert_eq!(eager.raw_k_active(), elastic.raw_k_active());
+        assert_eq!(eager.pooled_k_slice(), elastic.pooled_k_slice());
         Ok(())
     }
 
@@ -2621,6 +2794,36 @@ mod tests {
             direct_large.pooled_k_slice(),
             "block 1 completed after cross-capacity restore must pool with token 4's position"
         );
+
+        // Shrinking an elastic QSA indexer below `seq_len` clamps to the active cursor so
+        // live raw keys, pooled blocks, and block positions are never discarded.
+        let mut elastic_idx =
+            QsaIndexerCache::new_boxed_with_allocator(idx_spec, 12, &ElasticHeapAllocator)?;
+        elastic_idx.restore_raw(
+            restored_large.seq_len(),
+            restored_large.raw_k_active(),
+            restored_large.pooled_k_slice(),
+            restored_large.block_first_pos_active(),
+        )?;
+        let active_bytes = elastic_idx.committed_bytes();
+        elastic_idx.reserve_tokens(12)?;
+        assert!(elastic_idx.committed_bytes() > active_bytes);
+        elastic_idx.shrink_tokens(0)?;
+        assert_eq!(
+            elastic_idx.committed_bytes(),
+            active_bytes,
+            "shrink_tokens(0) must clamp to seq_len instead of unmapping live indexer rows"
+        );
+        assert_eq!(elastic_idx.pooled_k_slice(), direct_large.pooled_k_slice());
+        elastic_idx.append_raw_k_and_pool(
+            &[0.25_f32; 8],
+            &norm_w,
+            RmsNormConvention::Effective,
+            1e-6,
+            &rope,
+            MropePosition::text(40),
+        )?;
+        assert_eq!(elastic_idx.seq_len(), 9);
         Ok(())
     }
 }

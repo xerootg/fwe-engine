@@ -1642,6 +1642,24 @@ fn execute_completion_http(
                 );
                 return;
             }
+            StreamEvent::Unavailable(msg) => {
+                // The elastic KV policy refused the request: `503` before any stream
+                // byte, an in-stream error event once the stream has started.
+                if !stream_headers_sent {
+                    let _ = write_json_response(
+                        stream,
+                        503,
+                        "Service Unavailable",
+                        &json!({"error": {"code": 503, "message": msg, "type": "unavailable_error"}}),
+                    );
+                } else {
+                    let _ = write_sse_json(
+                        stream,
+                        &json!({"error": {"code": 503, "message": msg, "type": "unavailable_error"}}),
+                    );
+                }
+                return;
+            }
             StreamEvent::Finished(res) => {
                 final_outcome = Some(res);
                 break;
@@ -1926,6 +1944,7 @@ pub(super) fn enqueue_inference_job(
         request: GenerationRequest {
             prompt_tokens: spec.prompt_tokens,
             max_tokens: spec.max_tokens,
+            requested_max_tokens: spec.requested_max_tokens,
             sampling: spec.sampling,
             splitter: spec.splitter,
             grammar: spec.grammar,

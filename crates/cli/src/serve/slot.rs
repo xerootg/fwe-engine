@@ -16,6 +16,7 @@ use fwe_runtime::speculate::draft_ngram_from_history;
 use serde::Serialize;
 
 use super::checkpoint::{SeqCheckpointEntry, SeqCheckpointRing};
+use super::elastic_kv::{self, ElasticKvState, GrowthCheck};
 use super::metrics::MetricsState;
 use super::prompt_cache::{
     PromptCache, PromptCacheEntry, PromptCacheLimit, TwoTierChoice, claim_best_two_tier,
@@ -66,6 +67,9 @@ pub(super) struct GenerationOutcome {
 pub(super) struct GenerationRequest {
     pub(super) prompt_tokens: Vec<u32>,
     pub(super) max_tokens: usize,
+    /// The client's explicit token cap (`None` = the server default filled `max_tokens`);
+    /// the elastic floor policy reserves the declared generation up front.
+    pub(super) requested_max_tokens: Option<usize>,
     pub(super) sampling: SamplingParams,
     pub(super) splitter: StreamContentSplitter,
     /// The request's compiled GBNF grammar; `None` samples freely.
@@ -182,6 +186,8 @@ pub(super) enum AdmitError {
         prompt_tokens: usize,
         slot_n_ctx: usize,
     },
+    /// The elastic KV policy refused the admission's reservation (`503`).
+    Unavailable(String),
 }
 
 impl std::fmt::Display for AdmitError {
@@ -202,6 +208,7 @@ impl std::fmt::Display for AdmitError {
                 f,
                 "prompt token count {prompt_tokens} outside valid range 1..{slot_n_ctx}"
             ),
+            Self::Unavailable(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -417,6 +424,9 @@ pub(super) struct ModelSlot {
     /// The prompt cache's disk tier, spilling and restoring conversations through files
     /// (`None` until `--cache-disk` opens it).
     disk_cache: Option<PromptCacheDisk>,
+    /// Elastic KV scheduling state (`None` when `--elastic-kv` is off: every slot's whole
+    /// context is committed at load).
+    elastic: Option<ElasticKvState>,
     /// Widths (`ColumnPlan::len()`) of batched trunk decode forwards executed by this slot.
     #[cfg(test)]
     decode_batch_widths: Vec<usize>,
@@ -466,6 +476,7 @@ struct Conversation {
 struct Generation {
     prompt_tokens: Vec<u32>,
     max_tokens: usize,
+    requested_max_tokens: Option<usize>,
     sampling: SamplingParams,
     splitter: StreamContentSplitter,
     phase: Phase,
@@ -535,6 +546,7 @@ impl ModelSlot {
             vocab_size,
             stop_token_ids,
             &vec![settings.max_seq_len; capacity],
+            None,
         )
     }
 
@@ -548,6 +560,7 @@ impl ModelSlot {
         vocab_size: usize,
         stop_token_ids: Vec<u32>,
         slots_n_ctx: &[usize],
+        elastic: Option<ElasticKvState>,
     ) -> Result<Self, String> {
         let capacity = slots_n_ctx.len();
         if capacity == 0 {
@@ -612,9 +625,119 @@ impl ModelSlot {
             pending: MetricsState::default(),
             prompt_cache: PromptCache::new(settings.cache_ram),
             disk_cache: None,
+            elastic,
             #[cfg(test)]
             decode_batch_widths: Vec::new(),
         })
+    }
+
+    /// Runs one elastic growth decision for slot `seq` through the shared policy,
+    /// committing on the engine and recording the committed and active-reserved cells.
+    /// `Ok(0)` when elastic KV is off.
+    fn elastic_reserve(&mut self, seq: SeqId, need: usize) -> Result<usize, String> {
+        let Some(state) = self.elastic.as_mut() else {
+            return Ok(0);
+        };
+        let slot_n_ctx = self.conversations[seq].n_ctx;
+        let n_ctxs: Vec<usize> = self.conversations.iter().map(|c| c.n_ctx).collect();
+        let engine = &mut *self.engine;
+        let check = GrowthCheck {
+            policy: &state.policy,
+            mem_probe: state.mem_probe.as_ref(),
+            bytes_per_cell: state.bytes_per_cell,
+            slot_n_ctx,
+            cur_cells: state.committed_cells[seq],
+            need,
+            other_floor_deficit_bytes: state.other_floor_deficit_bytes(seq, &n_ctxs),
+        };
+        let plan = elastic_kv::check_and_commit(check, &mut |tgt| {
+            engine.reserve_conversation_kv(seq, tgt)
+        })?;
+        state.committed_cells[seq] = plan.target_cells;
+        state.active_reserved_cells[seq] =
+            state.active_reserved_cells[seq].max(plan.need.min(slot_n_ctx));
+        Ok(plan.target_cells)
+    }
+
+    /// Commits headroom for an outgrow move (`src -> dst`) directly onto `src`'s moving
+    /// `SeqState` against `dst`'s larger context ceiling BEFORE parking `dst` or swapping
+    /// conversations, so `swap_conversations(src, dst)` moves the freshly committed pages
+    /// straight into `dst` and any refusal leaves both slots untouched.
+    fn elastic_reserve_for_move(
+        &mut self,
+        src: SeqId,
+        dst: SeqId,
+        need: usize,
+    ) -> Result<usize, String> {
+        let Some(state) = self.elastic.as_mut() else {
+            return Ok(0);
+        };
+        let dst_n_ctx = self.conversations[dst].n_ctx;
+        let n_ctxs: Vec<usize> = self.conversations.iter().map(|c| c.n_ctx).collect();
+        let engine = &mut *self.engine;
+        let check = GrowthCheck {
+            policy: &state.policy,
+            mem_probe: state.mem_probe.as_ref(),
+            bytes_per_cell: state.bytes_per_cell,
+            slot_n_ctx: dst_n_ctx,
+            cur_cells: state.committed_cells[src],
+            need,
+            other_floor_deficit_bytes: state.other_floor_deficit_for_move(src, dst, &n_ctxs),
+        };
+        let plan = elastic_kv::check_and_commit(check, &mut |tgt| {
+            engine.reserve_conversation_kv(src, tgt)
+        })?;
+        state.committed_cells[src] = plan.target_cells;
+        state.active_reserved_cells[src] =
+            state.active_reserved_cells[src].max(plan.need.min(dst_n_ctx));
+        Ok(plan.target_cells)
+    }
+
+    /// Retire-time shrink lifecycle: the active reservation clears, and when the
+    /// conversation's committed cells exceed its resident need plus the hysteresis
+    /// margin, the overcommit releases.
+    fn elastic_retire_shrink(&mut self, seq: SeqId) {
+        let Some(state) = self.elastic.as_mut() else {
+            return;
+        };
+        state.active_reserved_cells[seq] = 0;
+        let keep_need = self.conversations[seq].committed_tokens.len();
+        let keep_tgt = elastic_kv::target_cells(
+            keep_need,
+            state.policy.margin,
+            self.conversations[seq].n_ctx,
+        );
+        if state.committed_cells[seq] > keep_tgt.saturating_add(state.policy.shrink) {
+            let engine = &mut *self.engine;
+            if engine.shrink_conversation_kv(seq, keep_tgt).is_ok() {
+                state.committed_cells[seq] = keep_tgt;
+            }
+        }
+    }
+
+    /// Yields slot `seq`'s memory after an elastic refusal in non-floor mode: resets the
+    /// engine conversation, shrinks its committed cells to zero, and clears the
+    /// conversation's resident tokens and checkpoints.
+    fn elastic_yield_slot(&mut self, seq: SeqId) -> Result<(), String> {
+        self.engine.bind_conversation(seq)?;
+        self.engine.reset()?;
+        self.engine.shrink_conversation_kv(seq, 0)?;
+        // A refusal is rare enough to log: the operator sees the slot's remaining
+        // committed KV footprint (resident speculative snapshots and scratch aside).
+        if let Ok(committed) = self.engine.conversation_committed_kv_bytes(seq) {
+            eprintln!("elastic: slot {seq} yielded with {committed} committed KV bytes");
+        }
+        if let Some(state) = &mut self.elastic {
+            state.committed_cells[seq] = 0;
+            state.active_reserved_cells[seq] = 0;
+        }
+        let conv = &mut self.conversations[seq];
+        conv.committed_tokens.clear();
+        conv.checkpoints.clear();
+        conv.last_h_col = 0;
+        conv.last_h_pos = 0;
+        conv.last_priority = 0;
+        Ok(())
     }
 
     /// Installs the prompt cache's disk tier (built by the caller from `--cache-disk*`).
@@ -640,6 +763,23 @@ impl ModelSlot {
     #[cfg(test)]
     pub(super) fn decode_batch_widths(&self) -> &[usize] {
         &self.decode_batch_widths
+    }
+
+    /// Committed KV bytes of conversation `seq` (test view over the engine handle).
+    #[cfg(test)]
+    pub(super) fn committed_kv_bytes_for_test(&self, seq: SeqId) -> Result<usize, String> {
+        self.engine.conversation_committed_kv_bytes(seq)
+    }
+
+    /// Shrinks conversation `seq`'s committed KV to zero (test view of the elastic
+    /// release path).
+    #[cfg(test)]
+    pub(super) fn shrink_conversation_kv_for_test(&mut self, seq: SeqId) -> Result<(), String> {
+        if let Some(state) = &mut self.elastic {
+            state.committed_cells[seq] = 0;
+            state.active_reserved_cells[seq] = 0;
+        }
+        self.engine.shrink_conversation_kv(seq, 0)
     }
 
     /// Resets conversation `seq`'s bound engine state and prefills `junk` directly in tests
@@ -744,6 +884,33 @@ impl SlotEngine for ModelSlot {
                 slot_n_ctx: conv.n_ctx,
             });
         }
+        // The elastic admission reservation runs BEFORE any admission state changes, so
+        // a refusal leaves the slot's resident conversation, epochs, and published
+        // signals completely untouched (floor mode) or cleanly yielded (non-floor mode).
+        if let Some(policy) = self.elastic.as_ref().map(|state| state.policy) {
+            let n_need = elastic_kv::admission_cells(
+                request.prompt_tokens.len(),
+                request.requested_max_tokens,
+                &policy,
+                conv.n_ctx,
+            );
+            let was_empty = conv.committed_tokens.is_empty();
+            if let Err(msg) = self.elastic_reserve(seq, n_need) {
+                if policy.floor_cells > 0 {
+                    return Err(AdmitError::Unavailable(msg));
+                }
+                if let Err(clear_err) = self.elastic_yield_slot(seq) {
+                    return Err(AdmitError::Unavailable(elastic_kv::refusal(format!(
+                        "failed to clear slot {seq} after refusal: {clear_err}"
+                    ))));
+                }
+                if !was_empty {
+                    self.admissions += 1;
+                    self.conversations[seq].last_admitted = self.admissions;
+                }
+                return Err(AdmitError::Unavailable(msg));
+            }
+        }
         self.admissions += 1;
         let conv = &mut self.conversations[seq];
         conv.last_admitted = self.admissions;
@@ -777,6 +944,7 @@ impl SlotEngine for ModelSlot {
             history: Vec::with_capacity(request.prompt_tokens.len() + request.max_tokens.min(512)),
             prompt_tokens: request.prompt_tokens,
             max_tokens: request.max_tokens,
+            requested_max_tokens: request.requested_max_tokens,
             sampling: request.sampling,
             splitter: request.splitter,
             grammar,
@@ -824,6 +992,17 @@ impl SlotEngine for ModelSlot {
                 self.conversations[dst].n_ctx, self.conversations[src].n_ctx
             ));
         }
+        // Commit the moving conversation's headroom on `src`'s `SeqState` (against `dst`'s
+        // larger `n_ctx`) BEFORE parking `dst` or swapping conversations, so a refusal
+        // leaves both slots untouched and the committed pages travel into `dst` with the
+        // pointer swap.
+        if self.elastic.is_some() {
+            let need = self.conversations[src]
+                .committed_tokens
+                .len()
+                .saturating_add(1);
+            self.elastic_reserve_for_move(src, dst, need)?;
+        }
         self.park_conversation(dst)?;
         self.engine.swap_conversations(src, dst)?;
         if let Err(err) = self
@@ -838,10 +1017,23 @@ impl SlotEngine for ModelSlot {
         let dst_n_ctx = self.conversations[dst].n_ctx;
         let src_epoch = self.conversations[src].last_admitted;
         self.conversations.swap(src, dst);
+        if let Some(state) = &mut self.elastic {
+            // The engine swapped the SeqState pointers, so the cell bookkeeping swaps
+            // right alongside.
+            state.committed_cells.swap(src, dst);
+            state.active_reserved_cells.swap(src, dst);
+        }
         self.conversations[src].n_ctx = src_n_ctx;
         self.conversations[dst].n_ctx = dst_n_ctx;
         self.conversations[src].last_admitted = src_epoch;
 
+        if let Some(state) = &mut self.elastic {
+            state.committed_cells[src] = 0;
+            state.active_reserved_cells[src] = 0;
+        }
+        if let Err(err) = self.engine.shrink_conversation_kv(src, 0) {
+            eprintln!("shrinking the vacated conversation skipped: {err}");
+        }
         let vacated = &mut self.conversations[src];
         vacated.committed_tokens.clear();
         // The engine state that lived here was reset for a fresh conversation; its
@@ -895,7 +1087,25 @@ impl SlotEngine for ModelSlot {
             .as_ref()
             .map_or(0, |generation| generation.prefilled_n);
         let step_started = Instant::now();
-        let res = self.engine.bind_conversation(seq).and_then(|()| {
+        let elastic_need = self.elastic.as_ref().and_then(|state| {
+            let generation = self.conversations[seq].generation.as_ref()?;
+            Some(elastic_kv::admission_cells(
+                generation.prompt_tokens.len(),
+                generation.requested_max_tokens,
+                &state.policy,
+                self.conversations[seq].n_ctx,
+            ))
+        });
+        let res = (|| -> Result<_, String> {
+            self.engine.bind_conversation(seq)?;
+            // The elastic reservation for this prompt's cells (admission may have been
+            // floor-capped) precedes any state restore or prefill advance.
+            if let Some(need) = elastic_need
+                && let Err(msg) = self.elastic_reserve(seq, need)
+            {
+                self.mark_conversation_failed(seq);
+                return Err(msg);
+            }
             let ctx = StepContext {
                 settings: &self.settings,
                 tokenizer: &self.tokenizer,
@@ -911,7 +1121,7 @@ impl SlotEngine for ModelSlot {
                 )?;
             }
             ctx.prefill_chunk(&mut *self.engine, &mut self.conversations[seq], on_delta)
-        });
+        })();
         self.collect_step_metrics(seq, prev_ubatches, prev_prefilled, step_started);
         match res {
             Ok(status) => {
@@ -974,18 +1184,19 @@ impl SlotEngine for ModelSlot {
     }
 
     fn retire(&mut self, seq: SeqId) -> Result<GenerationOutcome, String> {
-        let conv = self
-            .conversations
-            .get_mut(seq)
-            .ok_or_else(|| format!("no conversation {seq}"))?;
-        conv.task_priority = 0;
-        conv.task_seq = 0;
-        conv.prompt_turn = 0;
-        conv.decode_turn = 0;
-        let generation = conv
-            .generation
-            .take()
-            .ok_or_else(|| format!("conversation {seq} has no request"))?;
+        let generation = {
+            let conv = self
+                .conversations
+                .get_mut(seq)
+                .ok_or_else(|| format!("no conversation {seq}"))?;
+            conv.task_priority = 0;
+            conv.task_seq = 0;
+            conv.prompt_turn = 0;
+            conv.decode_turn = 0;
+            conv.generation
+                .take()
+                .ok_or_else(|| format!("conversation {seq} has no request"))?
+        };
         // `metrics_on_prediction` runs from `slot.release`'s `callback_on_reset`
         // (server-context.cpp:885-895, :1797-1802) on every release, engine errors
         // included, whenever the request produced at least one token.
@@ -1004,11 +1215,23 @@ impl SlotEngine for ModelSlot {
             );
         }
         if generation.phase != Phase::Finished {
-            conv.committed_tokens.clear();
-            conv.checkpoints.clear();
-            conv.last_priority = 0;
+            if let Some(conv) = self.conversations.get_mut(seq) {
+                conv.committed_tokens.clear();
+                conv.checkpoints.clear();
+                conv.last_priority = 0;
+            }
+            if self.elastic.is_some() {
+                // Reset the abandoned `SeqState` before shrinking so `shrink_tokens` does
+                // not clamp to an unfinished request's uncommitted `seq_len`.
+                let _ = self
+                    .engine
+                    .bind_conversation(seq)
+                    .and_then(|()| self.engine.reset());
+            }
+            self.elastic_retire_shrink(seq);
             return Err("request did not finish".to_owned());
         }
+        self.elastic_retire_shrink(seq);
         Ok(generation.outcome())
     }
 
@@ -1614,7 +1837,35 @@ impl ModelSlot {
             .as_ref()
             .map_or(0, |generation| generation.prefilled_n);
         let step_started = Instant::now();
-        let res = self.engine.bind_conversation(seq).and_then(|()| {
+        let res = (|| -> Result<_, String> {
+            self.engine.bind_conversation(seq)?;
+            // The speculative step may advance up to `1 + draft_max` positions: commit
+            // that headroom before drafting, refusing only this conversation.
+            let spec_need = self.elastic.as_ref().map(|_| {
+                let draft_max = self
+                    .settings
+                    .spec_draft_max
+                    .unwrap_or(MAX_DECODE_COLUMNS - 1)
+                    .min(MAX_DECODE_COLUMNS - 1);
+                let trunk_pos = self.engine.trunk_position();
+                (trunk_pos + 1 + draft_max).min(self.conversations[seq].n_ctx)
+            });
+            if let Some(need) = spec_need {
+                let over_committed = self
+                    .elastic
+                    .as_ref()
+                    .is_some_and(|state| need > state.committed_cells[seq]);
+                if over_committed && let Err(msg) = self.elastic_reserve(seq, need) {
+                    if let Err(clear_err) = self.elastic_yield_slot(seq) {
+                        self.mark_conversation_failed(seq);
+                        return Err(elastic_kv::refusal(format!(
+                            "failed to clear slot {seq} after refusal: {clear_err}"
+                        )));
+                    }
+                    self.mark_conversation_failed(seq);
+                    return Err(msg);
+                }
+            }
             let ctx = StepContext {
                 settings: &self.settings,
                 tokenizer: &self.tokenizer,
@@ -1636,7 +1887,7 @@ impl ModelSlot {
                 }
                 None => ctx.finish(&mut self.conversations[seq], on_delta),
             }
-        });
+        })();
         self.collect_step_metrics(seq, prev_ubatches, prev_prefilled, step_started);
         if res.is_err() {
             self.mark_conversation_failed(seq);
@@ -1749,6 +2000,31 @@ impl ModelSlot {
                     self.mark_conversation_failed(seq);
                     outcomes[task_idx].1 = Some(Err(err));
                     continue;
+                }
+            }
+
+            // The elastic growth check for this step's next cell runs before the batch
+            // advances: a refusal fails ONLY this conversation, and every other slot in
+            // the same decode batch still runs its step.
+            let over_committed = self
+                .elastic
+                .as_ref()
+                .is_some_and(|state| trunk_pos + 1 > state.committed_cells[seq]);
+            if over_committed {
+                match self.elastic_reserve(seq, trunk_pos + 1) {
+                    Ok(_) => {}
+                    Err(msg) => {
+                        if let Err(clear_err) = self.elastic_yield_slot(seq) {
+                            self.mark_conversation_failed(seq);
+                            outcomes[task_idx].1 = Some(Err(elastic_kv::refusal(format!(
+                                "failed to clear slot {seq} after refusal: {clear_err}"
+                            ))));
+                            continue;
+                        }
+                        self.mark_conversation_failed(seq);
+                        outcomes[task_idx].1 = Some(Err(msg));
+                        continue;
+                    }
                 }
             }
 

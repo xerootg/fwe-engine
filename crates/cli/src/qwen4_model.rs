@@ -4782,6 +4782,7 @@ pub(crate) mod tests {
                     accel_qsa: true,
                     mmap_release_after_use: false,
                     expert_store: None,
+                    allocator: None,
                 },
             )?
             .engine;
@@ -4797,6 +4798,7 @@ pub(crate) mod tests {
                     accel_qsa: true,
                     mmap_release_after_use: false,
                     expert_store: None,
+                    allocator: None,
                 },
             )?
             .engine;
@@ -5610,6 +5612,7 @@ pub(crate) mod tests {
                     accel_qsa: true,
                     mmap_release_after_use: false,
                     expert_store: None,
+                    allocator: None,
                 },
             )?
             .engine;

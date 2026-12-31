@@ -10,6 +10,7 @@ pub mod backend;
 pub mod config;
 pub mod cptc;
 pub mod digest;
+pub mod elastic;
 pub mod expert_bank;
 pub mod gdn;
 pub mod ggml_dot;

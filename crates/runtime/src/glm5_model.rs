@@ -19,6 +19,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use fwe_core::attention::KvPrecision;
 use fwe_core::backend::BackendError;
+use fwe_core::elastic::{ElasticAllocator, ElasticSlice};
 use fwe_core::ggml_dot::{DotMatrix, max_activation_scratch_bytes};
 use fwe_core::ggml_ops::{OpError, rms_norm};
 use fwe_core::glm5::{
@@ -400,13 +401,18 @@ impl From<OpError> for Glm5RunnerError {
 
 /// Pre-allocated F16 MLA compressed-latent cache (`[padded_cells][latent]`) padded to multiples
 /// of [`GLM5_KV_PAD`] (`256`) so `MlaSpec::attend` sees the exact `n_kv` cell count of the fork.
-#[derive(Debug, Clone)]
+///
+/// The backing is elastic: an allocator decides whether the whole padded capacity is
+/// committed up front (the eager default) or committed per padded window through
+/// [`Self::reserve_tokens`]. Uncommitted cells read as zero, which is exactly what the
+/// fork-compatible padded view requires.
+#[derive(Debug)]
 pub struct MlaLatentBuffer {
     latent: usize,
     max_seq_len: usize,
     padded_cap: usize,
     seq_len: usize,
-    data: Box<[u16]>,
+    data: Box<dyn ElasticSlice<u16>>,
 }
 
 fn checked_alloc_elems<T>(elems: Option<usize>) -> Result<usize, CacheError> {
@@ -421,6 +427,16 @@ fn checked_alloc_elems<T>(elems: Option<usize>) -> Result<usize, CacheError> {
 impl MlaLatentBuffer {
     /// Allocates a zeroed F16 latent buffer for `max_seq_len` tokens (padded up to [`GLM5_KV_PAD`]).
     pub fn new(latent: usize, max_seq_len: usize) -> Result<Self, Glm5RunnerError> {
+        Self::with_allocator(latent, max_seq_len, &fwe_core::elastic::EagerHeapAllocator)
+    }
+
+    /// Allocates the latent buffer over `allocator`'s backing: the whole padded capacity is
+    /// reserved, the allocator decides how much is committed now.
+    pub fn with_allocator(
+        latent: usize,
+        max_seq_len: usize,
+        allocator: &dyn ElasticAllocator,
+    ) -> Result<Self, Glm5RunnerError> {
         if max_seq_len == 0 {
             return Err(CacheError::ZeroMaxSeqLen.into());
         }
@@ -436,7 +452,7 @@ impl MlaLatentBuffer {
             max_seq_len,
             padded_cap,
             seq_len: 0,
-            data: vec![0_u16; elems].into_boxed_slice(),
+            data: allocator.alloc_u16(elems, 0).map_err(CacheError::Elastic)?,
         })
     }
 
@@ -457,7 +473,14 @@ impl MlaLatentBuffer {
 
     #[must_use]
     pub fn allocated_bytes(&self) -> usize {
-        core::mem::size_of_val(&*self.data)
+        self.data.committed_bytes()
+    }
+
+    /// Exact per-token F16 byte cost of the latent cache (`2 * latent`; the padding to
+    /// [`GLM5_KV_PAD`] is the fork's cell granularity, not extra bytes per token).
+    #[must_use]
+    pub fn bytes_per_token(&self) -> usize {
+        self.latent * 2
     }
 
     /// Number of cells in the fork's `n_kv` padded attention view for the current `seq_len`.
@@ -469,16 +492,53 @@ impl MlaLatentBuffer {
             .min(self.padded_cap)
     }
 
+    /// Commits the fork-compatible padded extent for `target_tokens` tokens: zero tokens
+    /// commit nothing, any positive count commits at least one [`GLM5_KV_PAD`] window
+    /// (clamped to `max_seq_len` and the padded capacity), so `attend` can read the whole
+    /// padded view.
+    pub fn reserve_tokens(&mut self, target_tokens: usize) -> Result<(), CacheError> {
+        let cells = if target_tokens == 0 {
+            0
+        } else {
+            target_tokens
+                .min(self.max_seq_len)
+                .max(1)
+                .next_multiple_of(GLM5_KV_PAD)
+                .min(self.padded_cap)
+        };
+        self.data
+            .commit_to(cells.saturating_mul(self.latent))
+            .map_err(CacheError::Elastic)
+    }
+
+    /// Releases backing past `keep_tokens`' padded extent, never discarding the active
+    /// resident rows.
+    pub fn shrink_tokens(&mut self, keep_tokens: usize) -> Result<(), CacheError> {
+        let cells = if keep_tokens == 0 && self.seq_len == 0 {
+            0
+        } else {
+            keep_tokens
+                .max(self.seq_len)
+                .min(self.max_seq_len)
+                .max(1)
+                .next_multiple_of(GLM5_KV_PAD)
+                .min(self.padded_cap)
+        };
+        self.data
+            .shrink_to(cells.saturating_mul(self.latent))
+            .map_err(CacheError::Elastic)
+    }
+
     /// Active `[seq_len * latent]` F16 latent rows.
     #[must_use]
     pub fn active_rows(&self) -> &[u16] {
-        &self.data[..self.seq_len * self.latent]
+        &self.data.as_slice()[..self.seq_len * self.latent]
     }
 
     /// Fork-compatible `[padded_cells() * latent]` F16 view (unused trailing cells are `0`).
     #[must_use]
     pub fn padded_view(&self) -> &[u16] {
-        &self.data[..self.padded_cells() * self.latent]
+        &self.data.as_slice()[..self.padded_cells() * self.latent]
     }
 
     /// Converts and appends one `[latent]` `f32` row as F16.
@@ -489,8 +549,12 @@ impl MlaLatentBuffer {
             }
             .into());
         }
+        // Auto-commit: the padded window the row lands in exists before the write.
+        self.reserve_tokens(self.seq_len + 1)
+            .map_err(Glm5RunnerError::Cache)?;
         let start = self.seq_len * self.latent;
-        latent_to_cache(latent_row, &mut self.data[start..start + self.latent])?;
+        let data = self.data.as_mut_slice();
+        latent_to_cache(latent_row, &mut data[start..start + self.latent])?;
         self.seq_len += 1;
         Ok(())
     }
@@ -506,7 +570,8 @@ impl MlaLatentBuffer {
             .into());
         }
         if new_seq_len < self.seq_len {
-            self.data[new_seq_len * self.latent..self.seq_len * self.latent].fill(0);
+            let data = self.data.as_mut_slice();
+            data[new_seq_len * self.latent..self.seq_len * self.latent].fill(0);
             self.seq_len = new_seq_len;
         }
         Ok(())
@@ -531,9 +596,13 @@ impl MlaLatentBuffer {
         if rows.len() != needed {
             return Err(Glm5RunnerError::InvalidSnapshot);
         }
-        self.data[..needed].copy_from_slice(rows);
+        // Auto-commit: the restored window's backing exists before the copy.
+        self.reserve_tokens(new_seq_len)
+            .map_err(Glm5RunnerError::Cache)?;
+        let data = self.data.as_mut_slice();
+        data[..needed].copy_from_slice(rows);
         if new_seq_len < self.seq_len {
-            self.data[needed..self.seq_len * self.latent].fill(0);
+            data[needed..self.seq_len * self.latent].fill(0);
         }
         self.seq_len = new_seq_len;
         Ok(())
@@ -541,13 +610,13 @@ impl MlaLatentBuffer {
 
     /// Resets `seq_len` to zero and zeroes previously written rows.
     pub fn reset(&mut self) {
-        self.data[..self.seq_len * self.latent].fill(0);
+        self.data.as_mut_slice()[..self.seq_len * self.latent].fill(0);
         self.seq_len = 0;
     }
 }
 
 /// Per-layer state slot in [`Glm5Cache`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Glm5LayerSlot {
     Kda(Box<KdaState>),
     Dsa {
@@ -863,7 +932,7 @@ pub struct Glm5Cache {
     mtp_indexer: Option<Box<KpoolIndexerCache>>,
     /// Full `[max_seq_len][2 * idx_head_dim]` F16 key+gate history for the single NextN MTP
     /// indexer so [`LayerCache::rollback_mtp_to`] can rewind across closed pool boundaries in O(1).
-    mtp_indexer_history: Option<Box<[u16]>>,
+    mtp_indexer_history: Option<Box<dyn ElasticSlice<u16>>>,
     /// Write epochs of the trunk sequence, stamping sequence checkpoints.
     trunk_epochs: PrefixEpochRuns,
     /// Write epochs of the NextN MTP draft cursor.
@@ -877,6 +946,24 @@ impl Glm5Cache {
         config: Glm5Config,
         max_seq_len: usize,
         kv_precision: KvPrecision,
+    ) -> Result<Box<Self>, Glm5RunnerError> {
+        Self::new_boxed_with_allocator(
+            config,
+            max_seq_len,
+            kv_precision,
+            &fwe_core::elastic::EagerHeapAllocator,
+        )
+    }
+
+    /// Pre-allocates all trunk (and optional NextN) layer states over `allocator`'s
+    /// backing: the eager allocator commits every layer's whole `max_seq_len` span up
+    /// front, elastic allocators start empty and grow through
+    /// [`LayerCache::reserve_kv_cells`]. Requires `kv_precision == KvPrecision::F16`.
+    pub fn new_boxed_with_allocator(
+        config: Glm5Config,
+        max_seq_len: usize,
+        kv_precision: KvPrecision,
+        allocator: &dyn ElasticAllocator,
     ) -> Result<Box<Self>, Glm5RunnerError> {
         if kv_precision != KvPrecision::F16 {
             return Err(Glm5RunnerError::UnsupportedKvPrecision { got: kv_precision });
@@ -908,9 +995,13 @@ impl Glm5Cache {
                     layers.push(Glm5LayerSlot::Kda(KdaState::new_boxed(kda_spec)));
                 }
                 Glm5Mixer::Dsa => {
-                    let mla = MlaLatentBuffer::new(mla_spec.latent(), max_seq_len)?;
-                    let indexer =
-                        Box::new(KpoolIndexerCache::with_capacity(&idx_spec, max_seq_len)?);
+                    let mla =
+                        MlaLatentBuffer::with_allocator(mla_spec.latent(), max_seq_len, allocator)?;
+                    let indexer = Box::new(KpoolIndexerCache::with_allocator(
+                        &idx_spec,
+                        max_seq_len,
+                        allocator,
+                    )?);
                     layers.push(Glm5LayerSlot::Dsa { mla, indexer });
                 }
             }
@@ -923,12 +1014,21 @@ impl Glm5Cache {
                     .and_then(|n| n.checked_mul(idx_spec.head_dim())),
             )?;
             (
-                Some(MlaLatentBuffer::new(mla_spec.latent(), max_seq_len)?),
-                Some(Box::new(KpoolIndexerCache::with_capacity(
+                Some(MlaLatentBuffer::with_allocator(
+                    mla_spec.latent(),
+                    max_seq_len,
+                    allocator,
+                )?),
+                Some(Box::new(KpoolIndexerCache::with_allocator(
                     &idx_spec,
                     max_seq_len,
+                    allocator,
                 )?)),
-                Some(vec![0_u16; hist_len].into_boxed_slice()),
+                Some(
+                    allocator
+                        .alloc_u16(hist_len, 0)
+                        .map_err(CacheError::Elastic)?,
+                ),
             )
         } else {
             (None, None, None)
@@ -978,6 +1078,30 @@ impl Glm5Cache {
     #[must_use]
     pub fn layers(&self) -> &[Glm5LayerSlot] {
         &self.layers
+    }
+
+    /// Bytes physically backing the KV-carrying layers right now (the fixed KDA
+    /// recurrent state is not counted).
+    #[must_use]
+    pub fn committed_kv_bytes(&self) -> usize {
+        let mut total = 0_usize;
+        for slot in &self.layers {
+            if let Glm5LayerSlot::Dsa { mla, indexer } = slot {
+                total = total
+                    .saturating_add(mla.allocated_bytes())
+                    .saturating_add(indexer.committed_bytes());
+            }
+        }
+        if let Some(mla) = &self.mtp_mla {
+            total = total.saturating_add(mla.allocated_bytes());
+        }
+        if let Some(idx) = &self.mtp_indexer {
+            total = total.saturating_add(idx.committed_bytes());
+        }
+        if let Some(hist) = &self.mtp_indexer_history {
+            total = total.saturating_add(hist.committed_bytes());
+        }
+        total
     }
 
     /// Captures a self-contained [`Glm5PrefixSnapshot`] at the current token boundary `seq_len`.
@@ -1071,7 +1195,7 @@ impl Glm5Cache {
             mtp_mla.reset();
             mtp_idx.reset();
             if let Some(hist) = &mut self.mtp_indexer_history {
-                hist[..prev_mtp * 2 * d_idx].fill(0);
+                hist.as_mut_slice()[..prev_mtp * 2 * d_idx].fill(0);
             }
         }
         self.last_hc_mean.fill(0.0);
@@ -1120,13 +1244,13 @@ impl Glm5Cache {
         let d = idx_spec.head_dim();
         let keep_pools = new_seq_len / pool;
         let tail_start = keep_pools * pool;
-        let open_slice = &hist[tail_start * 2 * d..new_seq_len * 2 * d];
+        let open_slice = &hist.as_slice()[tail_start * 2 * d..new_seq_len * 2 * d];
         idx.rewind_to(&idx_spec, keep_pools, open_slice)?;
         if let Err(err) = mla.rollback_to(new_seq_len) {
             self.poisoned = true;
             return Err(err);
         }
-        hist[new_seq_len * 2 * d..prev_len * 2 * d].fill(0);
+        hist.as_mut_slice()[new_seq_len * 2 * d..prev_len * 2 * d].fill(0);
         self.mtp_epochs.record_rewind(new_seq_len);
         Ok(true)
     }
@@ -1343,7 +1467,7 @@ impl LayerCache for Glm5Cache {
         }
         if let Some(hist) = &mut self.mtp_indexer_history {
             let d = self.config.indexer().head_dim();
-            hist[..prev_mtp * 2 * d].fill(0);
+            hist.as_mut_slice()[..prev_mtp * 2 * d].fill(0);
         }
     }
 
@@ -1575,9 +1699,96 @@ impl LayerCache for Glm5Cache {
             total = total.saturating_add(idx.allocated_bytes());
         }
         if let Some(hist) = &self.mtp_indexer_history {
-            total = total.saturating_add(core::mem::size_of_val(&**hist));
+            total = total.saturating_add(hist.committed_bytes());
         }
         total
+    }
+
+    fn committed_kv_bytes(&self) -> usize {
+        Glm5Cache::committed_kv_bytes(self)
+    }
+
+    fn kv_bytes_per_cell(&self) -> usize {
+        let idx_spec = self.config.indexer();
+        let mut per_cell = 0_usize;
+        for slot in &self.layers {
+            if let Glm5LayerSlot::Dsa { mla, indexer } = slot {
+                per_cell = per_cell
+                    .saturating_add(mla.bytes_per_token())
+                    .saturating_add(indexer.bytes_per_token());
+            }
+        }
+        if self.mtp_mla.is_some() {
+            let mtp_mla_bytes = self
+                .mtp_mla
+                .as_ref()
+                .map_or(0, MlaLatentBuffer::bytes_per_token);
+            let mtp_hist_bytes = idx_spec
+                .head_dim()
+                .checked_mul(2)
+                .and_then(|n| n.checked_mul(2))
+                .unwrap_or(usize::MAX);
+            per_cell = per_cell
+                .saturating_add(mtp_mla_bytes)
+                .saturating_add(mtp_hist_bytes)
+                .saturating_add(
+                    idx_spec
+                        .head_dim()
+                        .saturating_mul(2)
+                        .div_ceil(idx_spec.pool()),
+                );
+        }
+        per_cell
+    }
+
+    fn reserve_kv_cells(&mut self, target_cells: usize) -> Result<(), Self::Error> {
+        for slot in &mut self.layers {
+            if let Glm5LayerSlot::Dsa { mla, indexer } = slot {
+                mla.reserve_tokens(target_cells)
+                    .map_err(Glm5RunnerError::Cache)?;
+                indexer.reserve_tokens(target_cells)?;
+            }
+        }
+        if let Some(mla) = &mut self.mtp_mla {
+            mla.reserve_tokens(target_cells)
+                .map_err(Glm5RunnerError::Cache)?;
+        }
+        if let Some(idx) = &mut self.mtp_indexer {
+            idx.reserve_tokens(target_cells)?;
+        }
+        if let Some(hist) = &mut self.mtp_indexer_history {
+            let d = self.config.indexer().head_dim();
+            hist.commit_to(target_cells.saturating_mul(2 * d))
+                .map_err(CacheError::Elastic)?;
+        }
+        Ok(())
+    }
+
+    fn shrink_kv_cells(&mut self, keep_cells: usize) -> Result<(), Self::Error> {
+        // Every `shrink_tokens` clamps to its owner's active length, so resident tokens
+        // are never discarded.
+        for slot in &mut self.layers {
+            if let Glm5LayerSlot::Dsa { mla, indexer } = slot {
+                mla.shrink_tokens(keep_cells)
+                    .map_err(Glm5RunnerError::Cache)?;
+                indexer.shrink_tokens(keep_cells)?;
+            }
+        }
+        if let Some(mla) = &mut self.mtp_mla {
+            mla.shrink_tokens(keep_cells)
+                .map_err(Glm5RunnerError::Cache)?;
+        }
+        if let Some(idx) = &mut self.mtp_indexer {
+            idx.shrink_tokens(keep_cells)?;
+        }
+        if let Some(hist) = &mut self.mtp_indexer_history {
+            let d = self.config.indexer().head_dim();
+            let mtp_active = self.mtp_mla.as_ref().map_or(0, MlaLatentBuffer::seq_len);
+            let keep = keep_cells.max(mtp_active);
+            hist.shrink_to(keep.saturating_mul(2 * d))
+                .map_err(CacheError::Elastic)?;
+        }
+        Ok(())
     }
 }
 
@@ -1649,7 +1860,7 @@ struct Glm5Scratch {
     mla_queries: Box<[f32]>,
     mla_attn: Box<[f32]>,
     mla_values: Box<[f32]>,
-    attends: Box<[bool]>,
+    attends: Box<dyn ElasticSlice<bool>>,
     mla_proj: MlaProjectScratch,
     mla_attend: MlaAttendScratch,
     idx: IndexerRunnerScratch,
@@ -1659,10 +1870,11 @@ struct Glm5Scratch {
 }
 
 impl Glm5Scratch {
-    fn new(
+    fn new_with_allocator(
         config: &Glm5Config,
         max_seq_len: usize,
         max_batch_cols: usize,
+        allocator: &dyn ElasticAllocator,
     ) -> Result<Self, Glm5RunnerError> {
         let hidden = checked_alloc_elems::<f32>(Some(config.hidden()))?;
         let hc_dim = checked_alloc_elems::<f32>(hidden.checked_mul(HC_STREAMS))?;
@@ -1722,7 +1934,9 @@ impl Glm5Scratch {
             mla_queries: vec![0.0; mla_batch_len].into_boxed_slice(),
             mla_attn: vec![0.0; mla_batch_len].into_boxed_slice(),
             mla_values: vec![0.0; mla_val_len].into_boxed_slice(),
-            attends: vec![false; attends_len].into_boxed_slice(),
+            attends: allocator
+                .alloc_bool(attends_len, 0)
+                .map_err(CacheError::Elastic)?,
             mla_proj: MlaProjectScratch::new(&mla),
             mla_attend: MlaAttendScratch::new(&mla),
             idx: IndexerRunnerScratch::new(&config.indexer(), max_seq_len)?,
@@ -1754,7 +1968,7 @@ impl Glm5Scratch {
             + core::mem::size_of_val(&*self.mla_queries)
             + core::mem::size_of_val(&*self.mla_attn)
             + core::mem::size_of_val(&*self.mla_values)
-            + core::mem::size_of_val(&*self.attends)
+            + self.attends.committed_bytes()
             + self.mla_proj.allocated_bytes()
             + self.mla_attend.allocated_bytes()
             + self.idx.allocated_bytes()
@@ -1771,6 +1985,7 @@ pub struct Glm5Runner {
     max_seq_len: usize,
     max_batch_cols: usize,
     family: SeqFamily,
+    allocator: std::sync::Arc<dyn ElasticAllocator>,
     seq: Box<SeqState<Glm5Cache>>,
     scratch: Box<Glm5Scratch>,
     accel_state_latched: bool,
@@ -1800,9 +2015,35 @@ impl Glm5Runner {
         max_seq_len: usize,
         kv_precision: KvPrecision,
     ) -> Result<Box<Self>, Glm5RunnerError> {
-        let cache = Glm5Cache::new_boxed(config.clone(), max_seq_len, kv_precision)?;
+        Self::new_boxed_with_allocator(
+            config,
+            max_seq_len,
+            kv_precision,
+            std::sync::Arc::new(fwe_core::elastic::EagerHeapAllocator),
+        )
+    }
+
+    /// Pre-allocates the runner over `allocator`'s backing: the bound sequence and every
+    /// sequence created for later conversations ([`ModelRunner::new_sequence`]) use it.
+    pub fn new_boxed_with_allocator(
+        config: Glm5Config,
+        max_seq_len: usize,
+        kv_precision: KvPrecision,
+        allocator: std::sync::Arc<dyn ElasticAllocator>,
+    ) -> Result<Box<Self>, Glm5RunnerError> {
+        let cache = Glm5Cache::new_boxed_with_allocator(
+            config.clone(),
+            max_seq_len,
+            kv_precision,
+            &*allocator,
+        )?;
         let max_batch_cols = max_seq_len.clamp(MAX_BATCH_COLUMNS, GLM5_MAX_UBATCH_COLUMNS);
-        let scratch = Box::new(Glm5Scratch::new(&config, max_seq_len, max_batch_cols)?);
+        let scratch = Box::new(Glm5Scratch::new_with_allocator(
+            &config,
+            max_seq_len,
+            max_batch_cols,
+            &*allocator,
+        )?);
         let stage_cap = checked_alloc_elems::<(StageId, u64)>(
             config
                 .spec()
@@ -1819,6 +2060,7 @@ impl Glm5Runner {
             max_seq_len,
             max_batch_cols,
             family,
+            allocator,
             seq,
             scratch,
             accel_state_latched: false,
@@ -2148,7 +2390,12 @@ impl Glm5Runner {
                                     &mut scratch.idx.scores[..visible],
                                 )?;
                                 let col_n_kv = mla.padded_cells();
-                                let attends_row = &mut scratch.attends[..col_n_kv];
+                                // Auto-commit: the marks' backing exists before they are written.
+                                scratch
+                                    .attends
+                                    .commit_to(col_n_kv)
+                                    .map_err(CacheError::Elastic)?;
+                                let attends_row = &mut scratch.attends.as_mut_slice()[..col_n_kv];
                                 let cut_tied = idx_spec.select_and_mark(
                                     indexer,
                                     pos,
@@ -2185,6 +2432,12 @@ impl Glm5Runner {
                         } else {
                             let end_pos = start_pos + k;
                             let n_kv = end_pos.max(1).next_multiple_of(GLM5_KV_PAD);
+                            // Auto-commit: the whole batch's marks' backing exists before
+                            // any of it is written.
+                            scratch
+                                .attends
+                                .commit_to(k * n_kv)
+                                .map_err(CacheError::Elastic)?;
                             for col in 0..k {
                                 let pos = start_pos + col;
                                 let x = &scratch.normed_cols[col * hidden..(col + 1) * hidden];
@@ -2230,8 +2483,8 @@ impl Glm5Runner {
                                     &mut scratch.idx.score_key,
                                     &mut scratch.idx.scores[..visible],
                                 )?;
-                                let attends_row =
-                                    &mut scratch.attends[col * n_kv..(col + 1) * n_kv];
+                                let attends_row = &mut scratch.attends.as_mut_slice()
+                                    [col * n_kv..(col + 1) * n_kv];
                                 let cut_tied = idx_spec.select_and_mark(
                                     indexer,
                                     pos,
@@ -2248,7 +2501,7 @@ impl Glm5Runner {
                             mla_spec.attend_with_scratch(
                                 &scratch.mla_queries[..k * q_row],
                                 mla.padded_view(),
-                                &scratch.attends[..k * n_kv],
+                                &scratch.attends.as_slice()[..k * n_kv],
                                 num_threads,
                                 &mut scratch.mla_attend,
                                 &mut scratch.mla_attn[..k * q_row],
@@ -2494,10 +2747,11 @@ impl ModelRunner for Glm5Runner {
     type Error = Glm5RunnerError;
 
     fn new_sequence(&self) -> Result<Box<SeqState<Self::Cache>>, Self::Error> {
-        let cache = Glm5Cache::new_boxed(
+        let cache = Glm5Cache::new_boxed_with_allocator(
             self.config.clone(),
             self.max_seq_len,
             self.config.cache_precision(),
+            &*self.allocator,
         )?;
         let hidden = self.config.hidden();
         SeqState::new(self.family, cache, hidden, self.max_batch_cols, hidden)
@@ -2514,6 +2768,22 @@ impl ModelRunner for Glm5Runner {
         core::mem::swap(&mut self.seq, seq);
         self.stage_digests.clear();
         Ok(())
+    }
+
+    fn kv_bytes_per_cell(&self) -> usize {
+        self.seq.cache().kv_bytes_per_cell()
+    }
+
+    fn committed_kv_bytes(&self) -> usize {
+        self.seq.cache().committed_kv_bytes()
+    }
+
+    fn reserve_kv_cells(&mut self, target_cells: usize) -> Result<(), Self::Error> {
+        self.seq.cache_mut().reserve_kv_cells(target_cells)
+    }
+
+    fn shrink_kv_cells(&mut self, keep_cells: usize) -> Result<(), Self::Error> {
+        self.seq.cache_mut().shrink_kv_cells(keep_cells)
     }
 
     fn allocate_trunk_snapshot(&self) -> Result<Box<Glm5TrunkSnapshot>, Self::Error> {
@@ -3588,7 +3858,7 @@ impl Glm5Runner {
             state_io::write_len_u32(w, mtp_indexer.open_len())?;
             let written = m * 2 * d_idx;
             state_io::write_len_u32(w, written)?;
-            w.u16_slice(&history[..written])?;
+            w.u16_slice(&history.as_slice()[..written])?;
         }
         Ok(())
     }
@@ -3740,8 +4010,12 @@ impl Glm5Runner {
                 .map_err(Glm5RunnerError::Indexer)?;
             let d_idx = self.config.indexer().head_dim();
             let m = mtp_seq_len.unwrap_or_default();
-            history[..m * 2 * d_idx].copy_from_slice(history_data);
-            history[m * 2 * d_idx..].fill(0);
+            // Auto-commit: the restored history span's backing exists before the copy.
+            history
+                .commit_to(m * 2 * d_idx)
+                .map_err(CacheError::Elastic)?;
+            history.as_mut_slice()[..m * 2 * d_idx].copy_from_slice(history_data);
+            history.as_mut_slice()[m * 2 * d_idx..].fill(0);
         }
         cache.seq_len = n;
         cache.router_ties = router_ties;
@@ -4756,6 +5030,115 @@ mod tests {
     }
 
     #[test]
+    fn elastic_backing_matches_eager_bit_for_bit_across_the_sequence_lifecycle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = tiny_test_config(4, 2, 0)?;
+        let mut eager_w = SyntheticGlm5Weights::new(cfg.clone())?;
+        let mut elastic_w = SyntheticGlm5Weights::new(cfg.clone())?;
+        let mut eager = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut elastic = Glm5Runner::new_boxed_with_allocator(
+            cfg,
+            64,
+            KvPrecision::F16,
+            std::sync::Arc::new(fwe_core::elastic::ElasticHeapAllocator),
+        )?;
+        assert_eq!(elastic.committed_kv_bytes(), 0);
+        assert!(elastic.kv_bytes_per_cell() > 0);
+
+        let tokens = [5_u32, 9, 2, 11, 14, 7, 3, 19, 21];
+        let mut eager_logits = Vec::new();
+        let mut elastic_logits = Vec::new();
+        for (i, &tok) in tokens.iter().enumerate() {
+            let e = eager.forward_columns(&mut eager_w, &[tok])?.to_vec();
+            let l = elastic.forward_columns(&mut elastic_w, &[tok])?.to_vec();
+            if i % 3 == 2 {
+                eager_logits.extend_from_slice(&e);
+                elastic_logits.extend_from_slice(&l);
+            }
+        }
+        assert_eq!(eager_logits, elastic_logits);
+        assert!(elastic.committed_kv_bytes() > 0);
+
+        elastic.reserve_kv_cells(64)?;
+        let reserved = elastic.committed_kv_bytes();
+        // Shrinking to `0` while `tokens.len() == 9` must clamp `MlaLatentBuffer` and
+        // `KpoolIndexerCache` to the active cursor so subsequent decode steps remain valid.
+        elastic.shrink_kv_cells(0)?;
+        assert!(elastic.committed_kv_bytes() > 0);
+        assert!(elastic.committed_kv_bytes() < reserved);
+
+        let mut eager_tail = Vec::new();
+        let mut elastic_tail = Vec::new();
+        for &tok in &[8_u32, 13, 4] {
+            eager_tail.extend_from_slice(eager.forward_columns(&mut eager_w, &[tok])?);
+            elastic_tail.extend_from_slice(elastic.forward_columns(&mut elastic_w, &[tok])?);
+        }
+        assert_eq!(eager_tail, elastic_tail);
+
+        elastic.reset(&mut elastic_w)?;
+        elastic.shrink_kv_cells(0)?;
+        assert_eq!(elastic.committed_kv_bytes(), 0);
+
+        // With MTP enabled (`num_nextn_predict_layers = 1`), `kv_bytes_per_cell()` must
+        // match `committed_kv_bytes() / GLM5_KV_PAD` exactly at the `GLM5_KV_PAD` boundary
+        // (including `mtp_indexer_history`), and `shrink_kv_cells(0)` past `GLM5_KV_PAD`
+        // active tokens (`261 > 256`) must clamp both `MlaLatentBuffer` (`512` padded cells,
+        // not `256`) and `mtp_indexer_history` (`261` rows) to the live cursor.
+        let cfg_mtp = tiny_test_config(4, 2, 1)?;
+        let mut mtp_cache = Glm5Cache::new_boxed_with_allocator(
+            cfg_mtp.clone(),
+            2 * GLM5_KV_PAD,
+            KvPrecision::F16,
+            &fwe_core::elastic::ElasticHeapAllocator,
+        )?;
+        assert_eq!(mtp_cache.committed_kv_bytes(), 0);
+        mtp_cache.reserve_kv_cells(GLM5_KV_PAD)?;
+        assert_eq!(
+            mtp_cache.committed_kv_bytes(),
+            GLM5_KV_PAD * mtp_cache.kv_bytes_per_cell(),
+            "Glm5 kv_bytes_per_cell must account for trunk DSA + MTP MLA, indexer, and NextN history"
+        );
+        let d = cfg_mtp.indexer().head_dim();
+        let latent = cfg_mtp.mla().latent();
+        let active_mtp = GLM5_KV_PAD + 5;
+        for t in 0..active_mtp {
+            let lat = vec![0.05 * ((t % 17) as f32 + 1.0); latent];
+            mtp_cache
+                .mtp_mla
+                .as_mut()
+                .ok_or("missing mtp_mla")?
+                .push_latent(&lat)?;
+            let hist = mtp_cache
+                .mtp_indexer_history
+                .as_mut()
+                .ok_or("missing mtp_indexer_history")?;
+            hist.commit_to((t + 1) * 2 * d)?;
+            hist.as_mut_slice()[t * 2 * d..(t + 1) * 2 * d].fill(7);
+        }
+        mtp_cache.shrink_kv_cells(0)?;
+        assert_eq!(
+            mtp_cache
+                .mtp_indexer_history
+                .as_ref()
+                .ok_or("missing mtp_indexer_history")?
+                .committed_len(),
+            active_mtp * 2 * d,
+            "shrink_kv_cells(0) must clamp NextN history to active mtp_mla seq_len"
+        );
+        assert_eq!(
+            mtp_cache
+                .mtp_mla
+                .as_ref()
+                .ok_or("missing mtp_mla")?
+                .active_rows()
+                .len(),
+            active_mtp * latent,
+            "shrink_kv_cells(0) past GLM5_KV_PAD must clamp MlaLatentBuffer above 256 cells"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn glm5_cache_validates_kv_precision_bounds_mtp_rewind_and_poison() -> TestResult {
         let cfg = tiny_test_config(4, 1, 1)?;
         assert_eq!(
@@ -4815,10 +5198,15 @@ mod tests {
                 .ok_or("missing mtp_indexer_history")?;
             mla.push_latent(&lat)?;
             // Record F16 key+gate row in `mtp_indexer_history` just as the NextN DraftHead will.
-            for (dst, &v) in hist[t * 2 * d..t * 2 * d + d].iter_mut().zip(&key) {
+            hist.commit_to((t + 1) * 2 * d).map_err(|e| e.to_string())?;
+            let hist_rows = hist.as_mut_slice();
+            for (dst, &v) in hist_rows[t * 2 * d..t * 2 * d + d].iter_mut().zip(&key) {
                 *dst = fwe_core::quant::f32_to_f16(v);
             }
-            for (dst, &v) in hist[t * 2 * d + d..(t + 1) * 2 * d].iter_mut().zip(&gate) {
+            for (dst, &v) in hist_rows[t * 2 * d + d..(t + 1) * 2 * d]
+                .iter_mut()
+                .zip(&gate)
+            {
                 *dst = fwe_core::quant::f32_to_f16(v);
             }
             let _ = idx.push_with_scratch(
@@ -5631,15 +6019,19 @@ mod state_stream_tests {
                 .mtp_indexer_history
                 .as_mut()
                 .ok_or("mtp_indexer_history")?;
-            for t in 0..m {
-                for j in 0..(2 * d) {
-                    let v = 0.03 * (((t * 5 + j + 1) % 31 + 1) as f32);
-                    hist[t * 2 * d + j] = fwe_core::quant::f32_to_f16(v);
+            hist.commit_to(m * 2 * d).map_err(|e| e.to_string())?;
+            {
+                let hist_rows = hist.as_mut_slice();
+                for t in 0..m {
+                    for j in 0..(2 * d) {
+                        let v = 0.03 * (((t * 5 + j + 1) % 31 + 1) as f32);
+                        hist_rows[t * 2 * d + j] = fwe_core::quant::f32_to_f16(v);
+                    }
                 }
             }
             let closed_pools = m / pool;
             let tail_start = closed_pools * pool;
-            let open_rows = hist[tail_start * 2 * d..m * 2 * d].to_vec();
+            let open_rows = hist.as_slice()[tail_start * 2 * d..m * 2 * d].to_vec();
             let pooled_keys: Vec<u16> = (0..closed_pools * d)
                 .map(|i| fwe_core::quant::f32_to_f16(0.04 * ((i % 23 + 1) as f32)))
                 .collect();
@@ -5660,7 +6052,8 @@ mod state_stream_tests {
             .cache()
             .mtp_indexer_history
             .as_ref()
-            .ok_or("writer mtp_indexer_history")?[..(n - 1) * 2 * cfg.indexer().head_dim()]
+            .ok_or("writer mtp_indexer_history")?
+            .as_slice()[..(n - 1) * 2 * cfg.indexer().head_dim()]
             .to_vec();
         let expected_mtp_open = writer
             .cache()
@@ -5709,7 +6102,8 @@ mod state_stream_tests {
                 .cache()
                 .mtp_indexer_history
                 .as_ref()
-                .ok_or("reader mtp_indexer_history")?[..expected_mtp_hist.len()],
+                .ok_or("reader mtp_indexer_history")?
+                .as_slice()[..expected_mtp_hist.len()],
             expected_mtp_hist.as_slice(),
             "MTP indexer history must be restored at n={n}"
         );

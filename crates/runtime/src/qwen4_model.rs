@@ -43,7 +43,7 @@ use crate::state_io::{self, HashingReader, HashingWriter, StateIoError};
 static NEXT_QWEN4_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Per-layer recurrent/KV/indexer slot for a `Qwen4Cache`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum Qwen4LayerSlot {
     Linear(Box<GdnLayerState>),
     Full {
@@ -128,6 +128,23 @@ impl Qwen4Cache {
         max_seq_len: usize,
         kv_precision: KvPrecision,
     ) -> Result<Box<Self>, Qwen4RunnerError> {
+        Self::new_boxed_with_allocator(
+            config,
+            max_seq_len,
+            kv_precision,
+            &fwe_core::elastic::EagerHeapAllocator,
+        )
+    }
+
+    /// Allocates the layer caches over `allocator`'s backing: the eager allocator commits
+    /// every layer's whole `max_seq_len` span up front, elastic allocators start empty and
+    /// grow through [`LayerCache::reserve_kv_cells`].
+    pub fn new_boxed_with_allocator(
+        config: Qwen4Config,
+        max_seq_len: usize,
+        kv_precision: KvPrecision,
+        allocator: &dyn fwe_core::elastic::ElasticAllocator,
+    ) -> Result<Box<Self>, Qwen4RunnerError> {
         if max_seq_len == 0 {
             return Err(Qwen4RunnerError::Cache(CacheError::ZeroMaxSeqLen));
         }
@@ -159,8 +176,17 @@ impl Qwen4Cache {
                     layers.push(Qwen4LayerSlot::Linear(gdn));
                 }
                 LayerKind::FullAttention => {
-                    let kv = LayerKvBuffer::new(config.attention(), max_seq_len, kv_precision)?;
-                    let indexer = QsaIndexerCache::new_boxed(config.indexer(), max_seq_len)?;
+                    let kv = LayerKvBuffer::new_with_allocator(
+                        config.attention(),
+                        max_seq_len,
+                        kv_precision,
+                        allocator,
+                    )?;
+                    let indexer = QsaIndexerCache::new_boxed_with_allocator(
+                        config.indexer(),
+                        max_seq_len,
+                        allocator,
+                    )?;
                     layers.push(Qwen4LayerSlot::Full { kv, indexer });
                 }
             }
@@ -173,12 +199,17 @@ impl Qwen4Cache {
 
         let (mtp_kv, mtp_indexer) = if config.mtp().num_hidden_layers() == 1 {
             (
-                Some(LayerKvBuffer::new(
+                Some(LayerKvBuffer::new_with_allocator(
                     config.attention(),
                     max_seq_len,
                     kv_precision,
+                    allocator,
                 )?),
-                Some(QsaIndexerCache::new_boxed(config.indexer(), max_seq_len)?),
+                Some(QsaIndexerCache::new_boxed_with_allocator(
+                    config.indexer(),
+                    max_seq_len,
+                    allocator,
+                )?),
             )
         } else {
             (None, None)
@@ -219,6 +250,29 @@ impl Qwen4Cache {
     #[must_use]
     const fn cache_id(&self) -> u64 {
         self.cache_id
+    }
+
+    /// Bytes physically backing the KV-carrying layers right now (the fixed recurrent
+    /// state is not counted).
+    #[must_use]
+    pub fn committed_kv_bytes(&self) -> usize {
+        let mut total = self
+            .mtp_kv
+            .as_ref()
+            .map_or(0, LayerKvBuffer::allocated_bytes)
+            .saturating_add(
+                self.mtp_indexer
+                    .as_deref()
+                    .map_or(0, QsaIndexerCache::committed_bytes),
+            );
+        for slot in &self.layers {
+            if let Qwen4LayerSlot::Full { kv, indexer } = slot {
+                total = total
+                    .saturating_add(kv.allocated_bytes())
+                    .saturating_add(indexer.committed_bytes());
+            }
+        }
+        total
     }
 
     /// The `(reset_epoch, write_epoch)` stamp of trunk position `pos`.
@@ -726,6 +780,65 @@ impl LayerCache for Qwen4Cache {
             total = total.saturating_add(slot_bytes);
         }
         total
+    }
+
+    fn committed_kv_bytes(&self) -> usize {
+        Qwen4Cache::committed_kv_bytes(self)
+    }
+
+    fn kv_bytes_per_cell(&self) -> usize {
+        let mut per_cell = 0_usize;
+        for slot in &self.layers {
+            if let Qwen4LayerSlot::Full { kv, .. } = slot {
+                per_cell = per_cell
+                    .saturating_add(kv.bytes_per_token())
+                    .saturating_add(QsaIndexerCache::bytes_per_token(self.config.indexer()));
+            }
+        }
+        if self.mtp_kv.is_some() {
+            per_cell = per_cell
+                .saturating_add(
+                    self.mtp_kv
+                        .as_ref()
+                        .map_or(0, LayerKvBuffer::bytes_per_token),
+                )
+                .saturating_add(QsaIndexerCache::bytes_per_token(self.config.indexer()));
+        }
+        per_cell
+    }
+
+    fn reserve_kv_cells(&mut self, target_cells: usize) -> Result<(), Self::Error> {
+        for slot in &mut self.layers {
+            if let Qwen4LayerSlot::Full { kv, indexer } = slot {
+                kv.reserve_tokens(target_cells)?;
+                indexer.reserve_tokens(target_cells)?;
+            }
+        }
+        if let Some(kv) = &mut self.mtp_kv {
+            kv.reserve_tokens(target_cells)?;
+        }
+        if let Some(idx) = &mut self.mtp_indexer {
+            idx.reserve_tokens(target_cells)?;
+        }
+        Ok(())
+    }
+
+    fn shrink_kv_cells(&mut self, keep_cells: usize) -> Result<(), Self::Error> {
+        // Every `shrink_tokens` clamps to its owner's active length, so resident tokens
+        // are never discarded.
+        for slot in &mut self.layers {
+            if let Qwen4LayerSlot::Full { kv, indexer } = slot {
+                kv.shrink_tokens(keep_cells)?;
+                indexer.shrink_tokens(keep_cells)?;
+            }
+        }
+        if let Some(kv) = &mut self.mtp_kv {
+            kv.shrink_tokens(keep_cells)?;
+        }
+        if let Some(idx) = &mut self.mtp_indexer {
+            idx.shrink_tokens(keep_cells)?;
+        }
+        Ok(())
     }
 }
 
@@ -1546,6 +1659,7 @@ pub struct Qwen4Runner {
     max_seq_len: usize,
     kv_precision: KvPrecision,
     family: SeqFamily,
+    allocator: std::sync::Arc<dyn fwe_core::elastic::ElasticAllocator>,
     /// The bound conversation: layer caches plus the hidden columns the next step reads.
     seq: Box<SeqState<Qwen4Cache>>,
     scratch: Box<Qwen4Scratch>,
@@ -1573,6 +1687,22 @@ impl Qwen4Runner {
         max_seq_len: usize,
         kv_precision: KvPrecision,
     ) -> Result<Box<Self>, Qwen4RunnerError> {
+        Self::new_boxed_with_allocator(
+            config,
+            max_seq_len,
+            kv_precision,
+            std::sync::Arc::new(fwe_core::elastic::EagerHeapAllocator),
+        )
+    }
+
+    /// Allocates the runner over `allocator`'s backing: the bound sequence and every
+    /// sequence created for later conversations ([`ModelRunner::new_sequence`]) use it.
+    pub fn new_boxed_with_allocator(
+        config: Qwen4Config,
+        max_seq_len: usize,
+        kv_precision: KvPrecision,
+        allocator: std::sync::Arc<dyn fwe_core::elastic::ElasticAllocator>,
+    ) -> Result<Box<Self>, Qwen4RunnerError> {
         let dims = Qwen4ScratchDims::from_config(&config, max_seq_len)?;
         let rope = RopeTable::from_spec(config.rope());
         let num_layers = config.num_layers();
@@ -1581,7 +1711,14 @@ impl Qwen4Runner {
             .and_then(|n| n.checked_add(4))
             .ok_or(Qwen4RunnerError::Cache(CacheError::CapacityOverflow))?;
         let family = SeqFamily::unique();
-        let seq = Self::allocate_sequence(&config, dims, max_seq_len, kv_precision, family)?;
+        let seq = Self::allocate_sequence_with_allocator(
+            &config,
+            dims,
+            max_seq_len,
+            kv_precision,
+            family,
+            &*allocator,
+        )?;
         let scratch = Qwen4Scratch::new_boxed(dims, config.vocab_size());
         Ok(Box::new(Self {
             config,
@@ -1590,6 +1727,7 @@ impl Qwen4Runner {
             max_seq_len,
             kv_precision,
             family,
+            allocator,
             seq,
             scratch,
             projected_logit_cols: 0,
@@ -1607,14 +1745,20 @@ impl Qwen4Runner {
         }))
     }
 
-    fn allocate_sequence(
+    fn allocate_sequence_with_allocator(
         config: &Qwen4Config,
         dims: Qwen4ScratchDims,
         max_seq_len: usize,
         kv_precision: KvPrecision,
         family: SeqFamily,
+        allocator: &dyn fwe_core::elastic::ElasticAllocator,
     ) -> Result<Box<SeqState<Qwen4Cache>>, Qwen4RunnerError> {
-        let cache = Qwen4Cache::new_boxed(config.clone(), max_seq_len, kv_precision)?;
+        let cache = Qwen4Cache::new_boxed_with_allocator(
+            config.clone(),
+            max_seq_len,
+            kv_precision,
+            allocator,
+        )?;
         SeqState::new(family, cache, dims.hc_dim, MAX_BATCH_COLUMNS, dims.hc_dim)
             .ok_or(Qwen4RunnerError::Cache(CacheError::CapacityOverflow))
     }
@@ -4502,13 +4646,30 @@ impl ModelRunner for Qwen4Runner {
     type Error = Qwen4RunnerError;
 
     fn new_sequence(&self) -> Result<Box<SeqState<Self::Cache>>, Self::Error> {
-        Self::allocate_sequence(
+        Self::allocate_sequence_with_allocator(
             &self.config,
             self.dims,
             self.max_seq_len,
             self.kv_precision,
             self.family,
+            &*self.allocator,
         )
+    }
+
+    fn kv_bytes_per_cell(&self) -> usize {
+        self.seq.cache().kv_bytes_per_cell()
+    }
+
+    fn committed_kv_bytes(&self) -> usize {
+        self.seq.cache().committed_kv_bytes()
+    }
+
+    fn reserve_kv_cells(&mut self, target_cells: usize) -> Result<(), Self::Error> {
+        self.seq.cache_mut().reserve_kv_cells(target_cells)
+    }
+
+    fn shrink_kv_cells(&mut self, keep_cells: usize) -> Result<(), Self::Error> {
+        self.seq.cache_mut().shrink_kv_cells(keep_cells)
     }
 
     fn swap_sequence(&mut self, seq: &mut Box<SeqState<Self::Cache>>) -> Result<(), Self::Error> {
@@ -6545,6 +6706,66 @@ mod tests {
             Some(ple),
             MtpSpec::new(1, false),
         )
+    }
+
+    #[test]
+    fn elastic_backing_matches_eager_bit_for_bit_across_the_sequence_lifecycle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = tiny_qwen4_config()?;
+        let mut eager_w = SyntheticQwen4Weights::new(cfg.clone());
+        let mut elastic_w = SyntheticQwen4Weights::new(cfg.clone());
+        let mut eager = Qwen4Runner::new_boxed(cfg.clone(), 64, KvPrecision::F32)?;
+        let mut elastic = Qwen4Runner::new_boxed_with_allocator(
+            cfg,
+            64,
+            KvPrecision::F32,
+            std::sync::Arc::new(fwe_core::elastic::ElasticHeapAllocator),
+        )?;
+        assert_eq!(elastic.committed_kv_bytes(), 0);
+        assert!(elastic.kv_bytes_per_cell() > 0);
+
+        let tokens = [5_u32, 9, 2, 11, 14, 7, 3, 19, 21];
+        let mut eager_logits = Vec::new();
+        let mut elastic_logits = Vec::new();
+        for (i, &tok) in tokens.iter().enumerate() {
+            let e = eager.forward_columns(&mut eager_w, &[tok])?.to_vec();
+            let l = elastic.forward_columns(&mut elastic_w, &[tok])?.to_vec();
+            if i % 3 == 2 {
+                eager_logits.extend_from_slice(&e);
+                elastic_logits.extend_from_slice(&l);
+            }
+        }
+        assert_eq!(eager_logits, elastic_logits);
+        assert!(elastic.committed_kv_bytes() > 0);
+
+        // Reserve past the sequence (`64` is a multiple of `compress_ratio == 4`, so exact
+        // committed bytes on `ElasticHeapAllocator` must equal `64 * kv_bytes_per_cell()`,
+        // including `mtp_kv` and `mtp_indexer`), then shrink with `keep_cells = 0` below
+        // `tokens.len()` to verify the live-cursor clamp across trunk and MTP buffers.
+        elastic.reserve_kv_cells(64)?;
+        let reserved = elastic.committed_kv_bytes();
+        assert_eq!(
+            reserved,
+            64 * elastic.kv_bytes_per_cell(),
+            "committed_kv_bytes must include trunk and MTP KV + indexer buffers exactly"
+        );
+        elastic.shrink_kv_cells(0)?;
+        assert!(elastic.committed_kv_bytes() > 0);
+        assert!(elastic.committed_kv_bytes() < reserved);
+
+        // Decode continues bit-identically after the reserve/shrink cycle.
+        let mut eager_tail = Vec::new();
+        let mut elastic_tail = Vec::new();
+        for &tok in &[8_u32, 13, 4] {
+            eager_tail.extend_from_slice(eager.forward_columns(&mut eager_w, &[tok])?);
+            elastic_tail.extend_from_slice(elastic.forward_columns(&mut elastic_w, &[tok])?);
+        }
+        assert_eq!(eager_tail, elastic_tail);
+
+        elastic.reset(&mut elastic_w)?;
+        elastic.shrink_kv_cells(0)?;
+        assert_eq!(elastic.committed_kv_bytes(), 0);
+        Ok(())
     }
 
     #[test]
