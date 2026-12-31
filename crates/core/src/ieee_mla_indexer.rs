@@ -1161,6 +1161,17 @@ impl IeeeDsaSlotCache {
         })
     }
 
+    /// Resets `slot_id` back to sequence length `0`, zeroing its open-pool rows and sequence cursor.
+    pub fn reset_slot(&mut self, slot_id: usize) -> Result<(), IeeeMlaIndexerError> {
+        let empty = IeeeDsaSlotSnapshot {
+            seq_len: 0,
+            latent_rows: Vec::new(),
+            open_rows: Vec::new(),
+            pooled_keys: Vec::new(),
+        };
+        self.restore_slot(slot_id, &empty)
+    }
+
     /// Restores `slot_id` from a snapshot captured at any `N mod 4` phase.
     pub fn restore_slot(
         &mut self,

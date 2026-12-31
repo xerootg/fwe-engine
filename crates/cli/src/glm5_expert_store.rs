@@ -21,10 +21,14 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use fwe_core::backend::{BackendError as CoreBackendError, SharedHostRegion};
 use fwe_core::expert_bank::{BankGroupLayout, EvictionPolicy, Routing, RoutingKind};
 use fwe_core::ggml_dot::{DotMatrix, DotWeight};
 use fwe_core::glm5::{Glm5Config, Glm5Ffn};
 use fwe_core::glm5_ffn::{FfnError, RoutedExpertSource, SwiGlu};
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use fwe_core::ieee_lane32::IeeeDotWeight;
 use fwe_expert_store::bank::{Lookup, StoreBank, groups_of};
 use fwe_expert_store::error::Error as BankError;
 use fwe_expert_store::file::{IoMode, StoreFile, release_pages};
@@ -489,7 +493,7 @@ impl Bank {
 }
 
 /// One matrix of a record: how it is quantized and where it lies in the record.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Part {
     weight: DotWeight,
     range: Range<usize>,
@@ -551,7 +555,7 @@ impl Part {
 
 /// The routed experts of one MoE layer, served from the store's bank. A layer's weights hold
 /// their own, so handing a layer out needs no lookup and can meet no absence.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct BankedLayer {
     bank: Arc<Bank>,
     layer: u32,
@@ -564,6 +568,21 @@ pub(crate) struct BankedLayer {
     gate: Part,
     up: Part,
     down: Part,
+}
+
+/// Device-mapping layout of one MoE layer inside the shared host [`fwe_expert_store::region::BankRegion`].
+#[cfg(any(feature = "cuda", feature = "hip"))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BankedLayerGpuLayout {
+    pub(crate) group_offset: usize,
+    pub(crate) group_region_bytes: usize,
+    pub(crate) slot_stride_bytes: u64,
+    pub(crate) gate_offset: usize,
+    pub(crate) up_offset: usize,
+    pub(crate) down_offset: usize,
+    pub(crate) gate_weight: IeeeDotWeight,
+    pub(crate) up_weight: IeeeDotWeight,
+    pub(crate) down_weight: IeeeDotWeight,
 }
 
 impl BankedLayer {
@@ -592,6 +611,181 @@ impl BankedLayer {
             up: new(ExpertMatrix::Up, inter, hidden)?,
             down: new(ExpertMatrix::Down, hidden, inter)?,
         })
+    }
+
+    /// Returns a [`SharedHostRegion`] pin over the shared `BankRegion` backing this bank for
+    /// one-time registration via [`fwe_core::backend::DeviceAllocator::register_host`].
+    #[cfg(any(feature = "cuda", feature = "hip"))]
+    pub(crate) fn shared_host_pin(&self) -> Result<SharedHostRegion, CoreBackendError> {
+        let state = self
+            .bank
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.bank.region().shared_host_pin()
+    }
+
+    /// Returns byte offsets, strides, and quantization types for binding this MoE layer into
+    /// [`fwe_runtime::glm5_gpu::Glm5GpuMoeWeights::BankMapped`].
+    #[cfg(any(feature = "cuda", feature = "hip"))]
+    pub(crate) fn gpu_layout(&self) -> Result<BankedLayerGpuLayout, String> {
+        let state = self
+            .bank
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let group_reg = state
+            .bank
+            .region()
+            .layout()
+            .groups()
+            .get(self.group)
+            .ok_or_else(|| format!("layer {}: bank group {} missing", self.layer, self.group))?;
+        let n_slots = usize::try_from(group_reg.n_slots())
+            .map_err(|_| format!("layer {}: bank slot count overflow", self.layer))?;
+        let group_region_bytes = n_slots
+            .checked_mul(group_reg.stride())
+            .ok_or_else(|| format!("layer {}: bank group byte length overflow", self.layer))?;
+        let slot_stride_bytes = u64::try_from(group_reg.stride())
+            .map_err(|_| format!("layer {}: bank stride overflow", self.layer))?;
+        let gate_weight = IeeeDotWeight::try_from(self.gate.weight.quant_type())
+            .map_err(|err| format!("layer {} gate: {err}", self.layer))?;
+        let up_weight = IeeeDotWeight::try_from(self.up.weight.quant_type())
+            .map_err(|err| format!("layer {} up: {err}", self.layer))?;
+        let down_weight = IeeeDotWeight::try_from(self.down.weight.quant_type())
+            .map_err(|err| format!("layer {} down: {err}", self.layer))?;
+        Ok(BankedLayerGpuLayout {
+            group_offset: group_reg.offset(),
+            group_region_bytes,
+            slot_stride_bytes,
+            gate_offset: self.gate.range.start,
+            up_offset: self.up.range.start,
+            down_offset: self.down.range.start,
+            gate_weight,
+            up_weight,
+            down_weight,
+        })
+    }
+
+    /// Makes resident the experts of the longest contiguous column run starting at `from_col`
+    /// (`expert_ids` has length `n_cols * top_k`), writes each `(col, k)` pair's resident bank
+    /// slot index into `out_slots[..run_cols * top_k]`, and returns `run_cols` (`>= 1`).
+    ///
+    /// Callers driving a GPU backend must synchronize their execution stream before invoking this
+    /// method so no in-flight GPU kernel reads a bank slot evicted and overwritten by `fill`.
+    #[cfg(any(feature = "cuda", feature = "hip"))]
+    pub(crate) fn retain_and_resolve_slots(
+        &self,
+        expert_ids: &[u32],
+        top_k: usize,
+        from_col: usize,
+        out_slots: &mut [u32],
+    ) -> Result<usize, FfnError> {
+        let mut state = self.lock()?;
+        let BankState {
+            bank,
+            lookup,
+            union,
+            seen,
+            stamp,
+            runs,
+            records_read,
+        } = &mut *state;
+        if top_k == 0 || !expert_ids.len().is_multiple_of(top_k) {
+            return Err(FfnError::InvalidShape(
+                "bank slot resolution expert_ids length is not a multiple of top_k",
+            ));
+        }
+        let columns = expert_ids.len() / top_k;
+        if from_col >= columns {
+            return Err(FfnError::InvalidShape(
+                "bank slot resolution starting column out of range",
+            ));
+        }
+        let group = bank.geometry().groups().get(self.group).ok_or_else(|| {
+            FfnError::Source(format!(
+                "layer {}: no group of the bank holds its records",
+                self.layer
+            ))
+        })?;
+        let capacity = usize::try_from(group.n_slots()).map_err(|_| {
+            FfnError::Source(format!(
+                "layer {}: more slots than this target counts",
+                self.layer
+            ))
+        })?;
+        let no_expert = |id: usize| FfnError::NoExpert {
+            id,
+            experts: self.experts,
+        };
+        *stamp = stamp.wrapping_add(1);
+        if *stamp == 0 {
+            seen.fill(0);
+            *stamp = 1;
+        }
+        union.clear();
+        let mut served = 0usize;
+        while from_col + served < columns {
+            let col_ids = &expert_ids[(from_col + served) * top_k..(from_col + served + 1) * top_k];
+            let mut fresh = 0usize;
+            for &id_u32 in col_ids {
+                let id = id_u32 as usize;
+                fresh += usize::from(seen.get(id).ok_or(no_expert(id))? != stamp);
+            }
+            if union.len() + fresh > capacity {
+                break;
+            }
+            for &id_u32 in col_ids {
+                let id = id_u32 as usize;
+                let visit = seen.get_mut(id).ok_or(no_expert(id))?;
+                if *visit != *stamp {
+                    *visit = *stamp;
+                    union.push(id_u32);
+                }
+            }
+            served += 1;
+        }
+        if served == 0 {
+            let first = &expert_ids[from_col * top_k..(from_col + 1) * top_k];
+            let distinct = first
+                .iter()
+                .enumerate()
+                .filter(|(i, id)| !first[..*i].contains(id))
+                .count();
+            return Err(FfnError::Source(format!(
+                "layer {}: a column selects {distinct} experts and the bank holds {capacity}",
+                self.layer
+            )));
+        }
+        let pairs = served * top_k;
+        if out_slots.len() < pairs {
+            return Err(FfnError::InvalidShape(
+                "bank slot resolution output slice too small",
+            ));
+        }
+        bank.lookup(lookup, self.layer, RoutingKind::Applied, union)
+            .map_err(|err| self.unserved(&err))?;
+        let filled = bank
+            .fill(&self.bank.file, lookup)
+            .map_err(|err| self.unserved(&err))?;
+        *runs += 1;
+        *records_read += u64::try_from(filled.read).unwrap_or(u64::MAX);
+
+        let run_ids = &expert_ids[from_col * top_k..(from_col + served) * top_k];
+        for (dst, &eid) in out_slots[..pairs].iter_mut().zip(run_ids.iter()) {
+            let slot = bank
+                .expert_bank()
+                .resident_slot(self.layer, eid)
+                .map_err(|err| FfnError::Source(format!("layer {}: {err}", self.layer)))?
+                .ok_or_else(|| {
+                    FfnError::Source(format!(
+                        "layer {}: expert {eid} is not resident after bank fill",
+                        self.layer
+                    ))
+                })?;
+            *dst = slot;
+        }
+        Ok(served)
     }
 
     /// What the run did through the bank so far. It waits for the lock instead of failing, so
@@ -1102,6 +1296,10 @@ mod tests {
                         max_seq_len: 16,
                         kv_precision: None,
                         gpu_vram_bytes: 0,
+                        gpu_backend: None,
+                        glm_prefill_policy:
+                            fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+                        initial_slots: 1,
                         fpga_cfg: None,
                         use_speculative: false,
                         accel_qsa: true,
@@ -1166,6 +1364,9 @@ mod tests {
                 max_seq_len: 16,
                 kv_precision: None,
                 gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
                 fpga_cfg: None,
                 use_speculative: false,
                 accel_qsa: true,

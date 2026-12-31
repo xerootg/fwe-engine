@@ -13,6 +13,7 @@ mod fpga_queue_bench;
 mod gdn_bench;
 mod gguf_model;
 mod glm5_expert_store;
+mod glm5_gpu_model;
 mod glm5_model;
 mod hc_bench;
 mod json_schema;
@@ -125,6 +126,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "verify-nvrtc" => verify_nvrtc::cmd_verify_nvrtc(&args[1..]),
         "verify-hip-rtc" => verify_hip_rtc::cmd_verify_hip_rtc(&args[1..]),
         "verify-hip" => verify_hip::cmd_verify_hip(&args[1..]),
+        "verify-glm-decode" => glm5_gpu_model::cmd_verify_glm_decode(&args[1..]),
         "probe-node" => probe_node::cmd_probe_node(&args[1..]),
         "verify-fpga" => cmd_verify_fpga(&args[1..]),
         "bench-fpga-calls" => fpga_call_bench::cmd_bench_fpga_calls(&args[1..]),
@@ -210,6 +212,7 @@ fn print_usage() {
         "  verify-nvrtc --arch 86,90,121      Compile every CUDA kernel unit with NVRTC (no GPU needed)\n\
            verify-hip-rtc --arch gfx1151      Compile every HIP kernel unit with hipRTC (no GPU needed)\n\
            verify-hip [--expect-profile FILE] Initialize the HIP device, run its arithmetic probes, print the profile\n\
+           verify-glm-decode <path.gguf> [--gpu-backend auto|cuda|hip] [--glm-prefill-order int8-tile|lane32|both] [--expert-store]  Verify GLM-5.3-Flash GPU decode bit-exact against IeeeLane32/IeeeInt8Tile oracle\n\
            probe-node [--sysfs-root DIR] [--bench-mib N | --no-bench]  Emit one-line JSON node capability probe"
     );
     println!(
@@ -1090,7 +1093,7 @@ pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Er
 /// text. `print_usage` prints it as the tail of the `generate` line (whose positional part
 /// also advertises model bundles), and `generate_usage` prints it in the errors that refuse
 /// the subcommand's arguments (where the checkpoint has not been opened yet).
-const GENERATE_ARGS: &str = "(--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]";
+const GENERATE_ARGS: &str = "(--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]";
 
 /// How `fwe generate` is called, for the errors that refuse its arguments.
 fn generate_usage() -> String {
@@ -1109,6 +1112,8 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let mut max_seq_len: usize = 2048;
     let mut kv_precision: Option<KvPrecision> = None;
     let mut gpu_vram_mib: u64 = 0;
+    let mut gpu_backend: Option<glm5_gpu_model::GpuBackendChoice> = None;
+    let mut glm_prefill_policy = fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default();
     let mut fpga_dev: Option<String> = None;
     let mut fpga_bdf: Option<String> = None;
     let mut fpga_share: Option<f64> = None;
@@ -1181,6 +1186,16 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                     .get(i)
                     .ok_or("--gpu-vram-mib requires a value")?
                     .parse()?;
+            }
+            "--gpu-backend" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--gpu-backend requires a value")?;
+                gpu_backend = Some(glm5_gpu_model::GpuBackendChoice::parse(raw)?);
+            }
+            "--glm-prefill-order" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--glm-prefill-order requires a value")?;
+                glm_prefill_policy = glm5_gpu_model::parse_glm_prefill_order(raw)?;
             }
             "--fpga-dev" => {
                 i += 1;
@@ -1405,6 +1420,9 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             max_seq_len,
             kv_precision,
             gpu_vram_bytes,
+            gpu_backend,
+            glm_prefill_policy,
+            initial_slots: 1,
             fpga_cfg: fpga_cfg.as_ref(),
             use_speculative,
             accel_qsa: !no_cuda_qsa,

@@ -1179,7 +1179,7 @@ fn resolve_sched_policy(flags: SchedCliFlags) -> Result<SchedPolicy, String> {
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [--elastic-kv [--elastic-kv-refuse] [--elastic-kv-floor-mib N] [--elastic-kv-stream-max N] [--elastic-kv-floor-cells N] [--elastic-kv-gen-reserve N] [--elastic-kv-margin N] [--elastic-kv-shrink N]] [(-cram | --cache-ram) MIB] [--cache-disk DIR [--cache-disk-mib MIB] [--cache-disk-min-free-pct PCT] [--cache-disk-queue N] [--cache-disk-stream-mib MIB]] [--shutdown-timeout-ms MS] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [--elastic-kv [--elastic-kv-refuse] [--elastic-kv-floor-mib N] [--elastic-kv-stream-max N] [--elastic-kv-floor-cells N] [--elastic-kv-gen-reserve N] [--elastic-kv-margin N] [--elastic-kv-shrink N]] [(-cram | --cache-ram) MIB] [--cache-disk DIR [--cache-disk-mib MIB] [--cache-disk-min-free-pct PCT] [--cache-disk-queue N] [--cache-disk-stream-mib MIB]] [--shutdown-timeout-ms MS] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
@@ -1194,6 +1194,8 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut sched_flags = SchedCliFlags::default();
     let mut kv_precision: Option<KvPrecision> = None;
     let mut gpu_vram_mib: u64 = 0;
+    let mut gpu_backend: Option<crate::glm5_gpu_model::GpuBackendChoice> = None;
+    let mut glm_prefill_policy = fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default();
     let mut fpga_dev: Option<String> = None;
     let mut fpga_bdf: Option<String> = None;
     let mut fpga_share: Option<f64> = None;
@@ -1341,6 +1343,16 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
                     .get(i)
                     .ok_or("--gpu-vram-mib requires a value")?
                     .parse()?;
+            }
+            "--gpu-backend" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--gpu-backend requires a value")?;
+                gpu_backend = Some(crate::glm5_gpu_model::GpuBackendChoice::parse(raw)?);
+            }
+            "--glm-prefill-order" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--glm-prefill-order requires a value")?;
+                glm_prefill_policy = crate::glm5_gpu_model::parse_glm_prefill_order(raw)?;
             }
             "--fpga-dev" => {
                 i += 1;
@@ -1725,13 +1737,6 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         return Err("--default-max-tokens must be >= 1".into());
     }
     default_sampling.validate()?;
-    if parallel > 1 && gpu_vram_mib > 0 {
-        return Err(
-            "--parallel above 1 needs host-resident conversation state, but \
-             --gpu-vram-mib keeps KV and recurrent state on the GPU, which holds one conversation"
-                .into(),
-        );
-    }
     let use_speculative = use_mtp || spec_ngram > 0;
     if let Some(dm) = spec_draft_max {
         if !use_speculative {
@@ -1850,6 +1855,9 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             max_seq_len,
             kv_precision,
             gpu_vram_bytes,
+            gpu_backend,
+            glm_prefill_policy,
+            initial_slots: parallel.max(1),
             fpga_cfg: fpga_cfg.as_ref(),
             use_speculative,
             accel_qsa: !no_cuda_qsa,
@@ -1858,6 +1866,12 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             allocator: elastic_allocator,
         },
     )?;
+    if parallel > 1 && !engine.supports_multi_slot() {
+        return Err(
+            "--parallel above 1 needs multi-slot conversation state, which this single-conversation GPU backend does not support"
+                .into(),
+        );
+    }
     if signal_watch.is_triggered() {
         eprintln!("fwe serve: shutdown requested during startup, exiting");
         return Ok(());
@@ -2991,6 +3005,20 @@ fn serve_order_id(placement: ComputePlacement) -> Option<String> {
                 None
             }
         }
+        ComputePlacement::SingleGpuIeee {
+            int8_tile_prefill: false,
+        } => Some(
+            fwe_core::reference_order::ReferenceOrder::IeeeLane32
+                .order_id()
+                .to_owned(),
+        ),
+        ComputePlacement::SingleGpuIeee {
+            int8_tile_prefill: true,
+        } => Some(
+            fwe_core::reference_order::ReferenceOrder::IeeeLane32Int8Tile
+                .order_id()
+                .to_owned(),
+        ),
         ComputePlacement::SingleCpu => cfg!(target_arch = "aarch64")
             .then(|| fwe_backend_cpu::REFERENCE_ORDER.order_id().to_owned()),
     }

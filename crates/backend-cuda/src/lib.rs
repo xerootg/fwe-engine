@@ -24,12 +24,19 @@ mod sys;
 
 use core::ffi::CStr;
 
+use fwe_backend_gpu_kernels::{CUDA_PRELUDE, DeviceProbeResults};
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use fwe_backend_gpu_kernels::{
+    DEVICE_PROBE_ENTRY_POINTS, DEVICE_PROBE_INPUTS, DEVICE_PROBE_UNIT, verify_device_probe_readback,
+};
 use fwe_core::attention::{AttentionColumn, KvPrecision};
+#[cfg(all(feature = "cuda", target_os = "linux"))]
+use fwe_core::backend::CompileOptions;
 use fwe_core::backend::DevicePtr;
 use fwe_core::backend::{
-    BackendError, CompiledModule, DeviceAllocator, DeviceCapabilities, DigestHook, FnHandle,
-    HostBuffer, HostKind, KernelArg, Launch, MemoryTopology, ModuleHandle, SharedHostRegion,
-    StreamHandle,
+    BackendError, CompiledModule, DeviceAllocator, DeviceCapabilities, DeviceCodeCompiler,
+    DeviceTarget, DeviceTransfer, DigestHook, FnHandle, GpuDeviceBackend, HostBuffer, HostKind,
+    KernelArg, Launch, MemoryTopology, ModuleHandle, SharedHostRegion, StreamHandle,
 };
 use fwe_core::config::{AttentionSpec, LinearAttentionSpec};
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -55,7 +62,7 @@ use core::ffi::c_void;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use std::sync::Arc;
 
-use crate::nvrtc::{ComputeArch, CudaTarget};
+use crate::nvrtc::{ComputeArch, CudaTarget, NvrtcCompiler};
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use crate::raii::CudaEvent;
 #[cfg(all(feature = "cuda", target_os = "linux"))]
@@ -375,6 +382,7 @@ struct LiveCudaState {
     registered_regions: Vec<CudaRegisteredRegion>,
     user_modules: Vec<LoadedCudaModule>,
     user_functions: Vec<ResolvedCudaFunction>,
+    probe: Option<DeviceProbeResults>,
 }
 
 /// Safe handle for an initialized CUDA device context and RAII VRAM weight arena.
@@ -395,6 +403,115 @@ impl CudaBackend {
     pub fn initialize(profile: CudaDeviceProfile) -> Result<Self, BackendError> {
         let budget = profile.capabilities().memory_bytes();
         Self::initialize_with_limits(0, budget, DEFAULT_MAX_IN_DIM, DEFAULT_MAX_OUT_DIM)
+    }
+
+    /// Initializes CUDA device `device_ordinal` for strict `IeeeLane32` execution with minimal
+    /// legacy staging and runs [`DEVICE_PROBE_UNIT`] under [`CompileOptions::ieee_lane32`],
+    /// refusing any out-of-contract GPU or driver loudly at initialization.
+    ///
+    /// When `explicit_budget_bytes` is `None`, reserves 90% of currently free VRAM.
+    pub fn initialize_ieee_lane32(
+        device_ordinal: usize,
+        explicit_budget_bytes: Option<u64>,
+    ) -> Result<Self, BackendError> {
+        if explicit_budget_bytes == Some(0) {
+            return Err(BackendError::InvalidCapability(
+                "CUDA memory budget must be > 0",
+            ));
+        }
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let budget = match explicit_budget_bytes {
+                Some(b) => b,
+                None => {
+                    let ctx = CudaContext::retain(device_ordinal)?;
+                    let (free_bytes, _) = ctx.mem_info()?;
+                    (free_bytes / 10).saturating_mul(9).max(1)
+                }
+            };
+            let mut backend = Self::initialize_with_limits(device_ordinal, budget, 1, 1)?;
+            let probe = backend.run_device_probes()?;
+            backend.live.probe = Some(probe);
+            Ok(backend)
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (device_ordinal, explicit_budget_bytes);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature (or non-Linux target)",
+            ))
+        }
+    }
+
+    /// Device arithmetic probe results captured when initialized via [`Self::initialize_ieee_lane32`].
+    #[must_use]
+    pub fn device_probe(&self) -> Option<&DeviceProbeResults> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.live.probe.as_ref()
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = self;
+            None
+        }
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn run_device_probes(&mut self) -> Result<DeviceProbeResults, BackendError> {
+        let compiler = NvrtcCompiler;
+        let opts = CompileOptions::ieee_lane32().with_prelude(CUDA_PRELUDE);
+        let compiled = compiler.compile(&DEVICE_PROBE_UNIT, self.profile.target().id(), &opts)?;
+        let module = self.load_module(&compiled)?;
+        let [raw_entry, probe_entry] = DEVICE_PROBE_ENTRY_POINTS;
+        let raw_func = self.function(module, raw_entry)?;
+        let func = self.function(module, probe_entry)?;
+
+        let mut input_bytes = [0_u8; 32];
+        for (dst, word) in input_bytes
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(DEVICE_PROBE_INPUTS)
+        {
+            *dst = word.to_le_bytes();
+        }
+        let d_in = self.alloc_device(32)?;
+        let d_out = match self.alloc_device(32) {
+            Ok(ptr) => ptr,
+            Err(err) => {
+                let _ = self.free_device(d_in);
+                return Err(err);
+            }
+        };
+        let mut out_bytes = [0_u8; 32];
+        let run_res = (|| -> Result<(), BackendError> {
+            self.copy_host_to_device(d_in, &input_bytes)?;
+            self.launch(
+                raw_func,
+                [1, 1, 1],
+                [32, 1, 1],
+                0,
+                &[KernelArg::DevPtr(d_in), KernelArg::DevPtr(d_out)],
+                StreamHandle::DEFAULT,
+            )?;
+            self.launch(
+                func,
+                [1, 1, 1],
+                [32, 1, 1],
+                0,
+                &[KernelArg::DevPtr(d_in), KernelArg::DevPtr(d_out)],
+                StreamHandle::DEFAULT,
+            )?;
+            self.synchronize(StreamHandle::DEFAULT)?;
+            self.copy_device_to_host(d_out, &mut out_bytes)
+        })();
+        let free_out = self.free_device(d_out);
+        let free_in = self.free_device(d_in);
+        run_res?;
+        free_out?;
+        free_in?;
+        verify_device_probe_readback(&out_bytes)
     }
 
     /// Initializes CUDA device `device_ordinal` with an explicit VRAM budget and staging limits.
@@ -546,6 +663,7 @@ impl CudaBackend {
                     registered_regions: Vec::new(),
                     user_modules: Vec::new(),
                     user_functions: Vec::new(),
+                    probe: None,
                 },
             })
         }
@@ -3386,6 +3504,197 @@ impl DigestHook for CudaBackend {
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         {
             let _ = (ptr, bytes);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+}
+
+impl DeviceTransfer for CudaBackend {
+    fn copy_host_to_device(&mut self, dst: DevicePtr, src: &[u8]) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            if dst.is_read_only() {
+                return Err(BackendError::InvalidCapability(
+                    "CUDA copy_host_to_device refuses read-only DevicePtr",
+                ));
+            }
+            if src.len() > dst.byte_len() {
+                return Err(BackendError::BufferBoundsExceeded {
+                    buffer_len: dst.byte_len(),
+                    offset: 0,
+                    len: src.len(),
+                });
+            }
+            self.validate_live_device_range(dst)?;
+            // SAFETY: `dst` was validated as live and writable in `self`, and `src.len() <= dst.byte_len()`.
+            unsafe { self.live.ctx.write_bytes(dst.raw(), src, &self.live.stream) }
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (dst, src);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    fn copy_device_to_host(&self, src: DevicePtr, dst: &mut [u8]) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            if dst.len() > src.byte_len() {
+                return Err(BackendError::BufferBoundsExceeded {
+                    buffer_len: src.byte_len(),
+                    offset: 0,
+                    len: dst.len(),
+                });
+            }
+            self.validate_live_device_range(src)?;
+            // SAFETY: `src` was validated as live in `self`, and `dst.len() <= src.byte_len()`.
+            unsafe {
+                self.live
+                    .ctx
+                    .readback_bytes(src.raw(), dst, &self.live.stream)
+            }
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (src, dst);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    fn copy_device_to_device(
+        &mut self,
+        dst: DevicePtr,
+        src: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            if stream != StreamHandle::DEFAULT {
+                return Err(BackendError::InvalidCapability("unknown CUDA StreamHandle"));
+            }
+            if dst.is_read_only() {
+                return Err(BackendError::InvalidCapability(
+                    "CUDA copy_device_to_device refuses read-only destination DevicePtr",
+                ));
+            }
+            if bytes > dst.byte_len() {
+                return Err(BackendError::BufferBoundsExceeded {
+                    buffer_len: dst.byte_len(),
+                    offset: 0,
+                    len: bytes,
+                });
+            }
+            if bytes > src.byte_len() {
+                return Err(BackendError::BufferBoundsExceeded {
+                    buffer_len: src.byte_len(),
+                    offset: 0,
+                    len: bytes,
+                });
+            }
+            let bytes_u64 = u64::try_from(bytes)
+                .map_err(|_| BackendError::InvalidCapability("CUDA D2D copy length overflow"))?;
+            let src_end =
+                src.raw()
+                    .checked_add(bytes_u64)
+                    .ok_or(BackendError::InvalidCapability(
+                        "CUDA D2D src range overflow",
+                    ))?;
+            let dst_end =
+                dst.raw()
+                    .checked_add(bytes_u64)
+                    .ok_or(BackendError::InvalidCapability(
+                        "CUDA D2D dst range overflow",
+                    ))?;
+            if bytes > 0 && src.raw() < dst_end && dst.raw() < src_end {
+                return Err(BackendError::InvalidCapability(
+                    "CUDA copy_device_to_device refuses overlapping ranges",
+                ));
+            }
+            self.validate_live_device_range(src)?;
+            self.validate_live_device_range(dst)?;
+            // SAFETY: both ranges are validated as live and non-overlapping, and `dst` is writable.
+            unsafe {
+                self.live
+                    .ctx
+                    .copy_d2d_async(dst.raw(), src.raw(), bytes, &self.live.stream)
+            }
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (dst, src, bytes, stream);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+
+    fn zero_device(&mut self, dst: DevicePtr, stream: StreamHandle) -> Result<(), BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            if stream != StreamHandle::DEFAULT {
+                return Err(BackendError::InvalidCapability("unknown CUDA StreamHandle"));
+            }
+            if dst.is_read_only() {
+                return Err(BackendError::InvalidCapability(
+                    "CUDA zero_device refuses read-only DevicePtr",
+                ));
+            }
+            self.validate_live_device_range(dst)?;
+            // SAFETY: `dst` was validated as live and writable in `self`.
+            unsafe {
+                self.live
+                    .ctx
+                    .zero_bytes_async(dst.raw(), dst.byte_len(), &self.live.stream)
+            }
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (dst, stream);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `cuda` feature",
+            ))
+        }
+    }
+}
+
+impl GpuDeviceBackend for CudaBackend {
+    fn target(&self) -> &dyn DeviceTarget {
+        self.profile.target()
+    }
+
+    fn capabilities(&self) -> &DeviceCapabilities {
+        self.profile.capabilities()
+    }
+
+    fn compiler(&self) -> &dyn DeviceCodeCompiler {
+        static COMPILER: NvrtcCompiler = NvrtcCompiler;
+        &COMPILER
+    }
+
+    fn kernel_prelude(&self) -> &'static str {
+        CUDA_PRELUDE
+    }
+
+    fn upload_readonly_weight(&mut self, bytes: &[u8]) -> Result<DevicePtr, BackendError> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let ptr = self.alloc_device(bytes.len())?;
+            if let Err(err) = self.copy_host_to_device(ptr, bytes) {
+                let _ = self.free_device(ptr);
+                return Err(err);
+            }
+            DevicePtr::new_read_only(ptr.raw(), ptr.byte_len())
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = bytes;
             Err(BackendError::HardwareUnavailable(
                 "compiled without `cuda` feature",
             ))

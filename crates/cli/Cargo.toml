@@ -17,11 +17,14 @@ workspace = true
 default = []
 cuda = ["fwe-backend-cuda/cuda"]
 hip = ["fwe-backend-hip/hip"]
+cuda-device-tests = ["cuda", "fwe-backend-cuda/cuda-device-tests"]
+hip-device-tests = ["hip", "fwe-backend-hip/hip-device-tests"]
 
 [dependencies]
 fwe-backend-cpu.workspace = true
 fwe-backend-cuda.workspace = true
 fwe-backend-fpga.workspace = true
+fwe-backend-gpu-kernels.workspace = true
 fwe-backend-hip.workspace = true
 fwe-core.workspace = true
 fwe-expert-store.workspace = true

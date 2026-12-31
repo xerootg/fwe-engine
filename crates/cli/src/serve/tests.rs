@@ -522,6 +522,24 @@ fn signals_order_follows_the_loaded_placement() {
         Some(fwe_backend_cuda::REFERENCE_ORDER.order_id()),
         "an all-CUDA load reports the CUDA reference order"
     );
+    // The IEEE GPU reference orders report canonical order_ids distinguishing pure lane32
+    // prefill from int8-tile prefill for disk cache safety and cross-vendor parity.
+    assert_eq!(
+        super::serve_order_id(ComputePlacement::SingleGpuIeee {
+            int8_tile_prefill: false,
+        })
+        .as_deref(),
+        Some(fwe_core::reference_order::IEEE_LANE32_ORDER_ID),
+        "lane32-only IEEE GPU placement reports ieee-lane32@v1"
+    );
+    assert_eq!(
+        super::serve_order_id(ComputePlacement::SingleGpuIeee {
+            int8_tile_prefill: true,
+        })
+        .as_deref(),
+        Some(fwe_core::reference_order::IEEE_LANE32_INT8_TILE_ORDER_ID),
+        "int8-tile prefill IEEE GPU placement reports ieee-lane32+int8-tile@v1"
+    );
     // The CPU reference order only where the CPU backend computes in it (NEON); a CPU
     // order without a reference variant (x86 AVX2) reports none.
     #[cfg(target_arch = "aarch64")]
@@ -884,6 +902,9 @@ fn qwen4_slot(
             max_seq_len: settings.max_seq_len,
             kv_precision: Some(KvPrecision::F32),
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             fpga_cfg: None,
             use_speculative: speculative,
             accel_qsa: true,
@@ -4526,6 +4547,9 @@ fn slot_metrics_count_prediction_for_an_errored_request() -> TestResult {
             max_seq_len: settings.max_seq_len,
             kv_precision: Some(KvPrecision::F32),
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             fpga_cfg: None,
             use_speculative: false,
             accel_qsa: true,
@@ -5088,6 +5112,9 @@ fn constrained_synthetic_slot(
             max_seq_len: settings.max_seq_len,
             kv_precision: Some(KvPrecision::F32),
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             fpga_cfg: None,
             use_speculative: settings.use_mtp || settings.spec_ngram > 0,
             accel_qsa: true,
@@ -5187,6 +5214,9 @@ fn json_schema_constrains_the_synthetic_slot_completion() -> TestResult {
             max_seq_len: settings.max_seq_len,
             kv_precision: Some(KvPrecision::F32),
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             fpga_cfg: None,
             use_speculative: false,
             accel_qsa: true,
@@ -5906,6 +5936,9 @@ fn synthetic_qwen4_slot(
             max_seq_len: settings.max_seq_len,
             kv_precision: Some(KvPrecision::F32),
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             fpga_cfg: None,
             use_speculative: settings.use_mtp || settings.spec_ngram > 0,
             accel_qsa: true,
@@ -10183,6 +10216,9 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
             max_seq_len: settings.max_seq_len,
             kv_precision: Some(KvPrecision::F32),
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             fpga_cfg: None,
             use_speculative: use_mtp || spec_ngram > 0,
             accel_qsa: true,
@@ -11566,6 +11602,9 @@ fn four_staggered_streams_with_early_exit_match_solo_over_http_on_synthetic_qwen
             max_seq_len: settings.max_seq_len,
             kv_precision: Some(KvPrecision::F32),
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             fpga_cfg: None,
             use_speculative: use_mtp || spec_ngram > 0,
             accel_qsa: true,
@@ -11820,6 +11859,9 @@ fn engine_forward_decode_batch_restores_slots_on_errors_and_bystander_binding() 
             max_seq_len: 64,
             kv_precision: Some(KvPrecision::F32),
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             fpga_cfg: None,
             use_speculative: true,
             accel_qsa: true,
@@ -11942,6 +11984,9 @@ fn engine_forward_decode_batch_restores_slots_on_errors_and_bystander_binding() 
             max_seq_len: 64,
             kv_precision: Some(KvPrecision::F32),
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             fpga_cfg: None,
             use_speculative: false,
             accel_qsa: true,
@@ -12003,6 +12048,9 @@ fn engine_forward_decode_batch_restores_slots_on_errors_and_bystander_binding() 
             max_seq_len: 64,
             kv_precision: Some(KvPrecision::F32),
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             fpga_cfg: None,
             use_speculative: false,
             accel_qsa: true,
@@ -12795,6 +12843,9 @@ fn slot_checkpoint_ring_enforces_prompt_end_capture_cleanup_strict_identical_pro
             max_seq_len: 64,
             kv_precision: Some(KvPrecision::F32),
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             fpga_cfg: None,
             use_speculative: false,
             accel_qsa: true,
@@ -12939,6 +12990,9 @@ fn glm5_tiny_gguf_checkpoint_ring_all_four_pool_phases_match_cold_run() -> TestR
             max_seq_len: 256,
             kv_precision: None,
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             fpga_cfg: None,
             use_speculative: false,
             accel_qsa: true,
@@ -13390,6 +13444,9 @@ fn ram_prompt_cache_corrupt_state_falls_back_cold() -> TestResult {
             max_seq_len: 64,
             kv_precision: Some(KvPrecision::F32),
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             fpga_cfg: None,
             use_speculative: true,
             accel_qsa: true,
@@ -13489,6 +13546,9 @@ fn engine_state_and_checkpoint_streams_round_trip_through_the_handle() -> TestRe
             max_seq_len: 64,
             kv_precision: Some(KvPrecision::F32),
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             fpga_cfg: None,
             use_speculative: true,
             accel_qsa: true,
@@ -14743,6 +14803,9 @@ fn disk_prompt_cache_retries_onto_fallback_and_spills_oversize_across_moves() ->
             max_seq_len: 64,
             kv_precision: Some(KvPrecision::F32),
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             fpga_cfg: None,
             use_speculative: false,
             accel_qsa: true,
@@ -15048,6 +15111,9 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
                 max_seq_len: 64,
                 kv_precision: Some(KvPrecision::F16),
                 gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
                 fpga_cfg: None,
                 use_speculative: false,
                 accel_qsa: true,
@@ -15064,6 +15130,9 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
                 max_seq_len: 64,
                 kv_precision: Some(KvPrecision::F16),
                 gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
                 fpga_cfg: Some(&fpga_cfg),
                 use_speculative: false,
                 accel_qsa: true,
@@ -15382,6 +15451,9 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
                     max_seq_len: 64,
                     kv_precision: Some(KvPrecision::F32),
                     gpu_vram_bytes: 0,
+                    gpu_backend: None,
+                    glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+                    initial_slots: 1,
                     fpga_cfg: None,
                     use_speculative: false,
                     accel_qsa: true,
@@ -15455,6 +15527,9 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
                 max_seq_len: 64,
                 kv_precision: Some(KvPrecision::F32),
                 gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
                 fpga_cfg: None,
                 use_speculative: false,
                 accel_qsa: true,
@@ -16044,6 +16119,9 @@ fn elastic_mid_decode_refusal_fails_only_that_stream_and_sibling_finishes()
                 max_seq_len: settings.max_seq_len,
                 kv_precision: Some(KvPrecision::F32),
                 gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
                 fpga_cfg: None,
                 use_speculative: speculative,
                 accel_qsa: true,
@@ -16224,6 +16302,9 @@ fn elastic_virtual_allocator_slots_start_uncommitted_and_release_on_reset()
             max_seq_len: settings.max_seq_len,
             kv_precision: Some(KvPrecision::F32),
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             fpga_cfg: None,
             use_speculative: speculative,
             accel_qsa: true,
@@ -16438,6 +16519,9 @@ fn elastic_signals_prefix_preservation_and_real_slot_outgrow_move_commit()
             max_seq_len: settings.max_seq_len,
             kv_precision: Some(KvPrecision::F32),
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             fpga_cfg: None,
             use_speculative: false,
             accel_qsa: true,
@@ -16608,6 +16692,9 @@ fn elastic_mid_stream_sse_refusal_and_real_slot_floor_retire_move_spec_contracts
                 max_seq_len: settings.max_seq_len,
                 kv_precision: Some(KvPrecision::F32),
                 gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
                 fpga_cfg: None,
                 use_speculative: settings.spec_ngram > 0 || settings.use_mtp,
                 accel_qsa: true,
@@ -16892,7 +16979,7 @@ fn resolve_shutdown_timeout_prefers_flag_then_env_then_default() -> TestResult {
 fn graceful_shutdown_refuses_new_work_and_drains_the_active_request() -> TestResult {
     let (mut engine, _log) = FakeEngine::new(
         vec!["alpha", "beta", "gamma", "delta", "epsilon"],
-        Duration::from_millis(20),
+        Duration::from_millis(35),
         1,
     )?;
     let cache_dir = tempfile::tempdir()?;
@@ -16907,6 +16994,22 @@ fn graceful_shutdown_refuses_new_work_and_drains_the_active_request() -> TestRes
         )
         .map_err(|err| err.to_string())
     });
+
+    // Wait until `first` is deterministically admitted into slot 0 before sending
+    // `second`, so the two threads cannot race for the single slot.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !shared.slots[0]
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state
+        .is_busy()
+    {
+        if Instant::now() > deadline {
+            return Err("the first request never entered slot 0".into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
     let second = std::thread::spawn(move || -> Result<String, String> {
         let body = json!({
             "messages": [{"role": "user", "content": "deferred"}],

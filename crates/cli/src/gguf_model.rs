@@ -1466,7 +1466,7 @@ impl GgufCpuModel {
             .visit_matrices(&mut |matrix| match matrix.placement() {
                 ComputePlacement::SingleCuda => saw_cuda = true,
                 ComputePlacement::SingleCpu => saw_cpu = true,
-                ComputePlacement::Split => split = true,
+                ComputePlacement::SingleGpuIeee { .. } | ComputePlacement::Split => split = true,
             });
         if split || (saw_cuda && saw_cpu) {
             ComputePlacement::Split

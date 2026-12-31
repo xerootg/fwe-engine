@@ -120,6 +120,18 @@ impl AlignedBytes {
         }
         Ok(())
     }
+
+    /// Base raw pointer to the anonymous mapping.
+    #[must_use]
+    pub(crate) const fn raw_ptr(&self) -> NonNull<u8> {
+        self.ptr
+    }
+
+    /// Logical byte length of the allocation.
+    #[must_use]
+    pub(crate) const fn byte_len(&self) -> usize {
+        self.len
+    }
 }
 
 /// Maps `map_len` bytes (a multiple of `page`) at an address that is a multiple of `alignment`.
