@@ -14,7 +14,7 @@ use fwe_expert_store::error::Error;
 use fwe_expert_store::file::{IoMode, RecordSource, StoreFile};
 use fwe_expert_store::region::MemoryLock;
 use fwe_expert_store::rng::SyntheticRoutings;
-use fwe_formats::expert_store::StoreLayer;
+use fwe_formats::expert_store::{StoreLayer, read_snapshot_file, write_snapshot_file};
 use serde_json::json;
 
 use crate::bank_bench::parse_policy;
@@ -32,6 +32,7 @@ fn usage() -> String {
     format!(
         "usage: fwe bench-store <store.k3xs> --bank-mib N --threads T [--steps N] [--seed N] \
          [--policy lfu:HALF_LIFE|lru:SECOND_CHANCE] [--slot-align BYTES] [--n-used N] [--n-layer N] [--direct] \
+         [--snapshot <bank.k3sn>] \
          (--steps times --n-used at most {MAX_TIMED_READS} timed reads)"
     )
 }
@@ -51,6 +52,9 @@ struct Args {
     /// The record reads the run times: `steps` lookups of `n_used` experts, at most
     /// [`MAX_TIMED_READS`].
     timed: u64,
+    /// The bank snapshot the run restores warm from before it times anything, and writes
+    /// back when the timed loop is done (`--snapshot <bank.k3sn>`).
+    snapshot: Option<String>,
 }
 
 /// The record reads a run times, one timestamp each: at most [`MAX_TIMED_READS`]. A product
@@ -79,6 +83,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut n_used = 8;
     let mut n_layer = None;
     let mut direct = false;
+    let mut snapshot = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         if arg == "--direct" {
@@ -121,6 +126,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--slot-align" => slot_align = Some(num(value)?),
             "--n-used" => n_used = num32(value)?,
             "--n-layer" => n_layer = Some(num32(value)?),
+            "--snapshot" => snapshot = Some(value.to_owned()),
             _ => return Err(format!("unknown option {arg}\n{}", usage())),
         }
     }
@@ -139,6 +145,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             n_layer,
             direct,
             timed,
+            snapshot,
         }),
         _ => Err(usage()),
     }
@@ -229,6 +236,23 @@ pub(crate) fn cmd_bench_store(args: &[String]) -> Result<(), Box<dyn std::error:
         next: AtomicUsize::new(0),
     };
 
+    // A snapshot that exists is the bank's starting state; the timed loop then measures how
+    // much a warm bank still reads. A missing one starts cold, and the timed loop's end
+    // writes it.
+    let mut snapshot_restored: Option<u64> = None;
+    if let Some(snapshot) = &a.snapshot {
+        let path = Path::new(snapshot);
+        match std::fs::metadata(path) {
+            Ok(_) => {
+                let saved = read_snapshot_file(path)?;
+                let restored = store_bank.restore_snapshot(&file, &saved)?;
+                snapshot_restored = Some(u64::try_from(restored.records)?);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+
     let mut lookup = Lookup::with_capacity(n_expert);
     let mut ids = Vec::with_capacity(usize::try_from(a.n_used)?);
     let (mut selected, mut hits, mut records, mut bytes) = (0u64, 0u64, 0u64, 0u64);
@@ -250,6 +274,10 @@ pub(crate) fn cmd_bench_store(args: &[String]) -> Result<(), Box<dyn std::error:
             .ok_or("a byte count overflow")?;
     }
     let seconds = started.elapsed().as_secs_f64();
+    if let Some(snapshot) = &a.snapshot {
+        let saved = store_bank.capture_snapshot()?;
+        write_snapshot_file(Path::new(snapshot), &saved)?;
+    }
 
     let taken = timed.next.load(Ordering::Relaxed).min(timed.nanos.len());
     let mut samples: Vec<u64> = timed
@@ -268,9 +296,7 @@ pub(crate) fn cmd_bench_store(args: &[String]) -> Result<(), Box<dyn std::error:
         .into());
     }
 
-    println!(
-        "{}",
-        serde_json::to_string(&json!({
+    let mut report = json!({
             "io": if a.direct { "direct" } else { "buffered" },
             "bank_mib": a.bank_mib,
             "slot_align": slot_align,
@@ -292,8 +318,11 @@ pub(crate) fn cmd_bench_store(args: &[String]) -> Result<(), Box<dyn std::error:
             "gigabytes_per_second": bytes as f64 / 1e9 / seconds,
             "p50_read_us": percentile(&samples, 50),
             "p99_read_us": percentile(&samples, 99),
-        }))?
-    );
+    });
+    if let Some(restored) = snapshot_restored {
+        report["snapshot_restored"] = json!(restored);
+    }
+    println!("{}", serde_json::to_string(&report)?);
     Ok(())
 }
 
@@ -396,6 +425,33 @@ mod tests {
         ] {
             assert!(parse_args(&bad).is_err(), "{bad:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_snapshot_flag_parses_and_lands_in_the_args() -> Result<(), String> {
+        let a = parse_args(&args([
+            "store.k3xs",
+            "--bank-mib",
+            "64",
+            "--threads",
+            "2",
+            "--snapshot",
+            "bank.k3sn",
+        ]))?;
+        assert_eq!(a.snapshot.as_deref(), Some("bank.k3sn"));
+        let bare = parse_args(&args(["store.k3xs", "--bank-mib", "64", "--threads", "2"]))?;
+        assert_eq!(bare.snapshot, None);
+        // A missing value is refused like every other flag's.
+        let missing = parse_args(&args([
+            "store.k3xs",
+            "--bank-mib",
+            "64",
+            "--threads",
+            "2",
+            "--snapshot",
+        ]));
+        assert!(missing.is_err());
         Ok(())
     }
 

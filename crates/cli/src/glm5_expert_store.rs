@@ -18,8 +18,9 @@
 use std::fs::File;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::ops::Range;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+use std::time::{Duration, Instant};
 
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use fwe_core::backend::{BackendError as CoreBackendError, SharedHostRegion};
@@ -35,10 +36,11 @@ use fwe_expert_store::file::{IoMode, StoreFile, release_pages};
 use fwe_expert_store::page_size;
 use fwe_expert_store::region::MemoryLock;
 use fwe_formats::expert_store::{
-    ExpertMatrix, ExpertSample, ExpertStore, StoreError, StoreLayer, StoreLayout,
-    release_gguf_pages, sampled, verify_store,
+    ExpertMatrix, ExpertSample, ExpertStore, SnapshotError, StoreError, StoreLayer, StoreLayout,
+    read_snapshot_file, release_gguf_pages, sampled, verify_store, write_snapshot_file,
 };
 use fwe_formats::gguf::ShardedGgufFile;
+use fwe_formats::io::BoundedIoError;
 
 /// The records a run compares with the GGUF before it loads anything: one of every MoE layer.
 const SAMPLE: ExpertSample = ExpertSample::OnePerLayer;
@@ -70,7 +72,15 @@ pub(crate) struct ExpertStoreOptions {
     size: BankSize,
     /// `--expert-bank-lru`.
     lru: bool,
+    /// `--expert-snapshot <path>`: the cache snapshot the bank restores warm from at startup
+    /// and writes back on exit.
+    snapshot_path: Option<PathBuf>,
+    /// Seconds between periodic snapshot saves (`0` saves only on exit and shutdown).
+    snapshot_every_secs: u64,
 }
+
+/// Seconds between periodic snapshot saves, unless `--expert-snapshot-every` says another.
+pub(crate) const DEFAULT_SNAPSHOT_EVERY_SECS: u64 = 300;
 
 impl ExpertStoreOptions {
     /// The bank is sized one way, by bytes or by records, and never by default.
@@ -109,6 +119,8 @@ impl ExpertStoreOptions {
             nvme_p2p_model: None,
             size,
             lru,
+            snapshot_path: None,
+            snapshot_every_secs: DEFAULT_SNAPSHOT_EVERY_SECS,
         })
     }
 
@@ -141,6 +153,42 @@ impl ExpertStoreOptions {
     #[must_use]
     pub(crate) fn nvme_p2p_model(&self) -> Option<&str> {
         self.nvme_p2p_model.as_deref()
+    }
+
+    /// Points the bank at a cache snapshot (`--expert-snapshot <path>`): restored warm at
+    /// startup, written back on exit and, when `every_secs` is above zero, every so often
+    /// while serving. A store backed by the userspace NVMe P2P scratch controller keeps no
+    /// snapshot: there is no store file the snapshot could be matched against.
+    pub(crate) fn with_snapshot(
+        mut self,
+        path: Option<PathBuf>,
+        every_secs: u64,
+    ) -> Result<Self, String> {
+        if let Some(path) = &path {
+            if self.nvme_p2p_bdf.is_some() {
+                return Err(
+                    "`--expert-snapshot` saves a store file's bank, and `--nvme-p2p` has no store file"
+                        .into(),
+                );
+            }
+            if path.as_os_str().is_empty() {
+                return Err("`--expert-snapshot` needs a path".into());
+            }
+        }
+        self.snapshot_path = path;
+        self.snapshot_every_secs = every_secs;
+        Ok(self)
+    }
+
+    #[must_use]
+    pub(crate) fn snapshot_path(&self) -> Option<&Path> {
+        self.snapshot_path.as_deref()
+    }
+
+    /// Seconds between periodic snapshot saves; `0` saves only on exit and shutdown.
+    #[must_use]
+    pub(crate) const fn snapshot_every_secs(&self) -> u64 {
+        self.snapshot_every_secs
     }
 
     /// The bank's policy: the fork's decaying LFU, or LRU with no second chance when
@@ -214,6 +262,92 @@ fn budget_for_records(
     budget.checked_add(widest).ok_or_else(too_large)
 }
 
+/// Parses `--expert-snapshot-every`'s seconds.
+fn parse_snapshot_every(text: &str, from: &str) -> Result<u64, String> {
+    text.parse::<u64>()
+        .map_err(|_| format!("`{from}` takes a number of seconds, not `{text}`"))
+}
+
+/// Resolves `--expert-snapshot` / `--expert-store-snapshot` and `--expert-snapshot-every`
+/// with their environment fallbacks. The flags and the environment are heard only when
+/// `--expert-store` is on: a bank without a store file has nothing to snapshot. Returns the
+/// snapshot path and the seconds between periodic saves (`0` saves only on exit and
+/// shutdown), or `None` when no snapshot is wanted.
+pub(crate) fn resolve_expert_snapshot_args(
+    snapshot_path: Option<&str>,
+    snapshot_every: Option<&str>,
+    expert_store_set: bool,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<(PathBuf, u64)>, String> {
+    if !expert_store_set {
+        if snapshot_path.is_some() || snapshot_every.is_some() {
+            return Err(
+                "`--expert-snapshot`, `--expert-store-snapshot` and `--expert-snapshot-every` save the bank of `--expert-store`"
+                    .into(),
+            );
+        }
+        return Ok(None);
+    }
+    let env = |name: &str| env_lookup(name).filter(|value| !value.is_empty());
+    let path = match snapshot_path {
+        Some(path) => Some(PathBuf::from(path)),
+        None => ["FWE_EXPERT_STORE_SNAPSHOT", "LLAMA_EXPERT_STORE_SNAPSHOT"]
+            .into_iter()
+            .find_map(env)
+            .map(PathBuf::from),
+    };
+    let every = match snapshot_every {
+        Some(text) => Some(parse_snapshot_every(text, "--expert-snapshot-every")?),
+        None => {
+            let mut every = None;
+            for name in [
+                "FWE_EXPERT_STORE_SNAPSHOT_EVERY",
+                "LLAMA_EXPERT_STORE_SNAPSHOT_EVERY",
+            ] {
+                if let Some(text) = env(name) {
+                    every = Some(parse_snapshot_every(&text, name)?);
+                    break;
+                }
+            }
+            every
+        }
+    };
+    if snapshot_every.is_some() && path.is_none() {
+        return Err(
+            "`--expert-snapshot-every` requires `--expert-snapshot <path>` (or `FWE_EXPERT_STORE_SNAPSHOT`)"
+                .into(),
+        );
+    }
+    Ok(path.map(|path| (path, every.unwrap_or(DEFAULT_SNAPSHOT_EVERY_SECS))))
+}
+
+/// A weak handle on the bank a loader built, so the run and the server can save its cache
+/// snapshot after the load without the model carrying the bank around. [`Bank::open`]
+/// registers the bank it built; a handle whose bank is gone saves nothing.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExpertSnapshotHandle(Arc<Mutex<Option<Weak<Bank>>>>);
+
+impl ExpertSnapshotHandle {
+    fn register(&self, bank: &Arc<Bank>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(bank));
+    }
+
+    /// Saves the registered bank's cache snapshot, or `Ok(None)` when there is no bank or it
+    /// keeps no snapshot.
+    pub(crate) fn save(&self, why: &str) -> Result<Option<usize>, String> {
+        let bank = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(Weak::upgrade);
+        match bank {
+            Some(bank) => bank.save_snapshot(why),
+            None => Ok(None),
+        }
+    }
+}
+
 /// An expert store checked against the GGUF a run loads: its layout is the GGUF's, and the
 /// records of [`SAMPLE`] held the GGUF's bytes.
 #[derive(Debug, Clone)]
@@ -221,12 +355,19 @@ pub(crate) struct CheckedExpertStore {
     options: ExpertStoreOptions,
     layout: StoreLayout,
     compared: u64,
+    /// The handle the bank registers itself on when the loader builds it.
+    snapshot: ExpertSnapshotHandle,
 }
 
 impl CheckedExpertStore {
     #[must_use]
     pub(crate) const fn options(&self) -> &ExpertStoreOptions {
         &self.options
+    }
+
+    #[must_use]
+    pub(crate) const fn snapshot_handle(&self) -> &ExpertSnapshotHandle {
+        &self.snapshot
     }
 
     #[must_use]
@@ -259,6 +400,7 @@ pub(crate) fn check(
             options: options.clone(),
             layout,
             compared: 0,
+            snapshot: ExpertSnapshotHandle::default(),
         });
     }
     let path = options.path.display();
@@ -294,6 +436,7 @@ pub(crate) fn check(
         options: options.clone(),
         layout: store.layout().clone(),
         compared: report.records,
+        snapshot: ExpertSnapshotHandle::default(),
     })
 }
 
@@ -315,6 +458,18 @@ pub(crate) struct ExpertStoreStats {
     pub(crate) records_read: u64,
     /// Records whose slots the bank gave to other experts.
     pub(crate) evictions: u64,
+    /// Distinct experts the lookups selected.
+    pub(crate) lookups: u64,
+    /// Selected experts whose records were resident.
+    pub(crate) hits: u64,
+    /// Bytes the records read into the bank weigh.
+    pub(crate) bytes_read: u64,
+    /// Slots holding a landed record right now.
+    pub(crate) resident_records: u64,
+    /// Records the startup restore read back from the cache snapshot.
+    pub(crate) snapshot_restored_records: u64,
+    /// Cache snapshots written so far.
+    pub(crate) snapshot_saves: u64,
 }
 
 impl ExpertStoreStats {
@@ -359,6 +514,12 @@ struct BankState {
     stamp: u32,
     runs: u64,
     records_read: u64,
+    lookups: u64,
+    hits: u64,
+    bytes_read: u64,
+    snapshot_saves: u64,
+    /// When the last periodic snapshot was written.
+    last_snapshot_at: Instant,
 }
 
 /// The bank of one model, the file its fills read, and the bank as it was opened.
@@ -378,6 +539,12 @@ struct Bank {
     slots: Vec<u32>,
     bytes: u64,
     compared: u64,
+    /// The cache snapshot the bank restores from and saves back to, or `None`.
+    snapshot_path: Option<PathBuf>,
+    /// Seconds between periodic snapshot saves, or `None` for exit-only saves.
+    snapshot_every: Option<NonZeroU64>,
+    /// Records the startup restore read back from the cache snapshot.
+    snapshot_restored: u64,
 }
 
 impl Bank {
@@ -388,7 +555,7 @@ impl Bank {
         checked: &CheckedExpertStore,
         config: &Glm5Config,
         threads: NonZeroUsize,
-    ) -> Result<Self, String> {
+    ) -> Result<Arc<Self>, String> {
         if checked.options.nvme_p2p_bdf.is_some() {
             return Err(
                 "`--nvme-p2p` userspace NVMe P2P is not supported for architecture `glm5-next`"
@@ -415,7 +582,12 @@ impl Bank {
             .layer()
             .checked_add(1)
             .ok_or_else(|| "the store indexes more layers than a bank serves".to_owned())?;
-        let routing = Routing::new(layers, n_expert, n_used)
+        // The snapshot's header names the model's whole block count (trunk and NextN), so the
+        // routing covers every layer the GGUF has, not only the store's last MoE layer.
+        let n_layer = u32::try_from(config.total_blocks())
+            .map_err(|_| "the model has more layers than a bank counts".to_owned())?
+            .max(layers);
+        let routing = Routing::new(n_layer, n_expert, n_used)
             .map_err(|err| format!("`--expert-store {path}`: {err}"))?;
         let page = page_size()
             .and_then(|page| {
@@ -425,7 +597,7 @@ impl Bank {
         let groups =
             groups_of(&checked.layout).map_err(|err| format!("`--expert-store {path}`: {err}"))?;
         let budget = checked.options.budget(&groups, n_expert, page)?;
-        let bank = StoreBank::open(
+        let mut bank = StoreBank::open(
             &checked.layout,
             routing,
             budget,
@@ -444,6 +616,56 @@ impl Bank {
                 ));
             }
         }
+        let mut snapshot_restored = 0_u64;
+        if let Some(snap_path) = checked.options.snapshot_path() {
+            let store_len = std::fs::metadata(&checked.options.path)
+                .map_err(|err| format!("`--expert-store {path}`: {err}"))?
+                .len();
+            if store_len != checked.layout.total_bytes() {
+                return Err(format!(
+                    "`--expert-store {path}` changed since it was checked"
+                ));
+            }
+            match read_snapshot_file(snap_path) {
+                Ok(snap) => match bank.restore_snapshot(&file, &snap) {
+                    Ok(restored) => {
+                        for changed in &restored.changed_groups {
+                            eprintln!(
+                                "expert store: cache snapshot: group {} held {} layer(s) when it was saved, now has {}; entries of layers no longer in it are dropped, layers new to it start cold",
+                                changed.group, changed.saved_layers, changed.live_layers
+                            );
+                        }
+                        eprintln!(
+                            "expert store: cache snapshot restored: {} records ({:.1} MiB) from {}",
+                            restored.records,
+                            restored.bytes as f64 / f64::from(1 << 20),
+                            snap_path.display()
+                        );
+                        snapshot_restored = u64::try_from(restored.records).unwrap_or(u64::MAX);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "expert store: cache snapshot {} not used ({err}), the cache starts cold",
+                            snap_path.display()
+                        );
+                    }
+                },
+                Err(SnapshotError::BoundedIo(BoundedIoError::Io(err)))
+                    if err.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    eprintln!(
+                        "expert store: no cache snapshot at {}, the cache starts cold",
+                        snap_path.display()
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "expert store: cache snapshot {} not used ({err}), the cache starts cold",
+                        snap_path.display()
+                    );
+                }
+            }
+        }
         let geometry = bank.geometry();
         let slots: Vec<u32> = geometry
             .groups()
@@ -455,7 +677,7 @@ impl Bank {
             .iter()
             .map(|group| group.region_bytes())
             .sum();
-        let mut group_of = vec![None; layers as usize];
+        let mut group_of = vec![None; n_layer as usize];
         for (group, plan) in geometry.groups().iter().enumerate() {
             for &layer in plan.layers() {
                 group_of[layer as usize] = Some(group);
@@ -472,7 +694,7 @@ impl Bank {
             .filter(|layer| routed(layer))
             .count();
         let experts = config.num_experts();
-        Ok(Self {
+        let bank = Arc::new(Self {
             state: Mutex::new(BankState {
                 bank,
                 lookup: Lookup::with_capacity(n_expert),
@@ -481,6 +703,11 @@ impl Bank {
                 stamp: 0,
                 runs: 0,
                 records_read: 0,
+                lookups: 0,
+                hits: 0,
+                bytes_read: 0,
+                snapshot_saves: 0,
+                last_snapshot_at: Instant::now(),
             }),
             file,
             layers: served,
@@ -488,7 +715,66 @@ impl Bank {
             slots,
             bytes,
             compared: checked.compared,
-        })
+            snapshot_path: checked.options.snapshot_path().map(Path::to_path_buf),
+            snapshot_every: NonZeroU64::new(checked.options.snapshot_every_secs()),
+            snapshot_restored,
+        });
+        checked.snapshot_handle().register(&bank);
+        Ok(bank)
+    }
+
+    /// Writes the bank's cache snapshot to its path, atomically. `Ok(None)` when the bank
+    /// keeps no snapshot. The caller holds none of the bank's locks: this one takes it.
+    fn save_snapshot(&self, why: &str) -> Result<Option<usize>, String> {
+        if self.snapshot_path.is_none() {
+            return Ok(None);
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::save_with_state(&self.snapshot_path, &mut state, why).map(Some)
+    }
+
+    /// The save of [`Bank::save_snapshot`] for a caller that already holds the bank's lock:
+    /// the periodic save inside a plan. `Ok(0)` when the bank keeps no snapshot.
+    fn save_with_state(
+        path: &Option<PathBuf>,
+        state: &mut BankState,
+        why: &str,
+    ) -> Result<usize, String> {
+        let Some(path) = path else {
+            return Ok(0);
+        };
+        let snapshot = state
+            .bank
+            .capture_snapshot()
+            .map_err(|err| format!("capturing the cache snapshot failed: {err}"))?;
+        let entries = snapshot.total_entries();
+        let written = write_snapshot_file(path, &snapshot)
+            .map_err(|err| format!("writing the cache snapshot failed: {err}"))?;
+        state.snapshot_saves += 1;
+        state.last_snapshot_at = Instant::now();
+        eprintln!(
+            "expert store: cache snapshot ({why}): {} resident records ({:.1} KiB) to {}",
+            entries,
+            written as f64 / 1024.0,
+            path.display()
+        );
+        Ok(entries)
+    }
+
+    /// Writes the periodic snapshot when `snapshot_every` says one is due, as a plan that is
+    /// already under the bank's lock hands the run back. A failed write is logged and never
+    /// fails the inference.
+    fn periodic_snapshot(&self, state: &mut BankState, why: &str) {
+        let Some(every) = self.snapshot_every else {
+            return;
+        };
+        if state.last_snapshot_at.elapsed() < Duration::from_secs(every.get()) {
+            return;
+        }
+        state.last_snapshot_at = Instant::now();
+        if let Err(err) = Self::save_with_state(&self.snapshot_path, state, why) {
+            eprintln!("expert store: writing cache snapshot failed: {err}");
+        }
     }
 }
 
@@ -690,6 +976,10 @@ impl BankedLayer {
             stamp,
             runs,
             records_read,
+            lookups,
+            hits,
+            bytes_read,
+            ..
         } = &mut *state;
         if top_k == 0 || !expert_ids.len().is_multiple_of(top_k) {
             return Err(FfnError::InvalidShape(
@@ -708,6 +998,7 @@ impl BankedLayer {
                 self.layer
             ))
         })?;
+        let record_bytes = group.record_bytes();
         let capacity = usize::try_from(group.n_slots()).map_err(|_| {
             FfnError::Source(format!(
                 "layer {}: more slots than this target counts",
@@ -765,11 +1056,17 @@ impl BankedLayer {
         }
         bank.lookup(lookup, self.layer, RoutingKind::Applied, union)
             .map_err(|err| self.unserved(&err))?;
+        *lookups += u64::try_from(lookup.selected()).unwrap_or(u64::MAX);
+        *hits += u64::try_from(lookup.resident().len()).unwrap_or(u64::MAX);
         let filled = bank
             .fill(&self.bank.file, lookup)
             .map_err(|err| self.unserved(&err))?;
         *runs += 1;
         *records_read += u64::try_from(filled.read).unwrap_or(u64::MAX);
+        *bytes_read += u64::try_from(filled.read)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(record_bytes);
+        self.bank.periodic_snapshot(&mut state, "periodic");
 
         let run_ids = &expert_ids[from_col * top_k..(from_col + served) * top_k];
         for (dst, &eid) in out_slots[..pairs].iter_mut().zip(run_ids.iter()) {
@@ -805,6 +1102,12 @@ impl BankedLayer {
             runs: state.runs,
             records_read: state.records_read,
             evictions: state.bank.evictions(),
+            lookups: state.lookups,
+            hits: state.hits,
+            bytes_read: state.bytes_read,
+            resident_records: state.bank.resident_records(),
+            snapshot_restored_records: self.bank.snapshot_restored,
+            snapshot_saves: state.snapshot_saves,
         }
     }
 
@@ -847,6 +1150,10 @@ impl RoutedExpertSource for BankedLayer {
             stamp,
             runs,
             records_read,
+            lookups,
+            hits,
+            bytes_read,
+            ..
         } = &mut *state;
         let columns = ids.len() / top_k;
         let group = bank.geometry().groups().get(self.group).ok_or_else(|| {
@@ -855,6 +1162,7 @@ impl RoutedExpertSource for BankedLayer {
                 self.layer
             ))
         })?;
+        let record_bytes = group.record_bytes();
         let capacity = usize::try_from(group.n_slots()).map_err(|_| {
             FfnError::Source(format!(
                 "layer {}: more slots than this target counts",
@@ -906,11 +1214,17 @@ impl RoutedExpertSource for BankedLayer {
         // is never refused once it fits the group's slots.
         bank.lookup(lookup, self.layer, RoutingKind::Applied, union)
             .map_err(|err| self.unserved(&err))?;
+        *lookups += u64::try_from(lookup.selected()).unwrap_or(u64::MAX);
+        *hits += u64::try_from(lookup.resident().len()).unwrap_or(u64::MAX);
         let filled = bank
             .fill(&self.bank.file, lookup)
             .map_err(|err| self.unserved(&err))?;
         *runs += 1;
         *records_read += u64::try_from(filled.read).unwrap_or(u64::MAX);
+        *bytes_read += u64::try_from(filled.read)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(record_bytes);
+        self.bank.periodic_snapshot(&mut state, "periodic");
         Ok(served)
     }
 
@@ -957,7 +1271,7 @@ impl BankedExperts {
         config: &Glm5Config,
         threads: NonZeroUsize,
     ) -> Result<Self, String> {
-        let bank = Arc::new(Bank::open(checked, config, threads)?);
+        let bank = Bank::open(checked, config, threads)?;
         let mut sources: Vec<Option<BankedLayer>> =
             (0..bank.group_of.len()).map(|_| None).collect();
         for layer in checked.layout.layers() {
@@ -1516,6 +1830,93 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_starts_cold_then_restores_warm_and_always_matches_the_golden() -> TestResult {
+        let fixture = fixture()?;
+        let golden = parse_golden_prompts()?;
+        let snap = fixture.dir.path().join("bank.k3sn");
+        let snap_text = snap.to_string_lossy().into_owned();
+        // Exit-only saves (`--expert-snapshot-every 0`), so the save counts below name the
+        // exit write whatever the machine's speed.
+        let bank = [
+            "--expert-bank-records",
+            "144",
+            "--expert-snapshot",
+            snap_text.as_str(),
+            "--expert-snapshot-every",
+            "0",
+        ];
+
+        // First run: no snapshot yet, the cache starts cold, the run is the golden one, and
+        // the exit writes the snapshot.
+        let cold = generate(&fixture, &golden[0].prompt, 64, 16, Some(&bank), &[])?;
+        holds_golden(&cold, &golden[0], "cold start with a snapshot path")?;
+        let cold_stats = stats(&cold)?;
+        assert_eq!(cold_stats.snapshot_restored_records, 0);
+        assert_eq!(cold_stats.snapshot_saves, 1, "{cold_stats:?}");
+        assert!(cold_stats.records_read > 0, "{cold_stats:?}");
+        assert!(snap.exists(), "the exit wrote the snapshot");
+
+        // Second run on the same prompt: the snapshot restores warm, nothing is read from
+        // the store (the bank holds every record), and the run is golden again.
+        let warm = generate(&fixture, &golden[0].prompt, 64, 16, Some(&bank), &[])?;
+        holds_golden(&warm, &golden[0], "warm restart")?;
+        let warm_stats = stats(&warm)?;
+        // The cold run only ever routed the 42 MoE layers, so the NextN layer's records
+        // were never resident and the snapshot carries the 672 that were.
+        assert_eq!(
+            warm_stats.snapshot_restored_records,
+            u64::from(EXPERTS) * MOE_LAYERS as u64,
+            "{warm_stats:?}"
+        );
+        assert_eq!(warm_stats.records_read, 0, "{warm_stats:?}");
+        assert_eq!(
+            warm_stats.resident_records,
+            u64::from(EXPERTS) * MOE_LAYERS as u64
+        );
+        assert_eq!(warm_stats.snapshot_saves, 1, "{warm_stats:?}");
+
+        // A corrupt snapshot is refused with the cache starting cold: the run is golden, and
+        // the exit overwrites the file with a good one.
+        std::fs::write(&snap, b"not a snapshot at all")?;
+        let damaged = generate(&fixture, &golden[0].prompt, 64, 16, Some(&bank), &[])?;
+        holds_golden(&damaged, &golden[0], "damaged snapshot falls back cold")?;
+        let damaged_stats = stats(&damaged)?;
+        assert_eq!(damaged_stats.snapshot_restored_records, 0);
+        assert_eq!(damaged_stats.snapshot_saves, 1);
+        let good = read_snapshot_file(&snap)?;
+        assert_eq!(good.total_entries(), MOE_LAYERS * EXPERTS as usize);
+        Ok(())
+    }
+
+    #[test]
+    fn a_periodic_snapshot_is_written_while_the_run_serves() -> TestResult {
+        let fixture = fixture()?;
+        let golden = parse_golden_prompts()?;
+        let snap = fixture.dir.path().join("bank.k3sn");
+        let snap_text = snap.to_string_lossy().into_owned();
+        // A one-second cadence: a 64-token run outlives it, so saves fire while it serves
+        // and once more on exit.
+        let bank = [
+            "--expert-bank-records",
+            "144",
+            "--expert-snapshot",
+            snap_text.as_str(),
+            "--expert-snapshot-every",
+            "1",
+        ];
+        let run = generate(&fixture, &golden[1].prompt, 64, 16, Some(&bank), &[])?;
+        holds_golden(&run, &golden[1], "periodic saves")?;
+        let run_stats = stats(&run)?;
+        assert_eq!(run_stats.snapshot_restored_records, 0);
+        assert!(
+            run_stats.snapshot_saves >= 2,
+            "at least one periodic save and the exit save: {run_stats:?}"
+        );
+        assert!(snap.exists());
+        Ok(())
+    }
+
+    #[test]
     fn the_forks_policy_is_the_default_and_lru_is_asked_for_by_name() -> TestResult {
         let store = PathBuf::from("never-opened.k3xs");
         let policy = |lru| {
@@ -1529,6 +1930,156 @@ mod tests {
             }
         );
         assert_eq!(policy(true)?, EvictionPolicy::Lru { second_chance: 0 });
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_arguments_resolve_from_flags_and_environment() -> TestResult {
+        fn env(vars: Vec<(&'static str, &'static str)>) -> impl Fn(&str) -> Option<String> {
+            move |name: &str| {
+                vars.iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| (*value).to_owned())
+            }
+        }
+        // CLI flags win, the alias counts as the same flag, and the default cadence is 300.
+        let got = resolve_expert_snapshot_args(
+            Some("bank.k3sn"),
+            Some("30"),
+            true,
+            env(vec![("FWE_EXPERT_STORE_SNAPSHOT", "from-env.k3sn")]),
+        )?;
+        assert_eq!(got, Some((PathBuf::from("bank.k3sn"), 30)));
+        let got = resolve_expert_snapshot_args(Some("bank.k3sn"), None, true, env(vec![]))?;
+        assert_eq!(
+            got,
+            Some((PathBuf::from("bank.k3sn"), DEFAULT_SNAPSHOT_EVERY_SECS))
+        );
+        // The environment is heard only when the CLI flag was omitted, FWE_ before LLAMA_,
+        // and an empty value counts as unset.
+        let got = resolve_expert_snapshot_args(
+            None,
+            None,
+            true,
+            env(vec![
+                ("FWE_EXPERT_STORE_SNAPSHOT", "fwe.k3sn"),
+                ("LLAMA_EXPERT_STORE_SNAPSHOT", "llama.k3sn"),
+                ("FWE_EXPERT_STORE_SNAPSHOT_EVERY", "45"),
+            ]),
+        )?;
+        assert_eq!(got, Some((PathBuf::from("fwe.k3sn"), 45)));
+        let got = resolve_expert_snapshot_args(
+            None,
+            None,
+            true,
+            env(vec![
+                ("FWE_EXPERT_STORE_SNAPSHOT", ""),
+                ("LLAMA_EXPERT_STORE_SNAPSHOT", "llama.k3sn"),
+                ("LLAMA_EXPERT_STORE_SNAPSHOT_EVERY", "0"),
+            ]),
+        )?;
+        assert_eq!(got, Some((PathBuf::from("llama.k3sn"), 0)));
+        // `--expert-snapshot-every` on the CLI without a snapshot path is refused rather than
+        // silently ignored; an environment cadence without a snapshot path leaves snapshots off.
+        assert_eq!(
+            resolve_expert_snapshot_args(None, Some("30"), true, env(vec![])),
+            Err("`--expert-snapshot-every` requires `--expert-snapshot <path>` (or `FWE_EXPERT_STORE_SNAPSHOT`)".to_owned())
+        );
+        assert_eq!(
+            resolve_expert_snapshot_args(
+                None,
+                None,
+                true,
+                env(vec![("FWE_EXPERT_STORE_SNAPSHOT_EVERY", "30")]),
+            )?,
+            None
+        );
+        // Malformed cadences are refused before the model loads, from the flag and from the
+        // environment alike.
+        assert_eq!(
+            resolve_expert_snapshot_args(Some("b.k3sn"), Some("soon"), true, env(vec![])),
+            Err("`--expert-snapshot-every` takes a number of seconds, not `soon`".to_owned())
+        );
+        assert_eq!(
+            resolve_expert_snapshot_args(
+                None,
+                None,
+                true,
+                env(vec![("FWE_EXPERT_STORE_SNAPSHOT_EVERY", "often")]),
+            ),
+            Err(
+                "`FWE_EXPERT_STORE_SNAPSHOT_EVERY` takes a number of seconds, not `often`"
+                    .to_owned()
+            )
+        );
+        // Without `--expert-store` the flags are refused, and the environment is not heard.
+        assert_eq!(
+            resolve_expert_snapshot_args(Some("b.k3sn"), None, false, env(vec![])),
+            Err("`--expert-snapshot`, `--expert-store-snapshot` and `--expert-snapshot-every` save the bank of `--expert-store`".to_owned())
+        );
+        assert_eq!(
+            resolve_expert_snapshot_args(None, Some("30"), false, env(vec![])),
+            Err("`--expert-snapshot`, `--expert-store-snapshot` and `--expert-snapshot-every` save the bank of `--expert-store`".to_owned())
+        );
+        assert_eq!(
+            resolve_expert_snapshot_args(
+                None,
+                None,
+                false,
+                env(vec![("FWE_EXPERT_STORE_SNAPSHOT", "b.k3sn")]),
+            )?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_expert_snapshot_refused_without_a_store_or_with_p2p() -> TestResult {
+        let fixture = fixture()?;
+        let prompt = [7, 104, 201, 298, 395];
+        let snap = fixture.dir.path().join("bank.k3sn");
+        let snap_text = snap.to_string_lossy().into_owned();
+        let refused = |bank: &[&str]| -> Result<String, String> {
+            let mut args = vec![
+                fixture.gguf.display().to_string(),
+                "--prompt-ids".to_owned(),
+                "7 104 201 298 395".to_owned(),
+            ];
+            args.extend(bank.iter().map(|flag| (*flag).to_owned()));
+            Ok(match run_generate(&args) {
+                Ok(_) => "loaded".to_owned(),
+                Err(err) => err.to_string(),
+            })
+        };
+        let why = refused(&["--expert-snapshot", snap_text.as_str()])?;
+        assert!(why.contains("save the bank of `--expert-store`"), "{why}");
+        // The alias is refused the same way, and so is the cadence alone.
+        let why = refused(&["--expert-store-snapshot", snap_text.as_str()])?;
+        assert!(why.contains("save the bank of `--expert-store`"), "{why}");
+        let why = refused(&["--expert-snapshot-every", "30"])?;
+        assert!(why.contains("save the bank of `--expert-store`"), "{why}");
+        // `--nvme-p2p` has no store file, so it refuses a snapshot too.
+        let why = refused(&[
+            "--nvme-p2p",
+            "0000:02:00.0",
+            "--expert-bank-records",
+            "9",
+            "--expert-snapshot",
+            snap_text.as_str(),
+        ])?;
+        assert!(why.contains("save the bank of `--expert-store`"), "{why}");
+        // An empty path is refused where the option is built.
+        let options =
+            ExpertStoreOptions::new(fixture.store.clone(), None, Some(records(9)?), false)?;
+        assert_eq!(
+            options
+                .clone()
+                .with_snapshot(Some(PathBuf::from("")), 300)
+                .err()
+                .ok_or("an empty path is refused")?,
+            "`--expert-snapshot` needs a path"
+        );
+        let _ = prompt;
         Ok(())
     }
 

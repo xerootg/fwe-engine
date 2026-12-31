@@ -4,7 +4,7 @@ use std::error;
 use std::fmt;
 use std::io;
 
-use fwe_core::expert_bank::BankError;
+use fwe_core::expert_bank::{BankError, SnapshotRestoreError};
 use fwe_formats::expert_store::StoreError;
 
 /// A failure of the expert store: an operating-system call, the store file, the expert bank,
@@ -60,6 +60,8 @@ pub enum Error {
     },
     /// A size does not fit this target.
     SizeOverflow,
+    /// The bank refused to take a snapshot's state.
+    SnapshotRestore(SnapshotRestoreError),
 }
 
 impl fmt::Display for Error {
@@ -129,6 +131,7 @@ impl fmt::Display for Error {
                 source,
             } => write!(f, "layer {layer} expert {expert}: {source}"),
             Self::SizeOverflow => f.write_str("expert store size overflow"),
+            Self::SnapshotRestore(err) => write!(f, "the bank refused the snapshot: {err}"),
         }
     }
 }
@@ -140,6 +143,7 @@ impl error::Error for Error {
             Self::DirectIoRefused { source, .. } => Some(source),
             Self::Store(err) => Some(err),
             Self::Bank(err) => Some(err),
+            Self::SnapshotRestore(err) => Some(err),
             Self::Read { source, .. } => Some(source.as_ref()),
             _ => None,
         }
@@ -171,5 +175,11 @@ impl From<std::num::TryFromIntError> for Error {
 impl From<BankError> for Error {
     fn from(err: BankError) -> Self {
         Self::Bank(err)
+    }
+}
+
+impl From<SnapshotRestoreError> for Error {
+    fn from(err: SnapshotRestoreError) -> Self {
+        Self::SnapshotRestore(err)
     }
 }

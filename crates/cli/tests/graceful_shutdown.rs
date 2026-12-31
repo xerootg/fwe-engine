@@ -77,6 +77,16 @@ fn spawn_server_with_alias(
     cache_dir: &Path,
     alias: &str,
 ) -> Result<Server, Box<dyn std::error::Error>> {
+    spawn_server_extra(gguf, cache_dir, alias, &[])
+}
+
+/// Spawns a server with extra arguments appended (the alias is fixed at `tiny-glm5`).
+fn spawn_server_extra(
+    gguf: &Path,
+    cache_dir: &Path,
+    alias: &str,
+    extra: &[&str],
+) -> Result<Server, Box<dyn std::error::Error>> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fwe"))
         .arg("serve")
         .arg(gguf)
@@ -101,6 +111,7 @@ fn spawn_server_with_alias(
         ])
         .arg(cache_dir)
         .args(["--api-key", API_KEY])
+        .args(extra)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -474,5 +485,89 @@ fn startup_signals_during_checkpoint_open_exit_immediately() -> TestResult {
         );
         assert!(started.elapsed() < Duration::from_secs(3));
     }
+    Ok(())
+}
+
+/// Fetches `/metrics` and returns the float value of one series.
+fn metric_value(addr: SocketAddr, name: &str) -> Result<Option<f64>, Box<dyn std::error::Error>> {
+    let body = get(addr, "/metrics")?;
+    let body = body_of(&body)?;
+    Ok(body.lines().find_map(|line| {
+        line.strip_prefix(name)
+            .and_then(|rest| rest.trim().parse::<f64>().ok())
+    }))
+}
+
+/// The store files `fwe serve` needs beside the GGUF: the expert store packed from it.
+fn write_store(dir: &Path, gguf: &Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    use fwe_formats::expert_store::{StoreLayout, write_store_file};
+    use fwe_formats::gguf::ShardedGgufFile;
+    let open = ShardedGgufFile::open(gguf)?;
+    let path = dir.join("tiny.k3xs");
+    write_store_file(&open, &StoreLayout::plan(&open)?, &path)?;
+    Ok(path)
+}
+
+/// The expert store's cache snapshot survives a graceful shutdown, the restarted server
+/// scrapes warm from its first `/metrics`, and the restored bank answers the same prompt
+/// reading nothing from the store.
+#[test]
+fn shutdown_writes_the_expert_snapshot_and_the_restart_restores_it_warm() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let gguf = write_fixture(tmp.path())?;
+    let store = write_store(tmp.path(), &gguf)?;
+    let snap = tmp.path().join("bank.k3sn");
+    let snap_text = snap.to_string_lossy().into_owned();
+    let store_text = store.to_string_lossy().into_owned();
+    let extra = [
+        "--expert-store",
+        store_text.as_str(),
+        "--expert-bank-records",
+        "144",
+        "--expert-snapshot",
+        snap_text.as_str(),
+        "--metrics",
+    ];
+    let prompt = "Name three primary colors.";
+
+    // First server: one completion, then SIGTERM writes the snapshot and exits cleanly.
+    let mut server = spawn_server_extra(&gguf, &tmp.path().join("cache"), "tiny-glm5", &extra)?;
+    let (answer, _) = complete(server.addr, prompt, 4)?;
+    send_shutdown_signal(server.id(), ShutdownSignalKind::Terminate)?;
+    assert_eq!(
+        server.wait_exit(EXIT_LIMIT)?,
+        Some(0),
+        "SIGTERM exits cleanly"
+    );
+    assert!(snap.exists(), "the shutdown wrote the snapshot");
+    let saved = std::fs::read(&snap)?;
+    assert_eq!(&saved[0..4], b"K3SN", "a valid K3SN snapshot is on disk");
+    drop(server);
+
+    // Second server on the same snapshot: an immediate scrape reports the restored bank
+    // before any request ran.
+    let mut server = spawn_server_extra(&gguf, &tmp.path().join("cache2"), "tiny-glm5", &extra)?;
+    let restored = metric_value(
+        server.addr,
+        "fwe_expert_store_snapshot_restored_records_total",
+    )?
+    .ok_or("no restored-records series")?;
+    assert!(restored > 0.0, "the restart restored warm: {restored}");
+    let resident = metric_value(server.addr, "fwe_expert_store_bank_resident_records")?
+        .ok_or("no resident series")?;
+    assert!(
+        resident > 0.0,
+        "the restored records are resident: {resident}"
+    );
+
+    // The same prompt again: identical completion text, and the bank read nothing.
+    let (again, _) = complete(server.addr, prompt, 4)?;
+    assert_eq!(again, answer, "the warm restart is bit-identical");
+    let reads = metric_value(server.addr, "fwe_expert_store_records_read_total")?
+        .ok_or("no records-read series")?;
+    assert_eq!(reads, 0.0, "every expert was resident: {reads}");
+
+    send_shutdown_signal(server.id(), ShutdownSignalKind::Terminate)?;
+    assert_eq!(server.wait_exit(EXIT_LIMIT)?, Some(0));
     Ok(())
 }

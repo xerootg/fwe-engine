@@ -25,7 +25,9 @@ use fwe_runtime::stage_digest::{StageDigest, StageId};
 
 use crate::call_trace::CallTrace;
 use crate::gguf_model::{CudaStateConfig, FpgaSplitConfig, GgufCpuModel};
-use crate::glm5_expert_store::{CheckedExpertStore, ExpertStoreOptions, ExpertStoreStats};
+use crate::glm5_expert_store::{
+    CheckedExpertStore, ExpertSnapshotHandle, ExpertStoreOptions, ExpertStoreStats,
+};
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use crate::glm5_gpu_model::OpenedGpuBackend;
 use crate::glm5_gpu_model::{GpuBackendChoice, open_glm5_gpu_backend};
@@ -272,6 +274,9 @@ struct ParkedBatchMeta<C: LayerCache> {
 pub(crate) struct Engine<R: ModelRunner, M, D = WithDraftHead> {
     model: M,
     runner: Box<R>,
+    /// The expert store bank's snapshot handle, bound after the load: the run and the server
+    /// save the bank's cache snapshot through it.
+    expert_snapshot: Option<ExpertSnapshotHandle>,
     snap: Option<Box<<R::Cache as LayerCache>::Snapshot>>,
     pending_verify: Option<([u32; MAX_DECODE_COLUMNS], usize)>,
     parked: Vec<Option<ParkedSeq<R::Cache>>>,
@@ -299,6 +304,7 @@ where
             model,
             runner,
             snap,
+            expert_snapshot: None,
             pending_verify: None,
             parked: vec![None],
             batch_seqs: Vec::with_capacity(MAX_DECODE_COLUMNS - 1),
@@ -328,6 +334,7 @@ where
             model,
             runner,
             snap,
+            expert_snapshot: None,
             pending_verify: None,
             parked: vec![None],
             batch_seqs: Vec::with_capacity(MAX_DECODE_COLUMNS - 1),
@@ -430,6 +437,18 @@ pub(crate) trait EngineHandle {
     fn expert_store_stats(&self) -> Option<ExpertStoreStats> {
         None
     }
+
+    /// Binds the loaded model's expert store bank snapshot handle, so the run and the server
+    /// can save its cache snapshot. A no-op for an engine without a bank.
+    fn bind_expert_snapshot(&mut self, handle: ExpertSnapshotHandle) {
+        let _ = handle;
+    }
+
+    /// Writes the engine's expert store bank cache snapshot (`exit`, `shutdown`), or
+    /// `Ok(None)` when the routed experts are the checkpoint's own or the bank keeps no
+    /// snapshot.
+    fn save_expert_store_snapshot(&self, why: &str) -> Result<Option<usize>, String>;
+
     fn format_decode_profile(&self, decode_steps: usize, decode_secs: f64) -> Option<String>;
 
     fn forward_prefill_chunk(
@@ -795,6 +814,17 @@ where
 
     fn expert_store_stats(&self) -> Option<ExpertStoreStats> {
         self.model.expert_store_stats()
+    }
+
+    fn bind_expert_snapshot(&mut self, handle: ExpertSnapshotHandle) {
+        self.expert_snapshot = Some(handle);
+    }
+
+    fn save_expert_store_snapshot(&self, why: &str) -> Result<Option<usize>, String> {
+        match &self.expert_snapshot {
+            Some(handle) => handle.save(why),
+            None => Ok(None),
+        }
     }
 
     fn format_decode_profile(&self, decode_steps: usize, decode_secs: f64) -> Option<String> {
@@ -2509,7 +2539,10 @@ impl ModelLoaderRegistry {
             expert_store: checked.as_ref(),
             allocator,
         };
-        let (tokenizer, engine, compute_placement) = loader.load(checkpoint, &args)?;
+        let (tokenizer, mut engine, compute_placement) = loader.load(checkpoint, &args)?;
+        if let Some(checked) = &checked {
+            engine.bind_expert_snapshot(checked.snapshot_handle().clone());
+        }
         Ok(LoadedEngine {
             tokenizer,
             engine,

@@ -34,7 +34,10 @@ use std::io::Write;
 use std::num::NonZeroU32;
 use std::path::Path;
 
+use fwe_core::expert_bank::{BankSnapshot, GroupSnapshot, SnapshotEntry};
+
 use crate::gguf::{GgmlType, GgufError, ShardedGgufFile};
+use crate::io::{BoundedIoError, read_bounded, write_atomic};
 
 /// Store file magic (`K3XS` row-major GGML expert store).
 pub const STORE_MAGIC: [u8; 4] = *b"K3XS";
@@ -52,6 +55,19 @@ pub const STORE_ENTRY_BYTES: usize = 64;
 const INDEX_OFFSET: u64 = STORE_ALIGN;
 /// Most MoE layers a store may index (bounds the index read of an untrusted file).
 const MAX_STORE_LAYERS: u32 = 4096;
+
+/// Bank snapshot file magic (`K3SN`).
+pub const SNAPSHOT_MAGIC: [u8; 4] = *b"K3SN";
+/// The one snapshot version this crate reads and writes.
+pub const SNAPSHOT_VERSION: u32 = 1;
+/// Snapshot header size in bytes: magic, version, store size, experts, layers, groups.
+pub const SNAPSHOT_HEADER_BYTES: usize = 28;
+/// Bytes of one snapshot entry: the signed key and the use count.
+const SNAPSHOT_ENTRY_BYTES: usize = 6;
+/// Bytes of one snapshot group header: layer count, record size, entry count.
+const SNAPSHOT_GROUP_HEADER_BYTES: usize = 16;
+/// Most bytes a snapshot file may weigh (bounds the read of an untrusted file).
+pub const MAX_SNAPSHOT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// One of the three matrices in an expert record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1082,3 +1098,181 @@ impl fmt::Display for StoreError {
 }
 
 impl std::error::Error for StoreError {}
+
+/// The bank snapshot wire format (`K3SN`): which experts a bank held resident when it was
+/// saved, their recency and use counts, so a restarted engine reads the same records back
+/// from the store instead of starting cold. Byte-compatible with the reference fork's
+/// snapshot files.
+///
+/// Layout (little-endian):
+///
+/// - header, [`SNAPSHOT_HEADER_BYTES`] bytes at 0: magic `K3SN`, `u32` version, `u64` store
+///   size, `u32` experts per layer, `u32` layer count, `u32` group count;
+/// - per group, `n_groups` times: `u32` layer count, `u64` record size, `u32` entry count,
+///   then `n_entries` × (`i32` key, `u16` uses) in recency order, least recent first. A key
+///   is the global logical key `model_layer * n_expert + expert`.
+///
+/// [`decode_snapshot`] checks every count against the bytes remaining before it reserves
+/// anything, so a crafted count in a short buffer is refused without allocating for it, and
+/// rejects trailing bytes. [`encode_snapshot`] writes exactly what [`decode_snapshot`] reads
+/// back.
+///
+/// [`write_snapshot_file`] publishes a snapshot atomically (sibling temp file, `sync_all`,
+/// `rename`); [`read_snapshot_file`] reads one back under [`MAX_SNAPSHOT_BYTES`].
+///
+/// Snapshot failures.
+#[derive(Debug)]
+pub enum SnapshotError {
+    /// The file does not begin with `K3SN`.
+    BadMagic,
+    /// The file names a snapshot version this crate does not read.
+    UnsupportedVersion(u32),
+    /// The file ends in the middle of the header, a group header or an entry.
+    Truncated,
+    /// The file holds bytes after the last entry.
+    TrailingBytes(usize),
+    /// A count or size does not fit the wire format.
+    SizeOverflow,
+    /// Reading the file back broke a bounded-I/O rule.
+    BoundedIo(BoundedIoError),
+    /// An operating-system call failed.
+    Io(std::io::Error),
+}
+
+impl fmt::Display for SnapshotError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadMagic => f.write_str("not a K3SN bank snapshot"),
+            Self::UnsupportedVersion(version) => {
+                write!(f, "unsupported bank snapshot version {version}")
+            }
+            Self::Truncated => f.write_str("bank snapshot ends in the middle of a field"),
+            Self::TrailingBytes(extra) => {
+                write!(f, "bank snapshot holds {extra} bytes after its last entry")
+            }
+            Self::SizeOverflow => f.write_str("bank snapshot size overflow"),
+            Self::BoundedIo(err) => write!(f, "{err}"),
+            Self::Io(err) => write!(f, "bank snapshot I/O: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for SnapshotError {}
+
+/// Encodes `snapshot` into the `K3SN` wire format.
+pub fn encode_snapshot(snapshot: &BankSnapshot) -> Result<Vec<u8>, SnapshotError> {
+    let n_groups =
+        u32::try_from(snapshot.groups().len()).map_err(|_| SnapshotError::SizeOverflow)?;
+    let mut out = Vec::new();
+    out.extend_from_slice(&SNAPSHOT_MAGIC);
+    out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+    out.extend_from_slice(&snapshot.store_bytes().to_le_bytes());
+    out.extend_from_slice(&snapshot.n_expert().to_le_bytes());
+    out.extend_from_slice(&snapshot.n_layer().to_le_bytes());
+    out.extend_from_slice(&n_groups.to_le_bytes());
+    for group in snapshot.groups() {
+        let n_entries =
+            u32::try_from(group.entries().len()).map_err(|_| SnapshotError::SizeOverflow)?;
+        out.extend_from_slice(&group.n_layers().to_le_bytes());
+        out.extend_from_slice(&group.record_bytes().to_le_bytes());
+        out.extend_from_slice(&n_entries.to_le_bytes());
+        for entry in group.entries() {
+            out.extend_from_slice(&entry.key().to_le_bytes());
+            out.extend_from_slice(&entry.uses().to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes a `K3SN` snapshot. Every count is checked against the bytes remaining before
+/// anything is reserved, so a crafted count in a short buffer is refused at once, and bytes
+/// after the last entry are refused.
+pub fn decode_snapshot(bytes: &[u8]) -> Result<BankSnapshot, SnapshotError> {
+    if bytes.len() < SNAPSHOT_HEADER_BYTES {
+        return Err(SnapshotError::Truncated);
+    }
+    let header = &bytes[..SNAPSHOT_HEADER_BYTES];
+    if header[0..4] != SNAPSHOT_MAGIC {
+        return Err(SnapshotError::BadMagic);
+    }
+    let u32_at = |at: usize| {
+        u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+    };
+    let mut eight = [0u8; 8];
+    eight.copy_from_slice(&header[8..16]);
+    let store_bytes = u64::from_le_bytes(eight);
+    let version = u32_at(4);
+    if version != SNAPSHOT_VERSION {
+        return Err(SnapshotError::UnsupportedVersion(version));
+    }
+    let n_expert = u32_at(16);
+    let n_layer = u32_at(20);
+    let n_groups = u32_at(24);
+    let mut pos = SNAPSHOT_HEADER_BYTES;
+    // Every group needs at least its 16-byte header, so a crafted group count in a short
+    // buffer is refused before anything is reserved.
+    if u64::from(n_groups)
+        * u64::try_from(SNAPSHOT_GROUP_HEADER_BYTES).map_err(|_| SnapshotError::SizeOverflow)?
+        > u64::try_from(bytes.len() - pos).map_err(|_| SnapshotError::SizeOverflow)?
+    {
+        return Err(SnapshotError::Truncated);
+    }
+    let mut groups = Vec::with_capacity(n_groups as usize);
+    for _ in 0..n_groups {
+        let rest = &bytes[pos..];
+        if rest.len() < SNAPSHOT_GROUP_HEADER_BYTES {
+            return Err(SnapshotError::Truncated);
+        }
+        let group_header = &rest[..SNAPSHOT_GROUP_HEADER_BYTES];
+        pos += SNAPSHOT_GROUP_HEADER_BYTES;
+        let u32_at = |at: usize| {
+            u32::from_le_bytes([
+                group_header[at],
+                group_header[at + 1],
+                group_header[at + 2],
+                group_header[at + 3],
+            ])
+        };
+        let n_layers = u32_at(0);
+        let mut eight = [0u8; 8];
+        eight.copy_from_slice(&group_header[4..12]);
+        let record_bytes = u64::from_le_bytes(eight);
+        let n_entries = u32_at(12);
+        // Every entry needs its 6 bytes; refuse a crafted count before reserving for it.
+        if u64::from(n_entries)
+            * u64::try_from(SNAPSHOT_ENTRY_BYTES).map_err(|_| SnapshotError::SizeOverflow)?
+            > u64::try_from(bytes.len() - pos).map_err(|_| SnapshotError::SizeOverflow)?
+        {
+            return Err(SnapshotError::Truncated);
+        }
+        let mut entries = Vec::with_capacity(n_entries as usize);
+        for _ in 0..n_entries {
+            let rest = &bytes[pos..];
+            if rest.len() < SNAPSHOT_ENTRY_BYTES {
+                return Err(SnapshotError::Truncated);
+            }
+            let key = i32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+            let uses = u16::from_le_bytes([rest[4], rest[5]]);
+            pos += SNAPSHOT_ENTRY_BYTES;
+            entries.push(SnapshotEntry::new(key, uses));
+        }
+        groups.push(GroupSnapshot::new(n_layers, record_bytes, entries));
+    }
+    if pos != bytes.len() {
+        return Err(SnapshotError::TrailingBytes(bytes.len() - pos));
+    }
+    Ok(BankSnapshot::new(store_bytes, n_expert, n_layer, groups))
+}
+
+/// Encodes `snapshot` and publishes it at `path` atomically. Returns the byte count written.
+pub fn write_snapshot_file(path: &Path, snapshot: &BankSnapshot) -> Result<usize, SnapshotError> {
+    let bytes = encode_snapshot(snapshot)?;
+    write_atomic(path, &bytes).map_err(SnapshotError::Io)?;
+    Ok(bytes.len())
+}
+
+/// Reads the snapshot at `path` under [`MAX_SNAPSHOT_BYTES`] and decodes it.
+pub fn read_snapshot_file(path: &Path) -> Result<BankSnapshot, SnapshotError> {
+    let bytes = read_bounded(path, MAX_SNAPSHOT_BYTES).map_err(SnapshotError::BoundedIo)?;
+    decode_snapshot(&bytes)
+}

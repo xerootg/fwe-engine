@@ -14,10 +14,10 @@ use std::num::NonZeroUsize;
 use std::sync::{Mutex, PoisonError};
 
 use fwe_core::expert_bank::{
-    BankError, BankGeometry, BankGroupLayout, EvictionPolicy, ExpertBank, Fill, Routing,
-    RoutingKind,
+    BankError, BankGeometry, BankGroupLayout, BankSnapshot, ChangedGroupLayers, EvictionPolicy,
+    ExpertBank, Fill, PlannedRestore, Routing, RoutingKind,
 };
-use fwe_formats::expert_store::StoreLayout;
+use fwe_formats::expert_store::{ExpertMatrix, StoreLayout, StorePart};
 
 use crate::aligned::page_size;
 use crate::error::Error;
@@ -25,24 +25,34 @@ use crate::file::RecordSource;
 use crate::pool::{FillSink, ReadJob, ReadPool};
 use crate::region::{BankRegion, MemoryLock, RegionLayout};
 
-/// The bank groups of a store: the layers whose records share one layout (the same payload and
-/// the same record size) share one group, the groups in the order of their first layer.
+/// The bank groups of a store: the layers whose records share one layout share one group, the
+/// groups in the order of their first layer. One layout is the same three parts — their ggml
+/// types and their byte sizes, gate included or absent — and the same record size, so two
+/// layers whose byte sums coincide but whose per-matrix types differ never share a group.
 pub fn groups_of(layout: &StoreLayout) -> Result<Vec<BankGroupLayout>, Error> {
-    let mut groups: Vec<(u64, u64, Vec<u32>)> = Vec::new();
+    /// One group's record shape: the three parts' types and byte sizes, and the record size.
+    type RecordShape = (Option<StorePart>, Option<StorePart>, Option<StorePart>, u64);
+    let mut groups: Vec<(RecordShape, Vec<u32>)> = Vec::new();
     for layer in layout.layers() {
-        let payload = layer.payload_bytes();
-        let record = layer.record_size();
-        match groups
-            .iter_mut()
-            .find(|(p, r, _)| *p == payload && *r == record)
-        {
-            Some((_, _, layers)) => layers.push(layer.layer()),
-            None => groups.push((payload, record, vec![layer.layer()])),
+        let shape: RecordShape = (
+            layer.part(ExpertMatrix::Gate),
+            layer.part(ExpertMatrix::Up),
+            layer.part(ExpertMatrix::Down),
+            layer.record_size(),
+        );
+        match groups.iter_mut().find(|(known, _)| *known == shape) {
+            Some((_, layers)) => layers.push(layer.layer()),
+            None => groups.push((shape, vec![layer.layer()])),
         }
     }
     groups
         .into_iter()
-        .map(|(payload, record, layers)| Ok(BankGroupLayout::new(layers, payload, record)?))
+        .map(|((gate, up, down, record), layers)| {
+            let payload = gate.map_or(0, |part| part.bytes())
+                + up.map_or(0, |part| part.bytes())
+                + down.map_or(0, |part| part.bytes());
+            Ok(BankGroupLayout::new(layers, payload, record)?)
+        })
         .collect()
 }
 
@@ -356,6 +366,142 @@ impl StoreBank {
             .flatten()
             .ok_or(Error::Bank(BankError::UnknownLayer(layer)))
     }
+
+    /// Slots across every group that hold a landed record right now.
+    #[must_use]
+    pub fn resident_records(&self) -> u64 {
+        self.bank.resident_records()
+    }
+
+    /// What the bank holds that a snapshot can carry: every landed resident record of every
+    /// group, in each group's recency order, keyed by the global logical key
+    /// `model_layer * n_expert + expert`, for the store this bank was opened on.
+    pub fn capture_snapshot(&self) -> Result<BankSnapshot, Error> {
+        Ok(self
+            .bank
+            .capture_snapshot(&self.geometry, self.layout.total_bytes())?)
+    }
+
+    /// Takes `snapshot`'s state: the bank plans which slot holds which record (starting
+    /// cold), then every planned record is read from `source` into its slot in batches of at
+    /// most [`RESTORE_BATCH`] and landed as its read completes. If any read fails, the bank
+    /// is left cold — zero assigned or resident slots remain — because a slot placed whose
+    /// record did not land would be served as an expert.
+    pub fn restore_snapshot(
+        &mut self,
+        source: &dyn RecordSource,
+        snapshot: &BankSnapshot,
+    ) -> Result<RestoredSnapshot, Error> {
+        const RESTORE_BATCH: usize = 1024;
+        let plan =
+            self.bank
+                .plan_snapshot_restore(&self.geometry, self.layout.total_bytes(), snapshot)?;
+        let record_bytes: Vec<u64> = self
+            .geometry
+            .groups()
+            .iter()
+            .map(|group| group.record_bytes())
+            .collect();
+        let failure = Failure::default();
+        let Self {
+            bank,
+            region,
+            pool,
+            jobs,
+            ..
+        } = self;
+        let (mut records, mut bytes) = (0usize, 0u64);
+        for (gi, planned) in plan.groups.iter().enumerate() {
+            if planned.is_empty() {
+                continue;
+            }
+            let record = record_bytes[gi];
+            for start in (0..planned.len()).step_by(RESTORE_BATCH) {
+                let end = (start + RESTORE_BATCH).min(planned.len());
+                let slice = &planned[start..end];
+                if let Err(err) = build_group_jobs(
+                    region,
+                    gi,
+                    slice.len(),
+                    |idx| {
+                        let item = &slice[idx];
+                        (
+                            item.layer,
+                            Fill {
+                                expert: item.expert,
+                                slot: item.slot,
+                            },
+                        )
+                    },
+                    jobs,
+                ) {
+                    bank.reset_cold();
+                    return Err(err);
+                }
+                pool.run(
+                    source,
+                    jobs,
+                    &RestoreLanding {
+                        bank,
+                        planned: slice,
+                        failure: &failure,
+                    },
+                );
+                if let Some((job, err)) = failure.take() {
+                    bank.reset_cold();
+                    return Err(Error::Read {
+                        layer: slice[job].layer,
+                        expert: slice[job].expert,
+                        source: Box::new(err),
+                    });
+                }
+            }
+            records = records.saturating_add(planned.len());
+            bytes = bytes.saturating_add(record.saturating_mul(planned.len() as u64));
+        }
+        Ok(RestoredSnapshot {
+            records,
+            bytes,
+            changed_groups: plan.changed_groups,
+        })
+    }
+}
+
+/// What a snapshot restore landed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredSnapshot {
+    /// Records read into their slots; all of them landed when the restore returned `Ok`.
+    pub records: usize,
+    /// Bytes the records weigh.
+    pub bytes: u64,
+    /// Groups whose layer count changed between the save and the restore.
+    pub changed_groups: Vec<ChangedGroupLayers>,
+}
+
+/// What a restore's reads report back: a record that landed fills its slot, a read that
+/// failed is kept.
+struct RestoreLanding<'a> {
+    bank: &'a ExpertBank,
+    planned: &'a [PlannedRestore],
+    failure: &'a Failure,
+}
+
+impl FillSink for RestoreLanding<'_> {
+    fn report(&self, job: usize, result: Result<(), Error>) {
+        let item = &self.planned[job];
+        let fill = Fill {
+            expert: item.expert,
+            slot: item.slot,
+        };
+        match result {
+            Ok(()) => {
+                if let Err(err) = self.bank.land(item.layer, &fill) {
+                    self.failure.keep(job, err.into());
+                }
+            }
+            Err(err) => self.failure.keep(job, err),
+        }
+    }
 }
 
 /// What one fill reads: the fills of a layer, the group their slots belong to, and the bank
@@ -407,6 +553,29 @@ impl FillSink for Landing<'_> {
     }
 }
 
+/// Builds `count` non-overlapping [`ReadJob`]s into `jobs` for slots of `group` inside
+/// `region`. Every item comes from one group's plan (where no slot is assigned twice), and
+/// the caller holds `region` exclusively until `pool.run` finishes all reads into it.
+fn build_group_jobs(
+    region: &mut BankRegion,
+    group: usize,
+    count: usize,
+    mut at: impl FnMut(usize) -> (u32, Fill),
+    jobs: &mut Vec<ReadJob>,
+) -> Result<(), Error> {
+    jobs.clear();
+    for idx in 0..count {
+        let (layer, fill) = at(idx);
+        let (ptr, len) = region.slot_ptr_mut(group, fill.slot)?;
+        // SAFETY: the job's destination is this slot alone inside `region`, which the caller
+        // holds exclusively until `pool.run` returns (after every read into it has ended).
+        // Every item comes from one group's plan, and the bank gives no slot twice in a plan,
+        // so no two jobs overlap.
+        jobs.push(unsafe { ReadJob::new(layer, fill.expert, ptr, len) });
+    }
+    Ok(())
+}
+
 /// Reads every fill's record from `source` into its slot and lands it in the bank as its read
 /// completes. Nothing is left in flight when this returns.
 pub(crate) fn read_fills(
@@ -417,14 +586,13 @@ pub(crate) fn read_fills(
     jobs: &mut Vec<ReadJob>,
     failure: &Failure,
 ) -> Result<(), Error> {
-    jobs.clear();
-    for fill in read.fills {
-        let (ptr, len) = region.slot_ptr_mut(read.group, fill.slot)?;
-        // SAFETY: the job's destination is this slot alone inside `region`, which this call holds
-        // exclusively until the pool returns (after every read into it has ended). The fills are
-        // one plan's, and the bank gives no slot twice in a plan, so no two jobs overlap.
-        jobs.push(unsafe { ReadJob::new(read.layer, fill.expert, ptr, len) });
-    }
+    build_group_jobs(
+        region,
+        read.group,
+        read.fills.len(),
+        |idx| (read.layer, read.fills[idx]),
+        jobs,
+    )?;
     pool.run(
         source,
         jobs,

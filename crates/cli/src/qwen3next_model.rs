@@ -43,7 +43,7 @@ use fwe_expert_store::file::{IoMode, RecordSource, StoreFile};
 use fwe_expert_store::nvme_p2p::{NvmeP2pController, NvmeP2pError, NvmeP2pStats};
 use fwe_expert_store::page_size;
 use fwe_expert_store::region::MemoryLock;
-use fwe_formats::expert_store::{ExpertMatrix, StoreError, first_layout_difference};
+use fwe_formats::expert_store::{ExpertMatrix, StoreError, StoreLayer, first_layout_difference};
 use fwe_formats::gguf::{GgmlType, GgufError, ShardedGgufFile};
 use fwe_runtime::model::{ModelError, ProjectionOp, Qwen35Runner, Qwen35Weights};
 
@@ -663,6 +663,9 @@ struct BankedExperts {
     compared: u64,
     runs: u64,
     records_read: u64,
+    lookups: u64,
+    hits: u64,
+    bytes_read: u64,
     is_iq4_xs: bool,
     qtype: QuantType,
     gate_bytes: usize,
@@ -1410,6 +1413,9 @@ impl Qwen3NextGgufModel {
             compared,
             runs: 0,
             records_read: 0,
+            lookups: 0,
+            hits: 0,
+            bytes_read: 0,
             is_iq4_xs,
             qtype,
             gate_bytes,
@@ -1495,6 +1501,12 @@ impl Qwen3NextGgufModel {
             runs: b.runs,
             records_read: b.records_read,
             evictions: b.bank.evictions(),
+            lookups: b.lookups,
+            hits: b.hits,
+            bytes_read: b.bytes_read,
+            resident_records: b.bank.resident_records(),
+            snapshot_restored_records: 0,
+            snapshot_saves: 0,
         })
     }
 }
@@ -1771,6 +1783,18 @@ fn stage_and_run_cpu_bank_subrun(
         .map_err(|_| ModelError::WeightProvider("StoreBank fill failed"))?;
     b.runs += 1;
     b.records_read += filled.read as u64;
+    b.lookups += u64::try_from(b.lookup.selected()).unwrap_or(u64::MAX);
+    b.hits += u64::try_from(b.lookup.resident().len()).unwrap_or(u64::MAX);
+    let record_bytes = b
+        .bank
+        .layout()
+        .layer(il_u32)
+        .map_or(0, StoreLayer::record_size);
+    b.bytes_read = b.bytes_read.saturating_add(
+        u64::try_from(filled.read)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(record_bytes),
+    );
 
     // Remap global expert IDs in `unique_experts` to compact `[0..u_len)` staging slots
     // (`slot_ids_u32` already holds the `0..sub_slots` CSR slot indices matching `group_slots`).

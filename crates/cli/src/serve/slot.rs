@@ -1262,54 +1262,62 @@ impl SlotEngine for ModelSlot {
     }
 
     fn take_metrics(&mut self) -> MetricsState {
+        self.pending
+            .set_expert_store(self.engine.expert_store_stats());
         std::mem::take(&mut self.pending)
     }
 
     fn shutdown_flush(&mut self) {
-        if self.disk_cache.is_none() {
-            return;
-        }
-        // Park every idle non-empty conversation, oldest admission first, so the RAM
-        // cache's order — and therefore the disk's sequence order — tracks conversation
-        // age.
-        let mut idle: Vec<(SeqId, u64)> = self
-            .conversations
-            .iter()
-            .enumerate()
-            .filter(|(_, conv)| conv.generation.is_none() && !conv.committed_tokens.is_empty())
-            .map(|(id, conv)| (id, conv.last_admitted))
-            .collect();
-        idle.sort_by_key(|&(id, last_admitted)| (last_admitted, id));
-        for (seq, _) in idle {
-            let _ = self.park_conversation(seq);
-        }
-        let Some(disk) = self.disk_cache.as_ref() else {
-            return;
-        };
-        disk.drain();
-        let count = self.prompt_cache.entry_count();
-        if count > 0 {
-            let mut seqs = disk.reserve_seqs(count);
-            while let Some(entry) = self.prompt_cache.pop_newest() {
-                // Newest entries take the highest reserved sequences first, so the disk
-                // index stays oldest-first even near the allocation ceiling.
-                let Some(seq) = seqs.pop() else {
-                    eprintln!("prompt cache disk: sequence space exhausted, entry dropped");
-                    break;
-                };
-                let (tokens, state_bytes, ring) = entry.into_parts();
-                let payload =
-                    match serialize_disk_payload(&*self.engine, &tokens, state_bytes, &ring) {
-                        Ok(payload) => payload,
-                        Err(err) => {
-                            eprintln!("parking conversation state skipped: {err}");
-                            continue;
-                        }
-                    };
-                let _written = disk.write_reserved_seq(&payload, seq);
+        if self.disk_cache.is_some() {
+            // Park every idle non-empty conversation, oldest admission first, so the RAM
+            // cache's order — and therefore the disk's sequence order — tracks conversation
+            // age.
+            let mut idle: Vec<(SeqId, u64)> = self
+                .conversations
+                .iter()
+                .enumerate()
+                .filter(|(_, conv)| conv.generation.is_none() && !conv.committed_tokens.is_empty())
+                .map(|(id, conv)| (id, conv.last_admitted))
+                .collect();
+            idle.sort_by_key(|&(id, last_admitted)| (last_admitted, id));
+            for (seq, _) in idle {
+                let _ = self.park_conversation(seq);
+            }
+            if let Some(disk) = self.disk_cache.as_ref() {
+                disk.drain();
+                let count = self.prompt_cache.entry_count();
+                if count > 0 {
+                    let mut seqs = disk.reserve_seqs(count);
+                    while let Some(entry) = self.prompt_cache.pop_newest() {
+                        // Newest entries take the highest reserved sequences first, so the
+                        // disk index stays oldest-first even near the allocation ceiling.
+                        let Some(seq) = seqs.pop() else {
+                            eprintln!("prompt cache disk: sequence space exhausted, entry dropped");
+                            break;
+                        };
+                        let (tokens, state_bytes, ring) = entry.into_parts();
+                        let payload = match serialize_disk_payload(
+                            &*self.engine,
+                            &tokens,
+                            state_bytes,
+                            &ring,
+                        ) {
+                            Ok(payload) => payload,
+                            Err(err) => {
+                                eprintln!("parking conversation state skipped: {err}");
+                                continue;
+                            }
+                        };
+                        let _written = disk.write_reserved_seq(&payload, seq);
+                    }
+                }
+                disk.drain();
             }
         }
-        disk.drain();
+        // The bank's cache snapshot is written whether or not a disk prompt cache is on.
+        if let Err(err) = self.engine.save_expert_store_snapshot("shutdown") {
+            eprintln!("expert store: writing cache snapshot failed: {err}");
+        }
     }
 }
 

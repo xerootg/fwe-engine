@@ -1179,7 +1179,7 @@ fn resolve_sched_policy(flags: SchedCliFlags) -> Result<SchedPolicy, String> {
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [--elastic-kv [--elastic-kv-refuse] [--elastic-kv-floor-mib N] [--elastic-kv-stream-max N] [--elastic-kv-floor-cells N] [--elastic-kv-gen-reserve N] [--elastic-kv-margin N] [--elastic-kv-shrink N]] [(-cram | --cache-ram) MIB] [--cache-disk DIR [--cache-disk-mib MIB] [--cache-disk-min-free-pct PCT] [--cache-disk-queue N] [--cache-disk-stream-mib MIB]] [--shutdown-timeout-ms MS] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [--elastic-kv [--elastic-kv-refuse] [--elastic-kv-floor-mib N] [--elastic-kv-stream-max N] [--elastic-kv-floor-cells N] [--elastic-kv-gen-reserve N] [--elastic-kv-margin N] [--elastic-kv-shrink N]] [(-cram | --cache-ram) MIB] [--cache-disk DIR [--cache-disk-mib MIB] [--cache-disk-min-free-pct PCT] [--cache-disk-queue N] [--cache-disk-stream-mib MIB]] [--shutdown-timeout-ms MS] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru] [--expert-snapshot <bank.k3sn> [--expert-snapshot-every SECS]]]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
@@ -1228,6 +1228,9 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut expert_bank_mib: Option<std::num::NonZeroU64> = None;
     let mut expert_bank_records: Option<std::num::NonZeroU32> = None;
     let mut expert_bank_lru = false;
+    let mut expert_snapshot: Option<String> = None;
+    let mut expert_store_snapshot: Option<String> = None;
+    let mut expert_snapshot_every: Option<String> = None;
     let mut elastic_flags = ElasticKvCliFlags::default();
 
     let mut i = 1usize;
@@ -1634,6 +1637,30 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             "--expert-bank-lru" => {
                 expert_bank_lru = true;
             }
+            "--expert-snapshot" => {
+                i += 1;
+                expert_snapshot = Some(
+                    args.get(i)
+                        .ok_or("--expert-snapshot requires a value")?
+                        .clone(),
+                );
+            }
+            "--expert-store-snapshot" => {
+                i += 1;
+                expert_store_snapshot = Some(
+                    args.get(i)
+                        .ok_or("--expert-store-snapshot requires a value")?
+                        .clone(),
+                );
+            }
+            "--expert-snapshot-every" => {
+                i += 1;
+                expert_snapshot_every = Some(
+                    args.get(i)
+                        .ok_or("--expert-snapshot-every requires a value")?
+                        .clone(),
+                );
+            }
             "--elastic-kv" => {
                 elastic_flags.enabled = Some(true);
             }
@@ -1770,7 +1797,22 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
                 .into(),
         );
     }
-    let expert_store_options = match (&expert_store, &nvme_p2p) {
+    let expert_snapshot_args = crate::glm5_expert_store::resolve_expert_snapshot_args(
+        match (&expert_snapshot, &expert_store_snapshot) {
+            (Some(one), Some(two)) if one == two => Some(one.as_str()),
+            (Some(_), Some(_)) => {
+                return Err(
+                    "specify `--expert-snapshot` or its alias `--expert-store-snapshot`, not both"
+                        .into(),
+                );
+            }
+            (one, two) => one.as_deref().or(two.as_deref()),
+        },
+        expert_snapshot_every.as_deref(),
+        expert_store.is_some(),
+        |name| std::env::var(name).ok(),
+    )?;
+    let mut expert_store_options = match (&expert_store, &nvme_p2p) {
         (Some(path), None) => Some(crate::glm5_expert_store::ExpertStoreOptions::new(
             PathBuf::from(path),
             expert_bank_mib,
@@ -1786,6 +1828,11 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         )?),
         _ => None,
     };
+    if let (Some(options), Some((path, every))) =
+        (expert_store_options.as_mut(), expert_snapshot_args)
+    {
+        *options = options.clone().with_snapshot(Some(path), every)?;
+    }
     let auth = resolve_auth_policy(
         &raw_api_keys,
         &api_key_files,
@@ -1930,6 +1977,9 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         )
     );
 
+    // Seeded before the listener binds, so the first scrape after startup already reports
+    // the bank's shape and what the startup restore read back.
+    let expert_seed = engine.expert_store_stats();
     let listener = TcpListener::bind((host.as_str(), port))?;
     // Switch from immediate startup exit to latched graceful drain before publishing
     // the listening address or accepting connections: the first signal drains active
@@ -1972,7 +2022,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         shutdown: ShutdownSignal::from_os_watch(signal_watch),
     };
     let settings = cfg.slot;
-    let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tokenizer), dialect)?;
+    let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tokenizer), dialect, expert_seed)?;
     // The engine stays on this thread, the one that initialized the CUDA context.
     let elastic_state = elastic_policy.is_enabled().then(|| {
         elastic_kv::ElasticKvState::new(
@@ -2119,6 +2169,7 @@ fn start_http(
     cfg: ServerConfig,
     tokenizer: Arc<BpeTokenizer>,
     dialect: Arc<dyn ChatDialect>,
+    expert_store: Option<crate::glm5_expert_store::ExpertStoreStats>,
 ) -> io::Result<(Arc<SharedState>, mpsc::Receiver<InferenceJob>)> {
     let (job_tx, job_rx) = mpsc::sync_channel::<InferenceJob>(MAX_CONCURRENT_CONNS);
     let slots = (0..cfg.parallel)
@@ -2126,6 +2177,7 @@ fn start_http(
         .collect();
     let mut metrics = MetricsState::default();
     metrics.init();
+    metrics.set_expert_store(expert_store);
     let grammar_vocab = grammar_vocab_pieces(&tokenizer, tokenizer.vocab_size())
         .and_then(|pieces| {
             GrammarVocab::new(pieces, tokenizer.eos_token_ids())

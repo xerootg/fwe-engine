@@ -64,7 +64,14 @@ a sample: a change in another record is not seen at load. `fwe verify-store` pro
 
 The size of the bank is always said, by bytes (`--expert-bank-mib N`) or by records
 (`--expert-bank-records N`, at least N in every group, whatever they weigh): `--expert-store`
-without either is refused, naming both and the usage. The bank is one region of memory: on
+without either is refused, naming both and the usage. With `--expert-snapshot <bank.k3sn>` (or
+its alias `--expert-store-snapshot <bank.k3sn>`) the bank restores warm from that snapshot at
+startup — which experts were resident, their recency and their use counts, the records
+themselves re-read from the store — and writes it back atomically when the run ends.
+`--expert-snapshot-every SECS` adds a periodic save while serving (`0` saves only on exit; the
+default is 300). A snapshot whose store or layout no longer matches is refused with a warning
+and the cache starts cold; so does a first run with no snapshot yet. Both flags are refused
+without `--expert-store`. The bank is one region of memory: on
 the real model a bank that holds every record weighs about the model's routed experts. A bank
 that gives a group fewer records than a token selects is refused. The bank uses the fork's policy,
 decaying LFU with a half-life of 262144 planned ids (the fork's second chance only counts under
@@ -78,7 +85,7 @@ read, records evicted.
 ```
 fwe bench-store <store.k3xs> --bank-mib N --threads T [--steps N] [--seed N]
     [--policy lfu:HALF_LIFE|lru:SECOND_CHANCE] [--slot-align BYTES] [--n-used N] [--n-layer N]
-    [--direct] (--steps times --n-used at most 4194304 timed reads)
+    [--direct] [--snapshot <bank.k3sn>] (--steps times --n-used at most 4194304 timed reads)
 ```
 
 Drives a seeded stream of decode routings (four ids in five from the first quarter of the
@@ -107,6 +114,7 @@ experts) through a bank over the store and prints **one JSON line**:
 | `gigabytes_per_second` | `bytes_read` over `seconds`, in GB of 1e9 bytes |
 | `p50_read_us` | median latency of one record read, in microseconds |
 | `p99_read_us` | 99th percentile latency of one record read, in microseconds (nearest rank) |
+| `snapshot_restored` | records restored from `--snapshot <bank.k3sn>` before the timed loop; present only when the flag was passed. A snapshot that exists is the bank's starting state, a missing one starts cold, and the loop's end writes the snapshot back |
 
 A read's latency is measured around the read itself, on the thread that performs it. A miss of
 an uncached group (no slots) lands outside the bank: it counts in `hit_rate` and is not read, so
