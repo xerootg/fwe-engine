@@ -1888,6 +1888,12 @@ pub(crate) trait ModelLoader: fmt::Debug + Send + Sync {
         false
     }
 
+    /// Whether this architecture's expert-store bank restores and saves `K3SN` cache snapshots
+    /// (`--expert-snapshot`). The registry refuses the flag for a loader that does not.
+    fn supports_expert_snapshot(&self) -> bool {
+        false
+    }
+
     /// Loads the tokenizer and initialized [`EngineHandle`] from `checkpoint`, plus
     /// where the loader placed the compute ([`ComputePlacement`]).
     fn load(
@@ -2182,6 +2188,10 @@ impl ModelLoader for Glm5Loader {
     }
 
     fn supports_expert_store(&self) -> bool {
+        true
+    }
+
+    fn supports_expert_snapshot(&self) -> bool {
         true
     }
 
@@ -2504,6 +2514,13 @@ impl ModelLoaderRegistry {
                 if !loader.supports_expert_store() {
                     return Err(format!(
                         "`--expert-store` is not supported for architecture `{}`",
+                        loader.architecture()
+                    )
+                    .into());
+                }
+                if options.snapshot_path().is_some() && !loader.supports_expert_snapshot() {
+                    return Err(format!(
+                        "`--expert-snapshot` is not supported for architecture `{}`",
                         loader.architecture()
                     )
                     .into());
@@ -3515,6 +3532,42 @@ pub(crate) mod tests {
         assert_eq!(
             refused(&serving, &bundle_dir)?,
             "`--expert-store` takes a GGUF checkpoint, not a model bundle"
+        );
+        // An architecture that serves `--expert-store` without bank snapshots (`qwen3next`)
+        // refuses `--expert-snapshot` before opening the store, rather than silently ignoring it.
+        let qnext_path = dir.path().join("snapshot_refused_qnext.gguf");
+        write_gguf(
+            &mut std::fs::File::create(&qnext_path)?,
+            &[GgufKv::Str("general.architecture", "qwen3next")],
+            &[],
+        )?;
+        let with_snap = options
+            .clone()
+            .with_snapshot(Some(dir.path().join("bank.k3sn")), 300)?;
+        let snap_refused = match ModelLoaderRegistry::builtin()?.load_path(
+            &qnext_path,
+            EngineLoadOptions {
+                threads: 1,
+                max_seq_len: 16,
+                kv_precision: None,
+                gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: Some(&with_snap),
+                allocator: None,
+            },
+        ) {
+            Ok(_) => "loaded".to_owned(),
+            Err(err) => err.to_string(),
+        };
+        assert_eq!(
+            snap_refused,
+            "`--expert-snapshot` is not supported for architecture `qwen3next`"
         );
         Ok(())
     }

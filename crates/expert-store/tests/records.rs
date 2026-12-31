@@ -620,7 +620,22 @@ fn a_restore_whose_read_fails_leaves_the_bank_cold() -> TestResult {
 
     let mut full = full_bank(&store, 8, 1, policy)?;
     populate(&mut full, &file, &store)?;
-    let snapshot = full.capture_snapshot()?;
+    let raw_snapshot = full.capture_snapshot()?;
+    let used_entries: Vec<fwe_core::expert_bank::SnapshotEntry> = raw_snapshot.groups()[0]
+        .entries()
+        .iter()
+        .map(|entry| fwe_core::expert_bank::SnapshotEntry::new(entry.key(), 7))
+        .collect();
+    let snapshot = BankSnapshot::new(
+        raw_snapshot.store_bytes(),
+        raw_snapshot.n_expert(),
+        raw_snapshot.n_layer(),
+        vec![fwe_core::expert_bank::GroupSnapshot::new(
+            raw_snapshot.groups()[0].n_layers(),
+            raw_snapshot.groups()[0].record_bytes(),
+            used_entries,
+        )],
+    );
 
     let mut warm = full_bank(&store, 8, 1, policy)?;
     let failing = FailsOnce {
@@ -629,16 +644,44 @@ fn a_restore_whose_read_fails_leaves_the_bank_cold() -> TestResult {
         expert: 4,
     };
     assert!(warm.restore_snapshot(&failing, &snapshot).is_err());
-    // Zero assigned or resident slots survive: the bank starts cold, counters at zero.
+    // Zero assigned or resident slots survive: the bank starts cold, counters and uses at zero.
     assert_eq!(warm.resident_records(), 0);
     assert_eq!(warm.evictions(), 0);
+    assert_eq!(warm.capture_snapshot()?.total_entries(), 0);
     for expert in 0..store.n_expert {
         assert_eq!(warm.expert_bank().assigned_slot(0, expert)?, None);
     }
-    // And it serves again: a plain restore lands everything.
-    let restored = warm.restore_snapshot(&file, &snapshot)?;
-    assert_eq!(restored.records, 13);
+    // Filling every slot of the bank after the failed restore causes zero false evictions from
+    // leftover `key_of` slots and carries zero leftover `uses` counts from the aborted snapshot.
+    populate(&mut warm, &file, &store)?;
     assert_eq!(warm.resident_records(), 13);
+    assert_eq!(
+        warm.evictions(),
+        0,
+        "reset_cold cleared every planned slot assignment"
+    );
+    let cold_capture = warm.capture_snapshot()?;
+    assert_eq!(cold_capture.total_entries(), 13);
+    assert!(
+        cold_capture.groups()[0]
+            .entries()
+            .iter()
+            .all(|entry| entry.uses() == 0),
+        "reset_cold cleared every use count from the aborted restore"
+    );
+
+    // And a fresh restore after a failure lands everything with the snapshot's use counts intact.
+    let mut warm_again = full_bank(&store, 8, 1, policy)?;
+    assert!(warm_again.restore_snapshot(&failing, &snapshot).is_err());
+    let restored = warm_again.restore_snapshot(&file, &snapshot)?;
+    assert_eq!(restored.records, 13);
+    assert_eq!(warm_again.resident_records(), 13);
+    assert!(
+        warm_again.capture_snapshot()?.groups()[0]
+            .entries()
+            .iter()
+            .all(|entry| entry.uses() == 7)
+    );
     Ok(())
 }
 
@@ -750,15 +793,15 @@ fn a_restored_bank_hits_like_the_uninterrupted_one_and_beats_a_cold_one() -> Tes
 fn layers_whose_byte_sums_coincide_but_types_differ_never_share_a_group() -> TestResult {
     let dir = tempfile::tempdir()?;
     // Layer 0: gate 4 Q8_0 rows, up 2 F16 rows, down 2 F16 rows.
-    // Layer 1: gate 2 F16 rows, up 4 Q8_0 rows, down 2 F16 rows.
-    // Both payloads weigh 3136 bytes and both records round up to 4096, but no matrix of one
-    // matches the other's type and size.
-    let rows_bytes = |ggml_type: GgmlType, rows: u64| ggml_type.tensor_byte_len(&[256, rows, 1]);
+    // Layer 1: gate 2 F16 rows, up 4 Q8_0 rows, down 2 F16 rows (same payload sum as Layer 0,
+    //          swapped gate/up matrix sizes).
+    // Layer 2: gate 4 Q8_0 rows, up 2 BF16 rows, down 2 BF16 rows (identical per-matrix byte
+    //          sizes and 4096-byte record size to Layer 0, differing only in ggml type).
     let mut names = Vec::new();
     let mut dims = Vec::new();
     let mut payloads = Vec::new();
     let mut types = Vec::new();
-    let plans: [(u32, [(GgmlType, u64); 3]); 2] = [
+    let plans: [(u32, [(GgmlType, u64); 3]); 3] = [
         (
             0,
             [(GgmlType::Q8_0, 4), (GgmlType::F16, 2), (GgmlType::F16, 2)],
@@ -766,6 +809,14 @@ fn layers_whose_byte_sums_coincide_but_types_differ_never_share_a_group() -> Tes
         (
             1,
             [(GgmlType::F16, 2), (GgmlType::Q8_0, 4), (GgmlType::F16, 2)],
+        ),
+        (
+            2,
+            [
+                (GgmlType::Q8_0, 4),
+                (GgmlType::Bf16, 2),
+                (GgmlType::Bf16, 2),
+            ],
         ),
     ];
     for (layer, parts) in plans {
@@ -782,7 +833,6 @@ fn layers_whose_byte_sums_coincide_but_types_differ_never_share_a_group() -> Tes
             types.push(ggml_type);
         }
     }
-    let _ = rows_bytes;
     let tensors: Vec<GgufTensorData<'_>> = names
         .iter()
         .zip(&dims)
@@ -803,8 +853,17 @@ fn layers_whose_byte_sums_coincide_but_types_differ_never_share_a_group() -> Tes
     )?;
     let gguf = ShardedGgufFile::open(&gguf_path)?;
     let layout = StoreLayout::plan(&gguf)?;
+    assert_eq!(
+        layout.layers()[0]
+            .part(fwe_formats::expert_store::ExpertMatrix::Up)
+            .map(|p| p.bytes()),
+        layout.layers()[2]
+            .part(fwe_formats::expert_store::ExpertMatrix::Up)
+            .map(|p| p.bytes()),
+        "layers 0 and 2 have identical per-part byte sizes"
+    );
     let groups = groups_of(&layout)?;
-    assert_eq!(groups.len(), 2, "one group per record layout");
+    assert_eq!(groups.len(), 3, "one group per per-matrix type and layout");
     for (group, layer) in groups.iter().zip(layout.layers()) {
         assert_eq!(group.layers(), &[layer.layer()]);
     }

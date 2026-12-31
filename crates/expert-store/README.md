@@ -69,9 +69,12 @@ its alias `--expert-store-snapshot <bank.k3sn>`) the bank restores warm from tha
 startup — which experts were resident, their recency and their use counts, the records
 themselves re-read from the store — and writes it back atomically when the run ends.
 `--expert-snapshot-every SECS` adds a periodic save while serving (`0` saves only on exit; the
-default is 300). A snapshot whose store or layout no longer matches is refused with a warning
+default is 300). A snapshot's `store_bytes` header carries the store's logical byte length from
+its validated index (`StoreLayout::total_bytes()`), which equals `st_size` on regular files and
+remains distinct across stores packed onto raw block partitions (where `st_size` is `0`). A
+snapshot whose store or layout no longer matches is refused with a warning
 and the cache starts cold; so does a first run with no snapshot yet. Both flags are refused
-without `--expert-store`. The bank is one region of memory: on
+without `--expert-store` and on architectures whose store loader does not keep snapshots. The bank is one region of memory: on
 the real model a bank that holds every record weighs about the model's routed experts. A bank
 that gives a group fewer records than a token selects is refused. The bank uses the fork's policy,
 decaying LFU with a half-life of 262144 planned ids (the fork's second chance only counts under
@@ -114,7 +117,7 @@ experts) through a bank over the store and prints **one JSON line**:
 | `gigabytes_per_second` | `bytes_read` over `seconds`, in GB of 1e9 bytes |
 | `p50_read_us` | median latency of one record read, in microseconds |
 | `p99_read_us` | 99th percentile latency of one record read, in microseconds (nearest rank) |
-| `snapshot_restored` | records restored from `--snapshot <bank.k3sn>` before the timed loop; present only when the flag was passed. A snapshot that exists is the bank's starting state, a missing one starts cold, and the loop's end writes the snapshot back |
+| `snapshot_restored` | records restored from `--snapshot <bank.k3sn>` before the timed loop; present only when the flag was passed. A snapshot that exists is the bank's starting state, a missing one starts cold, and the loop's end writes the snapshot back. Pass `--n-layer` matching the GGUF's block count when sharing snapshots with `fwe serve` on a model that has non-MoE blocks after its last stored MoE layer |
 
 A read's latency is measured around the read itself, on the thread that performs it. A miss of
 an uncached group (no slots) lands outside the bank: it counts in `hit_rate` and is not read, so

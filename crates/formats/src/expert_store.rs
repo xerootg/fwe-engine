@@ -397,6 +397,30 @@ impl StoreLayout {
         self.total_bytes
     }
 
+    /// Whether an open descriptor with `capacity_bytes` (exact file size for a regular file, or
+    /// seekable partition capacity when `allow_trailing_capacity` is `true` on a block device)
+    /// matches this layout's [`Self::total_bytes`].
+    #[must_use]
+    pub const fn capacity_matches(
+        &self,
+        capacity_bytes: u64,
+        allow_trailing_capacity: bool,
+    ) -> bool {
+        Self::bytes_fit_capacity(self.total_bytes, capacity_bytes, allow_trailing_capacity)
+    }
+
+    const fn bytes_fit_capacity(
+        total_bytes: u64,
+        capacity_bytes: u64,
+        allow_trailing_capacity: bool,
+    ) -> bool {
+        if allow_trailing_capacity {
+            total_bytes <= capacity_bytes
+        } else {
+            total_bytes == capacity_bytes
+        }
+    }
+
     /// Reads and validates the head of the open store `file` against its length (or partition
     /// capacity when `file` is a block device). `file` must allow a read of any length at any
     /// offset, so not a direct-I/O descriptor.
@@ -568,12 +592,7 @@ impl StoreLayout {
                 .and_then(|b| b.checked_add(cursor))
                 .ok_or(StoreError::SizeOverflow)?;
         }
-        let size_bad = if allow_trailing_capacity {
-            cursor > file_len
-        } else {
-            cursor != file_len
-        };
-        if size_bad {
+        if !Self::bytes_fit_capacity(cursor, file_len, allow_trailing_capacity) {
             return Err(StoreError::BadHeader(
                 "file length does not match the index",
             ));
@@ -1185,8 +1204,8 @@ pub fn encode_snapshot(snapshot: &BankSnapshot) -> Result<Vec<u8>, SnapshotError
 }
 
 /// Decodes a `K3SN` snapshot. Every count is checked against the bytes remaining before
-/// anything is reserved, so a crafted count in a short buffer is refused at once, and bytes
-/// after the last entry are refused.
+/// `Vec::with_capacity` reserves for it, so a crafted count in a short buffer fails the bounds
+/// check as [`SnapshotError::Truncated`], and bytes after the last entry are refused.
 pub fn decode_snapshot(bytes: &[u8]) -> Result<BankSnapshot, SnapshotError> {
     if bytes.len() < SNAPSHOT_HEADER_BYTES {
         return Err(SnapshotError::Truncated);

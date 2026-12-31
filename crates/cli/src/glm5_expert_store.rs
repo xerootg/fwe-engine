@@ -618,10 +618,10 @@ impl Bank {
         }
         let mut snapshot_restored = 0_u64;
         if let Some(snap_path) = checked.options.snapshot_path() {
-            let store_len = std::fs::metadata(&checked.options.path)
+            if !file
+                .capacity_still_matches()
                 .map_err(|err| format!("`--expert-store {path}`: {err}"))?
-                .len();
-            if store_len != checked.layout.total_bytes() {
+            {
                 return Err(format!(
                     "`--expert-store {path}` changed since it was checked"
                 ));
@@ -1066,7 +1066,6 @@ impl BankedLayer {
         *bytes_read += u64::try_from(filled.read)
             .unwrap_or(u64::MAX)
             .saturating_mul(record_bytes);
-        self.bank.periodic_snapshot(&mut state, "periodic");
 
         let run_ids = &expert_ids[from_col * top_k..(from_col + served) * top_k];
         for (dst, &eid) in out_slots[..pairs].iter_mut().zip(run_ids.iter()) {
@@ -1082,6 +1081,7 @@ impl BankedLayer {
                 })?;
             *dst = slot;
         }
+        self.bank.periodic_snapshot(&mut state, "periodic");
         Ok(served)
     }
 
@@ -1885,6 +1885,30 @@ mod tests {
         assert_eq!(damaged_stats.snapshot_saves, 1);
         let good = read_snapshot_file(&snap)?;
         assert_eq!(good.total_entries(), MOE_LAYERS * EXPERTS as usize);
+
+        // A well-formed K3SN snapshot made for another store (`store_bytes` mismatch) decodes
+        // cleanly, fails `restore_snapshot`, falls back to a cold start rather than aborting
+        // startup, and is overwritten on exit with a matching snapshot.
+        let mismatched = fwe_core::expert_bank::BankSnapshot::new(
+            good.store_bytes() + 4096,
+            good.n_expert(),
+            good.n_layer(),
+            good.groups().to_vec(),
+        );
+        fwe_formats::expert_store::write_snapshot_file(&snap, &mismatched)?;
+        let fallback = generate(&fixture, &golden[0].prompt, 64, 16, Some(&bank), &[])?;
+        holds_golden(
+            &fallback,
+            &golden[0],
+            "mismatched valid snapshot falls back cold",
+        )?;
+        let fallback_stats = stats(&fallback)?;
+        assert_eq!(fallback_stats.snapshot_restored_records, 0);
+        assert!(fallback_stats.records_read > 0, "{fallback_stats:?}");
+        assert_eq!(fallback_stats.snapshot_saves, 1);
+        let overwritten = read_snapshot_file(&snap)?;
+        assert_eq!(overwritten.store_bytes(), good.store_bytes());
+        assert_eq!(overwritten.total_entries(), MOE_LAYERS * EXPERTS as usize);
         Ok(())
     }
 
@@ -1913,6 +1937,27 @@ mod tests {
             "at least one periodic save and the exit save: {run_stats:?}"
         );
         assert!(snap.exists());
+
+        // A large non-zero cadence (1 hour) never fires during a short run, so only the single
+        // exit snapshot is written.
+        let rare = fixture.dir.path().join("rare.k3sn");
+        let rare_text = rare.to_string_lossy().into_owned();
+        let rare_bank = [
+            "--expert-bank-records",
+            "144",
+            "--expert-snapshot",
+            rare_text.as_str(),
+            "--expert-snapshot-every",
+            "3600",
+        ];
+        let rare_run = generate(&fixture, &golden[1].prompt, 64, 16, Some(&rare_bank), &[])?;
+        holds_golden(&rare_run, &golden[1], "long cadence writes exit save only")?;
+        let rare_stats = stats(&rare_run)?;
+        assert_eq!(
+            rare_stats.snapshot_saves, 1,
+            "1 h cadence must not save on every plan: {rare_stats:?}"
+        );
+        assert!(rare.exists());
         Ok(())
     }
 

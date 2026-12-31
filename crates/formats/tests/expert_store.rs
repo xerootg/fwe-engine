@@ -606,7 +606,7 @@ fn a_snapshot_refuses_what_it_cannot_decode() -> TestResult {
         decode_snapshot(&good[..cut_entry]),
         Err(SnapshotError::Truncated)
     ));
-    // A crafted entry count far beyond the buffer is refused without allocating for it.
+    // A crafted entry count far beyond the buffer fails the remaining-bytes check as Truncated.
     let mut huge = good.clone();
     huge[SNAPSHOT_HEADER_BYTES + 12..SNAPSHOT_HEADER_BYTES + 16]
         .copy_from_slice(&u32::MAX.to_le_bytes());
@@ -621,6 +621,23 @@ fn a_snapshot_refuses_what_it_cannot_decode() -> TestResult {
         decode_snapshot(&huge),
         Err(SnapshotError::Truncated)
     ));
+    // A store packed onto a larger raw block partition keeps its logical index length as
+    // `total_bytes()` (the size written into a K3SN snapshot header) while `capacity_matches`
+    // accepts trailing partition space only when `allow_trailing_capacity` is set.
+    let ref_head_len = StoreLayout::head_len(REFERENCE_STORE)?;
+    let ref_total = u64::try_from(REFERENCE_STORE.len())?;
+    let block_layout = StoreLayout::from_head_for_capacity(
+        &REFERENCE_STORE[..ref_head_len],
+        ref_total + (1 << 20),
+        true,
+    )?;
+    assert_eq!(block_layout.total_bytes(), ref_total);
+    assert!(block_layout.capacity_matches(ref_total, false));
+    assert!(!block_layout.capacity_matches(ref_total + 4096, false));
+    assert!(!block_layout.capacity_matches(0, false));
+    assert!(block_layout.capacity_matches(ref_total, true));
+    assert!(block_layout.capacity_matches(ref_total + (1 << 20), true));
+    assert!(!block_layout.capacity_matches(ref_total - 4096, true));
     // A trailing byte is refused.
     let mut extra = good.clone();
     extra.push(0);
