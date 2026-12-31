@@ -12,5 +12,6 @@ pub mod io;
 pub mod model_bundle;
 pub mod packer;
 pub mod routing_trace;
+pub mod signal_os;
 pub mod tokenizer;
 mod unicode_cat;

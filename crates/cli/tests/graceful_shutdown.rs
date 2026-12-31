@@ -1,0 +1,324 @@
+//! End-to-end graceful shutdown: real `fwe serve` subprocesses stopped by `SIGTERM` and
+//! `SIGINT`, flushing their conversations to the disk prompt cache so a restarted server
+//! restores them and continues bit-for-bit.
+
+use std::io::{BufRead, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use fwe_formats::signal_os::{ShutdownSignalKind, send_shutdown_signal};
+use serde_json::Value;
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const API_KEY: &str = "test-secret";
+/// Generous model-load headroom; the tiny fixture loads in seconds.
+const LOAD_LIMIT: Duration = Duration::from_secs(60);
+/// A container stop window is 30 s; a graceful exit must land well inside it.
+const EXIT_LIMIT: Duration = Duration::from_secs(15);
+
+/// Kills and reaps a spawned server on drop, so a failing test never leaks processes.
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Server {
+    guard: ChildGuard,
+    addr: SocketAddr,
+    /// Keeps the stderr drainer alive; the drainer prevents the child from blocking on
+    /// a full stderr pipe.
+    _stderr_lines: Receiver<String>,
+}
+
+impl Server {
+    fn id(&self) -> u32 {
+        self.guard.0.id()
+    }
+
+    /// Waits for the process to exit and returns its exit code, failing at `limit`.
+    fn wait_exit(&mut self, limit: Duration) -> Result<Option<i32>, Box<dyn std::error::Error>> {
+        let deadline = Instant::now() + limit;
+        loop {
+            match self.guard.0.try_wait()? {
+                Some(status) => return Ok(status.code()),
+                None => {
+                    if Instant::now() > deadline {
+                        return Err("the server did not exit in time".into());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+}
+
+fn write_fixture(dir: &Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let path = dir.join("tiny-glm5.gguf");
+    std::fs::write(&path, fwe_glm5_fixture::tiny_glm5_gguf()?)?;
+    Ok(path)
+}
+
+/// Spawns `fwe serve` on an ephemeral port, parses the bound address from its stderr
+/// listening line (no port race), and waits for `/health` to answer `200`.
+fn spawn_server(gguf: &Path, cache_dir: &Path) -> Result<Server, Box<dyn std::error::Error>> {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fwe"))
+        .arg("serve")
+        .arg(gguf)
+        .args([
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--threads",
+            "2",
+            "--max-seq-len",
+            "256",
+            "--parallel",
+            "1",
+            "--cache-ram",
+            "64",
+            "--cache-disk",
+        ])
+        .arg(cache_dir)
+        .args(["--api-key", API_KEY])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stderr = child.stderr.take().ok_or("the child has no stderr pipe")?;
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr).lines() {
+            match line {
+                Ok(line) => {
+                    if line_tx.send(line).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let deadline = Instant::now() + LOAD_LIMIT;
+    let addr = loop {
+        match line_rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(line) => {
+                if let Some(bound) = line.strip_prefix("fwe serve listening on http://") {
+                    break bound.parse::<SocketAddr>()?;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if Instant::now() > deadline {
+                    return Err("the server never printed its listening address".into());
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("the server exited before listening".into());
+            }
+        }
+    };
+    wait_healthy(addr)?;
+    Ok(Server {
+        guard: ChildGuard(child),
+        addr,
+        _stderr_lines: line_rx,
+    })
+}
+
+fn request(addr: SocketAddr, request: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+    stream.write_all(request.as_bytes())?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    Ok(response)
+}
+
+fn get(addr: SocketAddr, path: &str) -> Result<String, Box<dyn std::error::Error>> {
+    request(
+        addr,
+        &format!(
+            "GET {path} HTTP/1.1\r\nHost: localhost\r\n\
+             Authorization: Bearer {API_KEY}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+}
+
+fn post(addr: SocketAddr, path: &str, body: &str) -> Result<String, Box<dyn std::error::Error>> {
+    request(
+        addr,
+        &format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+             Authorization: Bearer {API_KEY}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+fn status_of(response: &str) -> Result<u16, Box<dyn std::error::Error>> {
+    response
+        .split(' ')
+        .nth(1)
+        .ok_or("no status line")?
+        .parse::<u16>()
+        .map_err(Into::into)
+}
+
+fn body_of(response: &str) -> Result<&str, Box<dyn std::error::Error>> {
+    response
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body)
+        .ok_or("no header terminator".into())
+}
+
+fn completion_body(prompt: &str, max_tokens: u32) -> String {
+    serde_json::json!({
+        "prompt": prompt,
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "seed": 1,
+    })
+    .to_string()
+}
+
+/// Sends one completion and returns its generated text and `timings` object.
+fn complete(
+    addr: SocketAddr,
+    prompt: &str,
+    max_tokens: u32,
+) -> Result<(String, Value), Box<dyn std::error::Error>> {
+    let response = post(
+        addr,
+        "/v1/completions",
+        &completion_body(prompt, max_tokens),
+    )?;
+    let status = status_of(&response)?;
+    assert_eq!(status, 200, "{response}");
+    let parsed: Value = serde_json::from_str(body_of(&response)?)?;
+    let text = parsed["choices"][0]["text"]
+        .as_str()
+        .ok_or("no completion text")?
+        .to_owned();
+    Ok((text, parsed["timings"].clone()))
+}
+
+/// Counts the flushed `pc-*.bin` entries in a cache directory.
+fn flushed_entries(cache_dir: &Path) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(cache_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with("pc-") && name.ends_with(".bin") {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn wait_healthy(addr: SocketAddr) -> Result<(), Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + LOAD_LIMIT;
+    loop {
+        let healthy = get(addr, "/health")
+            .is_ok_and(|response| status_of(&response).is_ok_and(|status| status == 200));
+        if healthy {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err("the server never became healthy".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn sigterm_and_sigint_shut_down_cleanly_and_flush_the_disk_cache() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let gguf = write_fixture(tmp.path())?;
+    let cache_dir = tmp.path().join("cache");
+
+    // First server: two distinct prompts on --parallel 1, so the first conversation is
+    // displaced into the RAM cache and the second sits idle in slot 0 — neither on disk.
+    let mut server = spawn_server(&gguf, &cache_dir)?;
+    let prompt1 = "Write a haiku about mountains.";
+    let prompt2 = "Name three primary colors.";
+    let (answer1, timings1) = complete(server.addr, prompt1, 4)?;
+    let (answer2, timings2) = complete(server.addr, prompt2, 4)?;
+    assert_eq!(flushed_entries(&cache_dir)?, 0, "nothing flushed yet");
+
+    // SIGTERM: a graceful exit with code 0, well inside a container stop window.
+    let started = Instant::now();
+    send_shutdown_signal(server.id(), ShutdownSignalKind::Terminate)?;
+    assert_eq!(
+        server.wait_exit(EXIT_LIMIT)?,
+        Some(0),
+        "SIGTERM exits cleanly"
+    );
+    assert!(
+        started.elapsed() < EXIT_LIMIT,
+        "the graceful exit is prompt: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        flushed_entries(&cache_dir)?,
+        2,
+        "both conversations flushed to the disk tier"
+    );
+
+    // The fixture's greedy outputs are raw byte tokens that do not survive the text
+    // round-trip, so the continuations cannot re-tokenize the generated tail; they do
+    // re-tokenize each prompt identically, and each flushed conversation carries the
+    // turn-end checkpoint at its prompt's end. The restore therefore reuses exactly the
+    // first turn's prompt length from the flushed entry — the full claim, state restore,
+    // and checkpoint-prefix restore path across the restart.
+    let reused1 = timings1["prompt_n"].as_u64().ok_or("prompt_n")?;
+    let reused2 = timings2["prompt_n"].as_u64().ok_or("prompt_n")?;
+    assert!(reused1 > 0 && reused2 > 0);
+    let continuation1 = format!("{prompt1}{answer1}");
+    let continuation2 = format!("{prompt2}{answer2}");
+
+    // Second server on the same cache directory: both continuations restore their
+    // flushed conversation and generate the same text as a cold single-server run.
+    let mut server = spawn_server(&gguf, &cache_dir)?;
+    let (text1, timings) = complete(server.addr, &continuation1, 8)?;
+    assert_eq!(
+        timings["cache_n"].as_u64().ok_or("cache_n")?,
+        reused1,
+        "the first conversation restored from its flushed entry"
+    );
+    let (text2, timings) = complete(server.addr, &continuation2, 8)?;
+    assert_eq!(
+        timings["cache_n"].as_u64().ok_or("cache_n")?,
+        reused2,
+        "the second conversation restored from its flushed entry"
+    );
+
+    // The cold reference: a third server with an empty cache directory.
+    let reference_dir = tmp.path().join("reference-cache");
+    let reference = spawn_server(&gguf, &reference_dir)?;
+    let (cold1, _) = complete(reference.addr, &continuation1, 8)?;
+    let (cold2, _) = complete(reference.addr, &continuation2, 8)?;
+    assert_eq!(text1, cold1, "the restored continuation is bit-identical");
+    assert_eq!(text2, cold2, "the restored continuation is bit-identical");
+
+    // SIGINT is just as graceful.
+    let started = Instant::now();
+    send_shutdown_signal(server.id(), ShutdownSignalKind::Interrupt)?;
+    assert_eq!(
+        server.wait_exit(EXIT_LIMIT)?,
+        Some(0),
+        "SIGINT exits cleanly"
+    );
+    assert!(started.elapsed() < EXIT_LIMIT);
+    drop(reference);
+    Ok(())
+}

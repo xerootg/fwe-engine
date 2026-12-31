@@ -1361,7 +1361,7 @@ mod tests {
         let idx_spec = IndexerSpec::new(16, 32, 4, 32, 1e-6)?;
         let max_tokens = 135usize; // > 4 * top_k (128) + 3
         let mut ieee_cache = IeeeDsaSlotCache::new(&mla_spec, &idx_spec, 1, max_tokens)?;
-        let mut cpu_idx_cache = KpoolIndexerCache::new(&idx_spec);
+        let mut cpu_idx_cache = KpoolIndexerCache::new(&idx_spec)?;
         let mut cpu_latent_cache = vec![0u16; max_tokens * mla_spec.latent()];
 
         let mut rng = SplitMix64::new(0xdead_beef_cafe_1234);

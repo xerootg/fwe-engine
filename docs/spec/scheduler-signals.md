@@ -80,7 +80,7 @@ endpoint is open. The response is `application/json`.
 | `model.id` | string | The model identifier the server answers with (its served alias). |
 | `model.weights` | string | Opaque weights-identity digest: the same weight files produce the same value. It is a sampled digest, not an integrity check. See [Weights identity and arithmetic order](#weights-identity-and-arithmetic-order). |
 | `model.order_id` | string or null | The arithmetic-order identifier of the one backend that holds all compute and state after load, or `null` otherwise. See the same section. |
-| `draining` | boolean | True once the server's slot worker is gone (`§Lifecycle`). The server accepts no new work. |
+| `draining` | boolean | True from the moment a graceful shutdown begins (`§Lifecycle`): an explicit shutdown request, a `SIGINT`/`SIGTERM` delivered to the process, or the slot worker gone. The server accepts no new work. |
 | `instance` | string | 16 lower-case hex characters drawn when the server process starts. A different value means a different process: nothing a router learned from an earlier instance applies. |
 | `queue_depth` | integer | Requests the HTTP layer has accepted that the worker has not yet admitted. A request counts from the moment its job exists, before it is sent to the worker, and stops counting when the worker admits it (or evaluates its pin) or the send is refused. An unpinned request that the worker defers — while every fitting conversation is busy, or while the remaining free slots are reserved for a higher client class — is held by the worker and keeps counting until it is admitted. |
 | `slots[].id` | integer | Conversation index, stable while the server runs. |
@@ -573,10 +573,34 @@ response keeps its own definitions and is not derived from them.
 
 ## Lifecycle
 
-`draining` becomes true when the slot worker exits for any reason — every job sender
-was dropped, or the worker thread panicked — at the moment it exits, and also when a
-send to the worker finds it gone. A server in that state accepts no new work — a completion request returns `503 Service Unavailable` — and
-the signals endpoint keeps reporting until the process exits.
+A graceful shutdown starts when the process receives `SIGINT` or `SIGTERM` (installed
+explicitly via `sigaction`, so the signal is delivered even when `fwe serve` runs as
+PID 1 in a container; a second signal only latches, never aborting an in-progress
+drain or cache flush), or when the slot worker exits for any reason — every job
+sender was dropped, or the worker thread panicked. `draining` becomes true at that
+moment, and a send to the worker that finds it gone marks it too.
+
+`fwe serve --shutdown-timeout-ms MS` (environment fallback `FWE_SHUTDOWN_TIMEOUT_MS`,
+default `25000`, sized to sit well inside a 30 s container stop window) bounds the
+drain; `0` cancels already-admitted requests immediately. While draining:
+
+- `GET /health` (unauthenticated) answers `503 Service Unavailable` with
+  `{"status":"draining"}` at once, and `HEAD /health` answers the same with no body;
+- `GET /fwe/v1/signals` keeps reporting and shows `"draining": true` immediately;
+- every request that has not been admitted — queued, deferred, or brand-new on
+  `POST /v1/chat/completions`, `POST /v1/completions`, and `POST /v1/messages` — is
+  refused with `503 Service Unavailable` (`unavailable_error` on the OpenAI routes,
+  `overloaded_error` on `/v1/messages`, message "inference worker is shutting down");
+- requests that were already admitted finish all of their tokens within the drain
+  budget, their HTTP responses are written in full, and the acceptor stops taking
+  connections;
+- when the budget expires with requests still active, they are cancelled and retired —
+  their unfinished conversation state is never persisted — and their clients receive
+  `503 Service Unavailable` (before the response headers, or as an in-stream error
+  event once streaming has begun);
+- idle slot conversations and every RAM prompt-cache entry are parked and flushed to
+  the disk tier (`§Prompt cache`) newest-conversation last, the disk-cache directory
+  lock is released, and the process exits with code `0`.
 
 ## Prompt cache (`--cache-ram` and `--cache-disk`)
 
@@ -610,7 +634,17 @@ behind the RAM cache:
   (`--cache-disk-queue`, default `8`, `0` = synchronous); negative or malformed
   environment values fail startup before model load. Entries written to disk persist
   across server restarts (conversations still resident in slots or in the RAM tier
-  remain in-memory only).
+  remain in-memory only — until a graceful shutdown, below).
+
+On a graceful shutdown (`§Lifecycle`), every idle slot conversation is parked (its
+turn-end checkpoint captured first) and then the whole RAM tier is flushed to the disk
+tier, so conversations that lived only in slots or in RAM survive a restart. The flush
+reserves a sequence number per RAM entry first and writes the newest conversation at
+the highest reserved sequence, keeping the on-disk index oldest-conversation first;
+under `--cache-disk-mib` and the free-space floor it evicts only entries older than
+the one being written, so an already-flushed newer conversation is never evicted by an
+older one (a flush that does not fit is dropped instead). A conversation already
+covered by a newer flushed entry is not written again.
 
 Both tiers are invisible to this document: `schema_version` stays `5` and every slot
 keeps reporting `reuse: "full_resident_prefix"` about its own resident state only —

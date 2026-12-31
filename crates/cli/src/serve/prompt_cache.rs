@@ -112,10 +112,23 @@ impl<C: Clone + CheckpointPayload> PromptCache<C> {
         }
     }
 
+    /// Parked entry count.
+    pub(super) fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
     /// Parked entry count (test view).
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Removes and returns the newest parked entry (the caller owns its bytes now), or
+    /// `None` when the cache is empty.
+    pub(super) fn pop_newest(&mut self) -> Option<PromptCacheEntry<C>> {
+        let entry = self.entries.pop_back()?;
+        self.total_bytes = self.total_bytes.saturating_sub(entry.entry_bytes);
+        Some(entry)
     }
 
     /// Total heap bytes parked (test view).

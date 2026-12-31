@@ -1291,3 +1291,138 @@ fn checkpoint_cap_strict_prefix_floor_boundaries_and_writer_queue_bounds_hold()
     assert_eq!(s_disk.len(), 1);
     Ok(())
 }
+
+#[test]
+fn reserve_seqs_clamps_cleanly_at_the_allocation_ceiling() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let disk = PromptCacheDisk::open(config(dir.path(), "model-key"))?.ok_or("locked")?;
+    disk.set_seq_next_for_test(MAX_ENTRY_SEQ - 2);
+    let seqs = disk.reserve_seqs(5);
+    assert_eq!(
+        seqs,
+        vec![MAX_ENTRY_SEQ - 2, MAX_ENTRY_SEQ - 1, MAX_ENTRY_SEQ],
+        "the allocation stops at the ceiling without overflowing"
+    );
+    assert_eq!(disk.seq_next(), MAX_ENTRY_SEQ + 1);
+    assert!(
+        disk.reserve_seqs(1).is_empty(),
+        "past the ceiling nothing is allocated"
+    );
+    Ok(())
+}
+
+/// A newest-first shutdown flush at pre-reserved sequences never evicts an
+/// already-flushed newer entry: under a tight byte cap the oldest entry makes room and
+/// the flush that does not fit is refused outright instead of evicting a newer one.
+#[test]
+fn write_reserved_seq_keeps_newer_entries_under_the_byte_cap()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let size = |tokens: &[u32], state: usize| -> u64 {
+        expected_file_size("model-key", tokens, state as u64, &[]).unwrap_or(0)
+    };
+    let entry_size = size(&[1_u32], 4096);
+    // The cap fits exactly two entries: the old one X plus one of the incoming flushes,
+    // so the last flush cannot fit without evicting a newer one.
+    let cap = 2 * entry_size;
+
+    let disk = PromptCacheDisk::open(DiskCacheConfig {
+        settings: settings(dir.path(), cap, 0),
+        key: "model-key".to_owned(),
+    })?
+    .ok_or("locked")?;
+    disk.spill(payload(&[9], 4096, &[]));
+    disk.drain();
+    assert_eq!(disk.len(), 1, "the old entry X sits at sequence 1");
+
+    // RAM entries [A, B, C] reserve sequences 2, 3, 4 and flush newest-first: C first.
+    let seqs = disk.reserve_seqs(3);
+    assert_eq!(seqs, vec![2, 3, 4]);
+    let a = payload(&[1], 4096, &[]);
+    let b = payload(&[2], 4096, &[]);
+    let c = payload(&[3], 4096, &[]);
+    assert!(
+        disk.write_reserved_seq(&c, 4),
+        "C fits with X and B's budget"
+    );
+    assert!(disk.write_reserved_seq(&b, 3), "B fits, evicting the old X");
+    assert!(
+        !disk.write_reserved_seq(&a, 2),
+        "A does not fit without evicting the newer B or C, so it is refused"
+    );
+    disk.drain();
+    assert_eq!(disk.len(), 2, "X was evicted and only B and C remain");
+    assert!(
+        !entry_name(dir.path(), 1, ".bin").exists(),
+        "X's file is gone"
+    );
+    let claimed_c = disk.claim(4).ok_or("C's entry")?;
+    assert_eq!(claimed_c.tokens(), &[3], "C sits at the highest sequence");
+    drop(claimed_c);
+    let claimed_b = disk.claim(3).ok_or("B's entry")?;
+    assert_eq!(claimed_b.tokens(), &[2], "B sits at the middle sequence");
+    drop(claimed_b);
+    Ok(())
+}
+
+/// The same newest-first rule under the filesystem free-space floor: once the floor
+/// runs out, the remaining flushes are refused instead of evicting the newer entries
+/// already written.
+#[test]
+fn write_reserved_seq_keeps_newer_entries_under_the_free_space_floor()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+
+    let mut disk = PromptCacheDisk::open(DiskCacheConfig {
+        settings: floor_settings(dir.path(), 50.0),
+        key: "model-key".to_owned(),
+    })?
+    .ok_or("locked")?;
+    disk.set_space_probe_for_test(space_probe(Arc::new(Mutex::new(VecDeque::new()))))?;
+    // Three RAM entries flush newest-first at reserved sequences 1, 2, 3.
+    let seqs = disk.reserve_seqs(3);
+    assert_eq!(seqs, vec![1, 2, 3]);
+    let a = payload(&[1], 4096, &[]);
+    let b = payload(&[2], 4096, &[]);
+    let c = payload(&[3], 4096, &[]);
+    // With capacity 10_000 and a 50% floor, the write of C sees 9_500 free (enough for
+    // the entry plus the floor); the writes of B and A then see 4_000 free on both the
+    // check and the re-check — not enough — and are refused without evicting C.
+    let low = FsSpace {
+        capacity_bytes: 10_000,
+        available_bytes: 4_000,
+    };
+    let answers: SpaceAnswers = Arc::new(Mutex::new(
+        vec![
+            FsSpace {
+                capacity_bytes: 10_000,
+                available_bytes: 9_500,
+            },
+            low,
+            low,
+            low,
+            low,
+        ]
+        .into(),
+    ));
+    disk.set_space_probe_for_test(space_probe(answers))?;
+    assert!(
+        disk.write_reserved_seq(&c, 3),
+        "C fits within the floor budget"
+    );
+    assert!(
+        !disk.write_reserved_seq(&b, 2),
+        "B is refused rather than evicting the newer C"
+    );
+    assert!(
+        !disk.write_reserved_seq(&a, 1),
+        "A is refused rather than evicting the newer C"
+    );
+    disk.drain();
+    assert_eq!(disk.len(), 1, "only the newest flush survives");
+    let claimed = disk.claim(3).ok_or("C's entry")?;
+    assert_eq!(claimed.tokens(), &[3]);
+    drop(claimed);
+    Ok(())
+}

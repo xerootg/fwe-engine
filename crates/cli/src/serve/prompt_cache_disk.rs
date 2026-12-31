@@ -185,6 +185,16 @@ impl DiskShared {
     /// oldest entries until the new entry fits the cap, then — once — until the free-space
     /// floor holds. Returns `false` when there is still no room.
     fn make_room(&self, size_new: u64) -> bool {
+        self.make_room_older_than(size_new, u64::MAX)
+    }
+
+    /// [`Self::make_room`] for a newest-first reserved-sequence write: `seq_bound` is the
+    /// sequence the incoming entry will carry, so indexed entries at or above it are
+    /// NEWER than the incoming entry and must never be evicted — when they plus the new
+    /// entry would not fit the byte cap, the write is refused outright instead of
+    /// evicting them. `seq_bound == u64::MAX` (an ordinary oldest-first write) preserves
+    /// [`Self::make_room`]'s behavior exactly.
+    fn make_room_older_than(&self, size_new: u64, seq_bound: u64) -> bool {
         if self.limit_bytes > 0 {
             if size_new > self.limit_bytes {
                 eprintln!(
@@ -193,7 +203,24 @@ impl DiskShared {
                 return false;
             }
             let mut core = lock_core(self);
-            while !core.entries.is_empty()
+            if seq_bound < u64::MAX {
+                let kept_newer_bytes: u64 = core
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.seq >= seq_bound)
+                    .map(|entry| entry.size_bytes)
+                    .fold(0, u64::saturating_add);
+                if kept_newer_bytes.saturating_add(size_new) > self.limit_bytes {
+                    eprintln!(
+                        "prompt cache disk: keeping {kept_newer_bytes} newer bytes, an entry of {size_new} bytes does not fit the cap, not written"
+                    );
+                    return false;
+                }
+            }
+            while core
+                .entries
+                .front()
+                .is_some_and(|entry| entry.seq < seq_bound)
                 && core.total_bytes.saturating_add(size_new) > self.limit_bytes
             {
                 evict_oldest(&mut core);
@@ -216,7 +243,12 @@ impl DiskShared {
         {
             let mut core = lock_core(self);
             let mut freed = 0.0_f64;
-            while !core.entries.is_empty() && freed < need {
+            while core
+                .entries
+                .front()
+                .is_some_and(|entry| entry.seq < seq_bound)
+                && freed < need
+            {
                 freed += core.entries.front().map_or(0.0, |e| e.size_bytes as f64);
                 evict_oldest(&mut core);
             }
@@ -283,13 +315,26 @@ impl DiskShared {
             eprintln!("prompt cache disk: sequence space exhausted, entry dropped");
             return None;
         };
+        self.stage_entry(payload, state_size, &checkpoints, seq)
+    }
+
+    /// Writes one serialized entry file at the given sequence number and returns its
+    /// index metadata without inserting it yet (so the caller decides when the entry
+    /// joins the index). A failed write only logs and returns `None`.
+    fn stage_entry(
+        &self,
+        payload: &DiskSpillPayload,
+        state_size: u64,
+        checkpoints: &[(usize, u64)],
+        seq: u64,
+    ) -> Option<DiskEntryMeta> {
         let mut writer = match EntryFileWriter::create(
             &self.dir,
             seq,
             &self.key,
             &payload.tokens,
             state_size,
-            &checkpoints,
+            checkpoints,
         ) {
             Ok(writer) => writer,
             Err(err) => {
@@ -315,6 +360,23 @@ impl DiskShared {
                 None
             }
         }
+    }
+
+    /// Allocates up to `count` ascending sequence numbers, stopping cleanly at the
+    /// allocation ceiling rather than overflowing. The caller writes the newest entries
+    /// at the highest allocated sequences first.
+    fn reserve_seqs(&self, count: usize) -> Vec<u64> {
+        let mut core = lock_core(self);
+        let mut out = Vec::new();
+        for _ in 0..count {
+            if core.seq_next > MAX_ENTRY_SEQ {
+                break;
+            }
+            let seq = core.seq_next;
+            core.seq_next = seq + 1;
+            out.push(seq);
+        }
+        out
     }
 
     /// Writes one serialized entry file and indexes it synchronously.
@@ -1341,6 +1403,54 @@ impl PromptCacheDisk {
             writer,
             shared: Arc::clone(&self.shared),
         }))
+    }
+
+    /// Allocates up to `count` ascending sequence numbers for a shutdown flush, stopping
+    /// cleanly at the allocation ceiling. The caller writes the newest entries at the
+    /// highest allocated sequences first, so the disk index stays oldest-first by age.
+    pub(super) fn reserve_seqs(&self, count: usize) -> Vec<u64> {
+        self.shared.reserve_seqs(count)
+    }
+
+    /// Writes one fully serialized payload synchronously at the pre-reserved sequence
+    /// number `seq`, making room by evicting only entries OLDER than `seq` (entries at or
+    /// above it are newer flushes that must survive a tight byte cap or free-space floor).
+    /// Refuses an entry already covered by an indexed entry. Returns `false` when the
+    /// entry was not written.
+    pub(super) fn write_reserved_seq(&self, payload: &DiskSpillPayload, seq: u64) -> bool {
+        {
+            let core = lock_core(&self.shared);
+            if core
+                .entries
+                .iter()
+                .any(|entry| entry.tokens.starts_with(&payload.tokens))
+            {
+                return false;
+            }
+        }
+        let checkpoints: Vec<(usize, u64)> = payload
+            .checkpoints
+            .iter()
+            .map(|ckpt| (ckpt.token_count, ckpt.bytes.len() as u64))
+            .collect();
+        let state_size = payload.state_bytes.len() as u64;
+        let Some(expected) =
+            expected_file_size(&self.shared.key, &payload.tokens, state_size, &checkpoints)
+        else {
+            eprintln!("prompt cache disk: entry exceeds the file-format bounds, dropped");
+            return false;
+        };
+        if !self.shared.make_room_older_than(expected, seq) {
+            return false;
+        }
+        let Some(meta) = self
+            .shared
+            .stage_entry(payload, state_size, &checkpoints, seq)
+        else {
+            return false;
+        };
+        self.shared.insert_entry(meta);
+        true
     }
 
     /// Spills a fully serialized payload: queued for the background writer when one runs

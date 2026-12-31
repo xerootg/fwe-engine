@@ -25,8 +25,8 @@ use super::slot::{
     SlotEngine, SlotPin, SlotSettings, StepStatus,
 };
 use super::{
-    InferenceJob, MAX_QUEUED_JOBS, QueueTicket, ServerConfig, SharedState, StreamEvent,
-    run_slot_worker, start_http,
+    DEFAULT_SHUTDOWN_TIMEOUT_MS, InferenceJob, MAX_QUEUED_JOBS, QueueTicket, ServerConfig,
+    SharedState, ShutdownSignal, StreamEvent, run_slot_worker, start_http,
 };
 use crate::chat::StreamContentSplitter;
 use crate::engine::{EngineHandle, EngineLoadOptions, load_engine};
@@ -139,6 +139,8 @@ fn test_config(parallel: usize) -> ServerConfig {
         static_dir: None,
         created_unix: 0,
         endpoint_metrics: false,
+        shutdown_timeout: Duration::from_millis(DEFAULT_SHUTDOWN_TIMEOUT_MS),
+        shutdown: ShutdownSignal::manual(),
     }
 }
 
@@ -163,22 +165,22 @@ fn start_shared_tokenizer(
     tokenizer: BpeTokenizer,
     endpoint_metrics: bool,
 ) -> Result<(SocketAddr, Arc<SharedState>), Box<dyn std::error::Error>> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let addr = listener.local_addr()?;
     let cfg = ServerConfig {
-        elastic: super::elastic_kv::ElasticKvPolicy {
-            enabled: false,
-            refuse: false,
-            floor_bytes: 0,
-            stream_max: 0,
-            floor_cells: 0,
-            gen_reserve: 8192,
-            margin: 4096,
-            shrink: 65536,
-        },
         endpoint_metrics,
         ..test_config(engine.capacity())
     };
+    start_shared_with_config(engine, tokenizer, cfg)
+}
+
+/// [`start_shared_tokenizer`], with a fully caller-supplied config (a test tweaks the
+/// shutdown timeout this way).
+fn start_shared_with_config(
+    engine: FakeEngine,
+    tokenizer: BpeTokenizer,
+    cfg: ServerConfig,
+) -> Result<(SocketAddr, Arc<SharedState>), Box<dyn std::error::Error>> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
     let (shared, jobs) = start_http(
         listener,
         cfg,
@@ -240,6 +242,11 @@ fn bare_shared_with_config(
         draining: AtomicBool::new(false),
         active_conns: AtomicUsize::new(0),
         request_counter: AtomicU64::new(1),
+        accept_stop: AtomicBool::new(false),
+        listen_addr: None,
+        accept_thread: Mutex::new(None),
+        conns_lock: Mutex::new(()),
+        conns_cv: std::sync::Condvar::new(),
     });
     Ok((shared, job_rx))
 }
@@ -2060,6 +2067,8 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
         static_dir: None,
         created_unix: 0,
         endpoint_metrics: false,
+        shutdown_timeout: Duration::from_millis(DEFAULT_SHUTDOWN_TIMEOUT_MS),
+        shutdown: ShutdownSignal::manual(),
     };
     let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tok), dialect)?;
     let worker_state = Arc::clone(&shared);
@@ -11484,6 +11493,9 @@ impl SlotEngine for ObservedModelSlot {
     fn take_metrics(&mut self) -> super::MetricsState {
         self.inner.take_metrics()
     }
+    fn shutdown_flush(&mut self) {
+        self.inner.shutdown_flush()
+    }
 }
 
 /// Parses a streamed `/v1/completions` SSE body into `(concatenated_text, completion_tokens, cache_n)`.
@@ -16815,5 +16827,521 @@ fn elastic_mid_stream_sse_refusal_and_real_slot_floor_retire_move_spec_contracts
     );
     assert_eq!(spec_slot.resident_len(0), 0);
     assert_eq!(spec_slot.committed_kv_bytes_for_test(0)?, 0);
+    Ok(())
+}
+
+/// The drain budget resolves from `--shutdown-timeout-ms` over
+/// `FWE_SHUTDOWN_TIMEOUT_MS`, an empty environment value falls back to the default, and
+/// a negative or non-integer environment value fails before the model loads.
+#[test]
+fn resolve_shutdown_timeout_prefers_flag_then_env_then_default() -> TestResult {
+    use super::resolve_shutdown_timeout;
+    let unset = |_: &str| -> Option<String> { None };
+    assert_eq!(
+        resolve_shutdown_timeout(None, unset)?,
+        Duration::from_millis(DEFAULT_SHUTDOWN_TIMEOUT_MS),
+        "no flag and no environment value resolves the default"
+    );
+    assert_eq!(
+        resolve_shutdown_timeout(Some(0), unset)?,
+        Duration::ZERO,
+        "`0` means immediate cancellation of active requests"
+    );
+    assert_eq!(
+        resolve_shutdown_timeout(Some(7), unset)?,
+        Duration::from_millis(7),
+        "the CLI flag wins"
+    );
+    let blank = |name: &str| -> Option<String> {
+        (name == "FWE_SHUTDOWN_TIMEOUT_MS").then(|| "   ".to_owned())
+    };
+    assert_eq!(
+        resolve_shutdown_timeout(None, blank)?,
+        Duration::from_millis(DEFAULT_SHUTDOWN_TIMEOUT_MS),
+        "a blank environment value counts as unset"
+    );
+    let set = |name: &str| -> Option<String> {
+        (name == "FWE_SHUTDOWN_TIMEOUT_MS").then(|| "5000".to_owned())
+    };
+    assert_eq!(
+        resolve_shutdown_timeout(None, set)?,
+        Duration::from_millis(5000)
+    );
+    assert_eq!(
+        resolve_shutdown_timeout(Some(1), set)?,
+        Duration::from_millis(1),
+        "the CLI flag overrides the environment"
+    );
+    for bad in ["nope", "-5", "1.5"] {
+        let bad_env = move |name: &str| -> Option<String> {
+            (name == "FWE_SHUTDOWN_TIMEOUT_MS").then(|| bad.to_owned())
+        };
+        assert!(
+            resolve_shutdown_timeout(None, bad_env).is_err(),
+            "environment value `{bad}` must fail startup before the model loads"
+        );
+    }
+    Ok(())
+}
+
+/// A graceful shutdown over HTTP: the deferred and brand-new requests are refused with
+/// `503` at once, `/health` and the signals endpoint report the drain immediately, the
+/// already-admitted request finishes all of its tokens, and its completed conversation
+/// flushes to the disk tier before the worker releases the directory lock.
+#[test]
+fn graceful_shutdown_refuses_new_work_and_drains_the_active_request() -> TestResult {
+    let (mut engine, _log) = FakeEngine::new(
+        vec!["alpha", "beta", "gamma", "delta", "epsilon"],
+        Duration::from_millis(20),
+        1,
+    )?;
+    let cache_dir = tempfile::tempdir()?;
+    engine.set_prompt_cache(PromptCacheLimit::Unlimited);
+    engine.set_disk_prompt_cache(open_disk_cache(cache_dir.path(), 0, 0, 0, 0.0)?);
+    let (addr, shared) = start_shared(engine)?;
+
+    let first = std::thread::spawn(move || -> Result<String, String> {
+        exchange(
+            addr,
+            &post("/v1/chat/completions", &chat_body(false, 16), Some(API_KEY)),
+        )
+        .map_err(|err| err.to_string())
+    });
+    let second = std::thread::spawn(move || -> Result<String, String> {
+        let body = json!({
+            "messages": [{"role": "user", "content": "deferred"}],
+            "max_tokens": 4,
+            "stream": false,
+            "chat_template_kwargs": {"enable_thinking": false},
+        });
+        exchange(addr, &post("/v1/chat/completions", &body, Some(API_KEY)))
+            .map_err(|err| err.to_string())
+    });
+
+    // The second request is queued and deferred behind the active one.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while shared.queue_depth.load(Ordering::Acquire) == 0 {
+        if Instant::now() > deadline {
+            return Err("the deferred request never queued".into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    shared.request_shutdown();
+
+    let health = exchange(addr, &get("/health", None))?;
+    let (status, body) = split_response(&health)?;
+    assert_eq!(status, 503, "{health}");
+    assert_eq!(body, r#"{"status":"draining"}"#);
+    let head = exchange(
+        addr,
+        "HEAD /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )?;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}");
+    assert!(
+        head.split_once("\r\n\r\n")
+            .is_none_or(|(_, body)| body.is_empty()),
+        "a HEAD response carries no body:\n{head}"
+    );
+
+    // The signals endpoint reports the drain immediately; the deferred count reaches 0
+    // as soon as the worker refuses it.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let parsed = loop {
+        let response = exchange(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+        let (status, body) = split_response(&response)?;
+        assert_eq!(status, 200, "{body}");
+        let parsed: Value = serde_json::from_str(body)?;
+        assert_eq!(parsed["draining"], true, "the drain is reported at once");
+        if parsed["queue_depth"] == 0 {
+            break parsed;
+        }
+        if Instant::now() > deadline {
+            return Err("the deferred request was never refused".into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(parsed["queue_depth"], 0);
+
+    // Brand-new work on every completion route is refused before any queue accounting.
+    for (route, body, err_type) in [
+        (
+            "/v1/chat/completions",
+            chat_body(false, 4),
+            "unavailable_error",
+        ),
+        (
+            "/v1/completions",
+            json!({"prompt": "p", "max_tokens": 4}),
+            "unavailable_error",
+        ),
+        (
+            "/v1/messages",
+            json!({"model": "fake", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}),
+            "overloaded_error",
+        ),
+    ] {
+        let response = exchange(addr, &post(route, &body, Some(API_KEY)))?;
+        let (status, body) = split_response(&response)?;
+        assert_eq!(status, 503, "{route}: {response}");
+        let parsed: Value = serde_json::from_str(body)?;
+        assert_eq!(parsed["error"]["type"], err_type, "{route}");
+        assert_eq!(
+            parsed["error"]["message"], "inference worker is shutting down",
+            "{route}"
+        );
+    }
+
+    // The already-admitted request drains to its full answer.
+    let first_response = first.join().map_err(|_| "the first thread panicked")??;
+    let (status, body) = split_response(&first_response)?;
+    assert_eq!(status, 200, "{first_response}");
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(
+        parsed["choices"][0]["message"]["content"],
+        json!("alphabetagammadeltaepsilon"),
+        "the active request finished every token"
+    );
+    let second_response = second.join().map_err(|_| "the second thread panicked")??;
+    let (status, body) = split_response(&second_response)?;
+    assert_eq!(status, 503, "{second_response}");
+    assert!(
+        body.contains("inference worker is shutting down"),
+        "the deferred request was refused: {second_response}"
+    );
+
+    // In-flight responses finish their writes and the acceptor joins cleanly.
+    shared.stop_http(Duration::from_millis(250));
+    assert_eq!(shared.active_conns.load(Ordering::Acquire), 0);
+
+    // The worker flushed the finished conversation to the disk tier and released the
+    // directory lock as it exited.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let disk = loop {
+        match PromptCacheDisk::open(DiskCacheConfig {
+            settings: DiskCacheSettings {
+                dir: cache_dir.path().to_path_buf(),
+                limit_bytes: 0,
+                min_free_pct: 0.0,
+                queue_max: 0,
+                stream_min_bytes: 0,
+            },
+            key: "qwen4-disk-test".to_owned(),
+        }) {
+            Ok(Some(disk)) => break disk,
+            _ => {
+                if Instant::now() > deadline {
+                    return Err("the worker never released the cache directory lock".into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    };
+    assert_eq!(disk.len(), 1, "the finished conversation flushed to disk");
+    let flushed = disk.claim(1).ok_or("the flushed entry")?;
+    assert!(
+        !flushed.tokens().is_empty(),
+        "the flushed conversation carries its resident tokens"
+    );
+    Ok(())
+}
+
+/// Runs the drain-deadline expiry scenario once: conversation A finished idle in
+/// slot 0, a slow request B running in slot 1, a shutdown with a 60 ms budget. B is
+/// cancelled at the budget instead of running to completion. Returns B's HTTP response,
+/// the time from the shutdown request to it, and the cache directory the server flushed
+/// into.
+fn run_shutdown_deadline_case(
+    stream: bool,
+) -> Result<(String, Duration, tempfile::TempDir), Box<dyn std::error::Error>> {
+    let script: Vec<&'static str> = vec![
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven",
+        "twelve",
+    ];
+    let (mut engine, _log) =
+        FakeEngine::with_slot_contexts(script, Duration::from_millis(30), &[4096, 4096])?;
+    let cache_dir = tempfile::tempdir()?;
+    engine.set_prompt_cache(PromptCacheLimit::Unlimited);
+    engine.set_disk_prompt_cache(open_disk_cache(cache_dir.path(), 0, 0, 0, 0.0)?);
+    let cfg = ServerConfig {
+        shutdown_timeout: Duration::from_millis(60),
+        ..test_config(2)
+    };
+    let (addr, shared) = start_shared_with_config(engine, tokenizer()?, cfg)?;
+
+    let body_for = |content: &str, stream: bool, max_tokens: usize| {
+        json!({
+            "messages": [{"role": "user", "content": content}],
+            "max_tokens": max_tokens,
+            "stream": stream,
+            "chat_template_kwargs": {"enable_thinking": false},
+        })
+    };
+    let a_response = exchange(
+        addr,
+        &post(
+            "/v1/chat/completions",
+            &body_for("finish A", false, 4),
+            Some(API_KEY),
+        ),
+    )?;
+    let (a_status, _) = split_response(&a_response)?;
+    assert_eq!(a_status, 200, "{a_response}");
+
+    // B runs slowly in slot 1 (an empty slot beats A's occupied slot 0).
+    let b_addr = addr;
+    let b_body = body_for("slow B", stream, 12);
+    let b_thread = std::thread::spawn(move || -> Result<String, String> {
+        exchange(
+            b_addr,
+            &post("/v1/chat/completions", &b_body, Some(API_KEY)),
+        )
+        .map_err(|err| err.to_string())
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let busy = shared.slots[1]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .state
+            .is_busy();
+        if busy {
+            break;
+        }
+        if Instant::now() > deadline {
+            return Err("the slow request never started".into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    let started = Instant::now();
+    shared.request_shutdown();
+    let b_response = b_thread.join().map_err(|_| "the B thread panicked")??;
+    Ok((b_response, started.elapsed(), cache_dir))
+}
+
+/// The drain budget expires with an active non-streaming request: it is cancelled with
+/// a pre-header `503` near the deadline instead of running to completion, the worker
+/// exits promptly, and only the finished conversation reaches the disk tier — the
+/// cancelled request's state was retired, never written.
+#[test]
+fn shutdown_deadline_cancels_a_non_streaming_request() -> TestResult {
+    let (b_response, elapsed, cache_dir) = run_shutdown_deadline_case(false)?;
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "the request was cancelled near the 60 ms budget, not after its 360 ms runtime: {elapsed:?}"
+    );
+    let (status, body) = split_response(&b_response)?;
+    assert_eq!(status, 503, "{b_response}");
+    let parsed: Value = serde_json::from_str(body)?;
+    assert_eq!(parsed["error"]["type"], "unavailable_error");
+    assert_eq!(
+        parsed["error"]["message"], "inference worker is shutting down",
+        "{b_response}"
+    );
+
+    let disk = wait_for_worker_disk_release(cache_dir.path())?;
+    assert_eq!(disk.len(), 1, "only the finished conversation reached disk");
+    let flushed = disk.claim(1).ok_or("the finished entry")?;
+    assert!(!flushed.tokens().is_empty());
+    drop(disk);
+    drop(cache_dir);
+    Ok(())
+}
+
+/// The drain budget expires with an active streaming request: the SSE stream that
+/// already sent its headers terminates with an in-stream `503` error event near the
+/// deadline, and only the finished conversation reaches the disk tier.
+#[test]
+fn shutdown_deadline_cancels_a_streaming_request_mid_stream() -> TestResult {
+    let (b_response, elapsed, cache_dir) = run_shutdown_deadline_case(true)?;
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "the request was cancelled near the 60 ms budget, not after its 360 ms runtime: {elapsed:?}"
+    );
+    let (status, body) = split_response(&b_response)?;
+    assert_eq!(
+        status, 200,
+        "the SSE headers were already sent: {b_response}"
+    );
+    assert!(
+        body.contains("unavailable_error"),
+        "the stream carries an in-stream 503 error event: {b_response}"
+    );
+    assert!(
+        body.contains("inference worker is shutting down"),
+        "{b_response}"
+    );
+
+    let disk = wait_for_worker_disk_release(cache_dir.path())?;
+    assert_eq!(disk.len(), 1, "only the finished conversation reached disk");
+    drop(disk);
+    drop(cache_dir);
+    Ok(())
+}
+
+/// Waits until the worker of a shutdown test dropped its disk cache (releasing the
+/// directory lock) and returns a fresh handle on the directory.
+fn wait_for_worker_disk_release(
+    cache_dir: &std::path::Path,
+) -> Result<PromptCacheDisk, Box<dyn std::error::Error>> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match PromptCacheDisk::open(DiskCacheConfig {
+            settings: DiskCacheSettings {
+                dir: cache_dir.to_path_buf(),
+                limit_bytes: 0,
+                min_free_pct: 0.0,
+                queue_max: 0,
+                stream_min_bytes: 0,
+            },
+            key: "qwen4-disk-test".to_owned(),
+        }) {
+            Ok(Some(disk)) => return Ok(disk),
+            _ => {
+                if Instant::now() > deadline {
+                    return Err("the worker never released the cache directory lock".into());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+/// Runs one pinned greedy request to completion, collecting its generated text.
+fn run_collect_pinned(
+    slot: &mut ModelSlot,
+    prompt: &[u32],
+    max_tokens: usize,
+    pin: SlotPin,
+) -> Result<(usize, usize, String), Box<dyn std::error::Error>> {
+    let seq = slot
+        .admit(greedy_request(prompt, max_tokens), Some(pin))?
+        .seq;
+    let cancel = AtomicBool::new(false);
+    let mut text = String::new();
+    loop {
+        let status = slot.step(seq, &cancel, &mut |delta| {
+            text.push_str(&delta.content);
+        })?;
+        if status == StepStatus::Finished {
+            let outcome = slot.retire(seq)?;
+            return Ok((outcome.generated_tokens, outcome.timings.cache_n, text));
+        }
+    }
+}
+
+/// A graceful shutdown flush parks the idle slot conversations oldest-admission first
+/// behind the RAM cache's older entries, so the disk index ends up in exact age order
+/// (oldest sequence first), and both a full continuation and a checkpoint-prefix
+/// divergent turn restore from the flushed entries with bit-identical output to an
+/// uninterrupted cold run.
+#[test]
+fn shutdown_flush_orders_entries_by_age_and_restores_bit_identically() -> TestResult {
+    let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
+    let cache_dir = tempfile::tempdir()?;
+    let settings = SlotSettings {
+        max_seq_len: 64,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+        ctx_checkpoints: 4,
+        checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Bounded(NonZeroUsize::new(1 << 20).ok_or("ram cap")?),
+    };
+    let mut slot = qwen4_slot(&shard, settings, &[], 2)?;
+    slot.set_disk_prompt_cache(open_disk_cache(cache_dir.path(), 0, 0, 0, 0.0)?);
+
+    let p1: Vec<u32> = (10..22u32).collect();
+    let p2: Vec<u32> = (100..112u32).collect();
+    let p3: Vec<u32> = (200..212u32).collect();
+    // Conversation P1 runs in slot 1 (the oldest admission), P2 in slot 0, and P3 then
+    // displaces P2's resident into the RAM cache.
+    let (_, _, _) = run_collect_pinned(&mut slot, &p1, 3, SlotPin { seq: 1, epoch: 0 })?;
+    let (_, _, _) = run_collect_pinned(&mut slot, &p2, 3, SlotPin { seq: 0, epoch: 0 })?;
+    let p2_conv = slot.committed_tokens(0).ok_or("P2 resident")?.to_vec();
+    let slot0_epoch = slot.slot_infos()[0].epoch;
+    let (_, _, _) = run_collect_pinned(
+        &mut slot,
+        &p3,
+        3,
+        SlotPin {
+            seq: 0,
+            epoch: slot0_epoch,
+        },
+    )?;
+    let p3_conv = slot.committed_tokens(0).ok_or("P3 resident")?.to_vec();
+    assert_eq!(slot.parked_entry_count_for_test(), 1, "P2 parked in RAM");
+    assert_eq!(slot.disk_entry_count_for_test(), 0, "nothing flushed yet");
+
+    // Graceful shutdown: park the idle slots (slot 1's older conversation first), then
+    // flush the RAM tier newest-first onto reserved sequences.
+    slot.shutdown_flush();
+    assert_eq!(slot.disk_entry_count_for_test(), 3);
+    drop(slot);
+
+    // The disk index holds all three conversations in exact age order: the RAM cache's
+    // oldest entry first, then the idle slots oldest admission first.
+    let disk = open_disk_cache(cache_dir.path(), 0, 0, 0, 0.0)?;
+    assert_eq!(disk.len(), 3);
+    let seq_of = |prompt: &[u32]| -> Result<u64, Box<dyn std::error::Error>> {
+        disk.find_better(prompt, 64, 4, 0, -1.0)
+            .ok_or_else(|| "no disk entry matches the probe prompt".into())
+    };
+    let p2_probe: Vec<u32> = p2_conv.iter().copied().chain([1]).collect();
+    let p1_divergent: Vec<u32> = p1.iter().copied().chain([77, 78]).collect();
+    let p3_probe: Vec<u32> = p3_conv.iter().copied().chain([2]).collect();
+    let seq_p2 = seq_of(&p2_probe)?;
+    let seq_p1 = seq_of(&p1_divergent)?;
+    let seq_p3 = seq_of(&p3_probe)?;
+    assert!(
+        seq_p2 < seq_p1 && seq_p1 < seq_p3,
+        "disk entries must be ordered oldest conversation first: P2 at {seq_p2}, P1 at {seq_p1}, P3 at {seq_p3}"
+    );
+    drop(disk);
+
+    // A fresh server on the same directory restores the flushed conversations: a full
+    // continuation of P3 reuses the whole entry, and a divergent turn after P1's prompt
+    // reuses the turn-end checkpoint P1 captured at its prompt's end.
+    let mut restored = qwen4_slot(&shard, settings, &[], 1)?;
+    restored.set_disk_prompt_cache(open_disk_cache(cache_dir.path(), 0, 0, 0, 0.0)?);
+    let mut cont3 = p3_conv.clone();
+    cont3.extend_from_slice(&[90, 91]);
+    let (out3, text3) = run_collect(&mut restored, &cont3, 3)?;
+    let gen3 = out3.generated_tokens;
+    let cache3 = out3.timings.cache_n;
+    assert!(gen3 > 0);
+    assert_eq!(
+        cache3,
+        p3_conv.len(),
+        "the full continuation restored the whole flushed entry"
+    );
+    let (out1, text1) = run_collect(&mut restored, &p1_divergent, 3)?;
+    let gen1 = out1.generated_tokens;
+    let cache1 = out1.timings.cache_n;
+    assert!(gen1 > 0);
+    assert_eq!(
+        cache1,
+        p1.len(),
+        "the divergent turn restored the checkpoint at P1's prompt end"
+    );
+    drop(restored);
+
+    // An uninterrupted single-instance cold run produces the same output bits.
+    let mut cold = qwen4_slot(&shard, settings, &[], 1)?;
+    let (cold_out3, cold_text3) = run_collect(&mut cold, &cont3, 3)?;
+    let cold_cache3 = cold_out3.timings.cache_n;
+    assert_eq!(cold_cache3, 0, "the cold run reuses nothing");
+    let (cold_out1, cold_text1) = run_collect(&mut cold, &p1_divergent, 3)?;
+    let cold_cache1 = cold_out1.timings.cache_n;
+    assert_eq!(cold_cache1, 0);
+    assert_eq!(
+        text3, cold_text3,
+        "the restored continuation is bit-identical"
+    );
+    assert_eq!(
+        text1, cold_text1,
+        "the restored divergent turn is bit-identical"
+    );
     Ok(())
 }
