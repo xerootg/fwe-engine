@@ -1093,7 +1093,7 @@ pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Er
 /// text. `print_usage` prints it as the tail of the `generate` line (whose positional part
 /// also advertises model bundles), and `generate_usage` prints it in the errors that refuse
 /// the subcommand's arguments (where the checkpoint has not been opened yet).
-const GENERATE_ARGS: &str = "(--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru]]";
+const GENERATE_ARGS: &str = "(--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru] [--expert-snapshot <bank.k3sn> [--expert-snapshot-every SECS]]]";
 
 /// How `fwe generate` is called, for the errors that refuse its arguments.
 fn generate_usage() -> String {
@@ -1131,6 +1131,9 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let mut profile = false;
     let mut mmap_release_after_use = false;
     let mut expert_store: Option<String> = None;
+    let mut expert_snapshot: Option<String> = None;
+    let mut expert_store_snapshot: Option<String> = None;
+    let mut expert_snapshot_every: Option<String> = None;
     let mut nvme_p2p: Option<String> = None;
     let mut nvme_p2p_model: Option<String> = None;
     let mut expert_bank_mib: Option<NonZeroU64> = None;
@@ -1275,6 +1278,30 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                         .clone(),
                 );
             }
+            "--expert-snapshot" => {
+                i += 1;
+                expert_snapshot = Some(
+                    args.get(i)
+                        .ok_or("--expert-snapshot requires a value")?
+                        .clone(),
+                );
+            }
+            "--expert-store-snapshot" => {
+                i += 1;
+                expert_store_snapshot = Some(
+                    args.get(i)
+                        .ok_or("--expert-store-snapshot requires a value")?
+                        .clone(),
+                );
+            }
+            "--expert-snapshot-every" => {
+                i += 1;
+                expert_snapshot_every = Some(
+                    args.get(i)
+                        .ok_or("--expert-snapshot-every requires a value")?
+                        .clone(),
+                );
+            }
             "--nvme-p2p" => {
                 i += 1;
                 nvme_p2p = Some(args.get(i).ok_or("--nvme-p2p requires a value")?.clone());
@@ -1370,9 +1397,24 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                 .into(),
         );
     }
+    let expert_snapshot_args = crate::glm5_expert_store::resolve_expert_snapshot_args(
+        match (&expert_snapshot, &expert_store_snapshot) {
+            (Some(one), Some(two)) if one == two => Some(one.as_str()),
+            (Some(_), Some(_)) => {
+                return Err(
+                    "specify `--expert-snapshot` or its alias `--expert-store-snapshot`, not both"
+                        .into(),
+                );
+            }
+            (one, two) => one.as_deref().or(two.as_deref()),
+        },
+        expert_snapshot_every.as_deref(),
+        expert_store.is_some(),
+        |name| std::env::var(name).ok(),
+    )?;
     // The size of the bank is never implied: an expert store comes with it or is refused here,
     // before any loader runs.
-    let expert_store_options = match (&expert_store, &nvme_p2p) {
+    let mut expert_store_options = match (&expert_store, &nvme_p2p) {
         (Some(path), None) => Some(
             crate::glm5_expert_store::ExpertStoreOptions::new(
                 PathBuf::from(path),
@@ -1394,6 +1436,14 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         ),
         _ => None,
     };
+    if let (Some(options), Some((path, every))) =
+        (expert_store_options.as_mut(), expert_snapshot_args)
+    {
+        *options = options
+            .clone()
+            .with_snapshot(Some(path), every)
+            .map_err(|why| format!("{why}\n{}", generate_usage()))?;
+    }
     if prompt.is_some() && prompt_ids_raw.is_some() {
         return Err("specify either `--prompt <text>` or `--prompt-ids <id,...>`, not both".into());
     }
@@ -1964,6 +2014,9 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     if let Some((summary, written_line)) = frozen_call_trace {
         eprint!("{summary}");
         eprintln!("{written_line}");
+    }
+    if let Err(err) = engine.save_expert_store_snapshot("exit") {
+        eprintln!("expert store: writing cache snapshot failed: {err}");
     }
     let expert_store = engine.expert_store_stats();
     if let Some(stats) = &expert_store {

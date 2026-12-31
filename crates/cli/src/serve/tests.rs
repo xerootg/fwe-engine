@@ -186,6 +186,7 @@ fn start_shared_with_config(
         cfg,
         Arc::new(tokenizer),
         Arc::new(crate::chat::ChatMl),
+        None,
     )?;
     let worker_state = Arc::clone(&shared);
     std::thread::spawn(move || {
@@ -210,6 +211,7 @@ fn start_without_worker(parallel: usize) -> Result<StartedServer, Box<dyn std::e
         test_config(parallel),
         Arc::new(tokenizer()?),
         Arc::new(crate::chat::ChatMl),
+        None,
     )?;
     Ok((addr, shared, jobs))
 }
@@ -2090,7 +2092,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
         shutdown_timeout: Duration::from_millis(DEFAULT_SHUTDOWN_TIMEOUT_MS),
         shutdown: ShutdownSignal::manual(),
     };
-    let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tok), dialect)?;
+    let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tok), dialect, None)?;
     let worker_state = Arc::clone(&shared);
     std::thread::spawn(move || {
         let mut engine = engine;
@@ -4309,6 +4311,9 @@ impl EngineHandle for FailsDecodeAfter {
     fn arch_label(&self) -> &'static str {
         self.inner.arch_label()
     }
+    fn save_expert_store_snapshot(&self, _why: &str) -> Result<Option<usize>, String> {
+        Ok(None)
+    }
     fn kv_bytes_per_cell(&self) -> usize {
         self.inner.kv_bytes_per_cell()
     }
@@ -5606,6 +5611,7 @@ fn start_with_defaults(
         cfg,
         Arc::new(tokenizer()?),
         Arc::new(crate::chat::ChatMl),
+        None,
     )?;
     let worker_state = Arc::clone(&shared);
     std::thread::spawn(move || {
@@ -5664,6 +5670,7 @@ fn props_report_the_sampling_defaults() -> TestResult {
         null_cfg,
         Arc::new(tokenizer()?),
         Arc::new(crate::chat::ChatMl),
+        None,
     )?;
     std::thread::spawn(move || {
         let mut engine = null_engine;
@@ -7041,6 +7048,7 @@ fn start_glm5_server(
         cfg,
         Arc::new(tok.clone()),
         Arc::new(crate::chat::Glm5Next),
+        None,
     )?;
     let worker_state = Arc::clone(&shared);
     std::thread::spawn(move || {
@@ -9062,6 +9070,7 @@ fn anthropic_streaming_edge_cases_stop_ties_and_synthetic_model_slot_http() -> T
                 cfg,
                 Arc::new(synth_tok),
                 Arc::new(crate::chat::ChatMl),
+                None,
             )
             .map_err(|err| err.to_string())?;
             let _ = addr_tx.send(Ok(addr));
@@ -9141,6 +9150,7 @@ fn start_with_config(
         cfg,
         Arc::new(tokenizer()?),
         Arc::new(crate::chat::ChatMl),
+        None,
     )?;
     let worker_state = Arc::clone(&shared);
     std::thread::spawn(move || {
@@ -11624,6 +11634,7 @@ fn four_staggered_streams_with_early_exit_match_solo_over_http_on_synthetic_qwen
             solo_cfg,
             Arc::new(tok_probe),
             Arc::new(crate::chat::ChatMl),
+            None,
         )?;
         let shard_solo = shard.clone();
         let solo_opts = load_opts.clone();
@@ -11690,6 +11701,7 @@ fn four_staggered_streams_with_early_exit_match_solo_over_http_on_synthetic_qwen
             par_cfg,
             Arc::new(tok_par),
             Arc::new(crate::chat::ChatMl),
+            None,
         )?;
         let rounds_obs = Arc::new(Mutex::new(Vec::new()));
         let widths_obs = Arc::new(Mutex::new(Vec::new()));
@@ -15900,6 +15912,7 @@ fn elastic_stream_max_refusal_answers_503_while_sibling_serves()
         cfg,
         Arc::new(tok.clone()),
         Arc::new(crate::chat::ChatMl),
+        None,
     )?;
     let worker_state = Arc::clone(&shared);
     std::thread::spawn(move || {
@@ -16407,6 +16420,7 @@ fn elastic_signals_prefix_preservation_and_real_slot_outgrow_move_commit()
             cfg,
             Arc::new(tok.clone()),
             Arc::new(crate::chat::ChatMl),
+            None,
         )?;
         let worker_state = Arc::clone(&shared);
         std::thread::spawn(move || {
@@ -16595,8 +16609,13 @@ fn elastic_mid_stream_sse_refusal_and_real_slot_floor_retire_move_spec_contracts
     cfg.elastic = sse_pol;
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
-    let (shared, jobs) =
-        super::start_http(listener, cfg, Arc::new(tok), Arc::new(crate::chat::ChatMl))?;
+    let (shared, jobs) = super::start_http(
+        listener,
+        cfg,
+        Arc::new(tok),
+        Arc::new(crate::chat::ChatMl),
+        None,
+    )?;
     let worker_state = Arc::clone(&shared);
     std::thread::spawn(move || {
         run_slot_worker(&mut fake, &worker_state, jobs);
@@ -17670,6 +17689,7 @@ fn shutdown_refuses_channel_queued_and_waiting_requests_before_active_step_finis
         test_config(1),
         Arc::new(tokenizer()?),
         Arc::new(crate::chat::ChatMl),
+        None,
     )?;
     let worker_state = Arc::clone(&shared);
     std::thread::spawn(move || {
@@ -18247,5 +18267,69 @@ fn shutdown_flush_drains_queued_spills_before_reserving_and_orders_fake_engine_e
         let out2 = run_fake(&mut restored_fake, 0, &turn2, 4)?;
         assert_eq!(out2.timings.cache_n, q2_committed.len());
     }
+    Ok(())
+}
+
+#[test]
+fn cmd_serve_validates_expert_snapshot_cli_flags_before_opening_checkpoint() -> TestResult {
+    let args = |flags: &[&str]| -> Vec<String> {
+        std::iter::once("nonexistent-model.gguf")
+            .chain(flags.iter().copied())
+            .map(str::to_owned)
+            .collect()
+    };
+    let refused = |flags: &[&str]| -> Result<String, String> {
+        match super::cmd_serve(&args(flags)) {
+            Ok(()) => Err(format!("expected {flags:?} to be refused")),
+            Err(err) => Ok(err.to_string()),
+        }
+    };
+
+    assert_eq!(
+        refused(&["--expert-snapshot"])?,
+        "--expert-snapshot requires a value"
+    );
+    assert_eq!(
+        refused(&["--expert-store-snapshot"])?,
+        "--expert-store-snapshot requires a value"
+    );
+    assert_eq!(
+        refused(&["--expert-snapshot-every"])?,
+        "--expert-snapshot-every requires a value"
+    );
+
+    let err = refused(&[
+        "--expert-store",
+        "s.k3xs",
+        "--expert-bank-records",
+        "16",
+        "--expert-snapshot",
+        "a.k3sn",
+        "--expert-store-snapshot",
+        "b.k3sn",
+    ])?;
+    assert!(
+        err.contains("not both"),
+        "conflicting snapshot flags must be rejected: {err}"
+    );
+
+    let err = refused(&["--expert-snapshot", "a.k3sn"])?;
+    assert!(
+        err.contains("save the bank of `--expert-store`"),
+        "snapshot without `--expert-store` must be rejected: {err}"
+    );
+
+    let err = refused(&[
+        "--expert-store",
+        "s.k3xs",
+        "--expert-bank-records",
+        "16",
+        "--expert-snapshot-every",
+        "60",
+    ])?;
+    assert!(
+        err.contains("`--expert-snapshot-every` requires `--expert-snapshot <path>`"),
+        "cadence flag without snapshot path must be rejected: {err}"
+    );
     Ok(())
 }

@@ -77,30 +77,60 @@ fn spawn_server_with_alias(
     cache_dir: &Path,
     alias: &str,
 ) -> Result<Server, Box<dyn std::error::Error>> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fwe"))
-        .arg("serve")
-        .arg(gguf)
-        .args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--alias",
-            alias,
-            "--threads",
-            "2",
-            "--max-seq-len",
-            "512",
-            "--parallel",
-            "1",
-            "--cache-ram",
-            "64",
-            "--shutdown-timeout-ms",
-            "15000",
-            "--cache-disk",
-        ])
-        .arg(cache_dir)
+    spawn_server_extra(gguf, cache_dir, alias, &[])
+}
+
+/// Spawns a server with extra arguments appended and an optional disk prompt cache.
+fn spawn_server_extra(
+    gguf: &Path,
+    cache_dir: &Path,
+    alias: &str,
+    extra: &[&str],
+) -> Result<Server, Box<dyn std::error::Error>> {
+    spawn_server_opts(gguf, Some(cache_dir), "64", alias, extra)
+}
+
+/// Spawns a server with `--cache-ram 0` and no `--cache-disk` directory.
+fn spawn_server_without_disk_cache(
+    gguf: &Path,
+    alias: &str,
+    extra: &[&str],
+) -> Result<Server, Box<dyn std::error::Error>> {
+    spawn_server_opts(gguf, None, "0", alias, extra)
+}
+
+fn spawn_server_opts(
+    gguf: &Path,
+    cache_dir: Option<&Path>,
+    cache_ram_mib: &str,
+    alias: &str,
+    extra: &[&str],
+) -> Result<Server, Box<dyn std::error::Error>> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_fwe"));
+    cmd.arg("serve").arg(gguf).args([
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--alias",
+        alias,
+        "--threads",
+        "2",
+        "--max-seq-len",
+        "512",
+        "--parallel",
+        "1",
+        "--cache-ram",
+        cache_ram_mib,
+        "--shutdown-timeout-ms",
+        "15000",
+    ]);
+    if let Some(cache_dir) = cache_dir {
+        cmd.arg("--cache-disk").arg(cache_dir);
+    }
+    let mut child = cmd
         .args(["--api-key", API_KEY])
+        .args(extra)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -474,5 +504,126 @@ fn startup_signals_during_checkpoint_open_exit_immediately() -> TestResult {
         );
         assert!(started.elapsed() < Duration::from_secs(3));
     }
+    Ok(())
+}
+
+/// Fetches `/metrics` and returns the float value of one series.
+fn metric_value(addr: SocketAddr, name: &str) -> Result<Option<f64>, Box<dyn std::error::Error>> {
+    let body = get(addr, "/metrics")?;
+    let body = body_of(&body)?;
+    Ok(body.lines().find_map(|line| {
+        line.strip_prefix(name)
+            .and_then(|rest| rest.trim().parse::<f64>().ok())
+    }))
+}
+
+/// The store files `fwe serve` needs beside the GGUF: the expert store packed from it.
+fn write_store(dir: &Path, gguf: &Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    use fwe_formats::expert_store::{StoreLayout, write_store_file};
+    use fwe_formats::gguf::ShardedGgufFile;
+    let open = ShardedGgufFile::open(gguf)?;
+    let path = dir.join("tiny.k3xs");
+    write_store_file(&open, &StoreLayout::plan(&open)?, &path)?;
+    Ok(path)
+}
+
+/// The expert store's cache snapshot survives a graceful shutdown, the restarted server
+/// scrapes warm from its first `/metrics`, and the restored bank answers the same prompt
+/// reading nothing from the store.
+#[test]
+fn shutdown_writes_the_expert_snapshot_and_the_restart_restores_it_warm() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let gguf = write_fixture(tmp.path())?;
+    let store = write_store(tmp.path(), &gguf)?;
+    let snap = tmp.path().join("bank.k3sn");
+    let snap_text = snap.to_string_lossy().into_owned();
+    let store_text = store.to_string_lossy().into_owned();
+    let extra = [
+        "--expert-store",
+        store_text.as_str(),
+        "--expert-bank-records",
+        "144",
+        "--expert-snapshot",
+        snap_text.as_str(),
+        "--metrics",
+    ];
+    let prompt = "Name three primary colors.";
+
+    // First server (no `--cache-disk`, `--cache-ram 0`): one completion moves the live
+    // `/metrics` counters above the startup seed, then SIGTERM writes the snapshot and exits.
+    let mut server = spawn_server_without_disk_cache(&gguf, "tiny-glm5", &extra)?;
+    assert_eq!(
+        metric_value(server.addr, "fwe_expert_store_lookups_total")?,
+        Some(0.0),
+        "startup seed starts at zero lookups"
+    );
+    let (answer, _) = complete(server.addr, prompt, 4)?;
+    let cold_lookups = metric_value(server.addr, "fwe_expert_store_lookups_total")?
+        .ok_or("no cold lookups series")?;
+    let cold_reads = metric_value(server.addr, "fwe_expert_store_records_read_total")?
+        .ok_or("no cold records-read series")?;
+    let cold_resident = metric_value(server.addr, "fwe_expert_store_bank_resident_records")?
+        .ok_or("no cold resident series")?;
+    assert!(
+        cold_lookups > 0.0 && cold_reads > 0.0 && cold_resident > 0.0,
+        "live /metrics refreshed after cold completion: lookups={cold_lookups} reads={cold_reads} resident={cold_resident}"
+    );
+    send_shutdown_signal(server.id(), ShutdownSignalKind::Terminate)?;
+    assert_eq!(
+        server.wait_exit(EXIT_LIMIT)?,
+        Some(0),
+        "SIGTERM exits cleanly"
+    );
+    assert!(
+        snap.exists(),
+        "the shutdown wrote the snapshot without --cache-disk"
+    );
+    let saved = std::fs::read(&snap)?;
+    assert_eq!(&saved[0..4], b"K3SN", "a valid K3SN snapshot is on disk");
+    drop(server);
+
+    // Second server on the same snapshot (still without `--cache-disk`): an immediate scrape
+    // reports the restored bank before any request ran, with zero lookups so far.
+    let mut server = spawn_server_without_disk_cache(&gguf, "tiny-glm5", &extra)?;
+    let restored = metric_value(
+        server.addr,
+        "fwe_expert_store_snapshot_restored_records_total",
+    )?
+    .ok_or("no restored-records series")?;
+    assert!(restored > 0.0, "the restart restored warm: {restored}");
+    let resident = metric_value(server.addr, "fwe_expert_store_bank_resident_records")?
+        .ok_or("no resident series")?;
+    assert_eq!(
+        resident, restored,
+        "the restored records are resident: {resident} vs {restored}"
+    );
+    assert_eq!(
+        metric_value(server.addr, "fwe_expert_store_lookups_total")?,
+        Some(0.0),
+        "no lookups before the warm request"
+    );
+
+    // The same prompt again: identical completion text, every lookup hits warm, and the bank
+    // reads zero records from disk.
+    let (again, _) = complete(server.addr, prompt, 4)?;
+    assert_eq!(again, answer, "the warm restart is bit-identical");
+    let warm_lookups = metric_value(server.addr, "fwe_expert_store_lookups_total")?
+        .ok_or("no warm lookups series")?;
+    let warm_hits =
+        metric_value(server.addr, "fwe_expert_store_hits_total")?.ok_or("no warm hits series")?;
+    let reads = metric_value(server.addr, "fwe_expert_store_records_read_total")?
+        .ok_or("no records-read series")?;
+    assert_eq!(
+        warm_lookups, cold_lookups,
+        "warm request refreshed /metrics lookups: {warm_lookups}"
+    );
+    assert_eq!(
+        warm_hits, warm_lookups,
+        "every warm lookup hit the restored bank: {warm_hits} / {warm_lookups}"
+    );
+    assert_eq!(reads, 0.0, "every expert was resident: {reads}");
+
+    send_shutdown_signal(server.id(), ShutdownSignalKind::Terminate)?;
+    assert_eq!(server.wait_exit(EXIT_LIMIT)?, Some(0));
     Ok(())
 }

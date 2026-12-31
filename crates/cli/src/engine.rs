@@ -25,7 +25,9 @@ use fwe_runtime::stage_digest::{StageDigest, StageId};
 
 use crate::call_trace::CallTrace;
 use crate::gguf_model::{CudaStateConfig, FpgaSplitConfig, GgufCpuModel};
-use crate::glm5_expert_store::{CheckedExpertStore, ExpertStoreOptions, ExpertStoreStats};
+use crate::glm5_expert_store::{
+    CheckedExpertStore, ExpertSnapshotHandle, ExpertStoreOptions, ExpertStoreStats,
+};
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use crate::glm5_gpu_model::OpenedGpuBackend;
 use crate::glm5_gpu_model::{GpuBackendChoice, open_glm5_gpu_backend};
@@ -272,6 +274,9 @@ struct ParkedBatchMeta<C: LayerCache> {
 pub(crate) struct Engine<R: ModelRunner, M, D = WithDraftHead> {
     model: M,
     runner: Box<R>,
+    /// The expert store bank's snapshot handle, bound after the load: the run and the server
+    /// save the bank's cache snapshot through it.
+    expert_snapshot: Option<ExpertSnapshotHandle>,
     snap: Option<Box<<R::Cache as LayerCache>::Snapshot>>,
     pending_verify: Option<([u32; MAX_DECODE_COLUMNS], usize)>,
     parked: Vec<Option<ParkedSeq<R::Cache>>>,
@@ -299,6 +304,7 @@ where
             model,
             runner,
             snap,
+            expert_snapshot: None,
             pending_verify: None,
             parked: vec![None],
             batch_seqs: Vec::with_capacity(MAX_DECODE_COLUMNS - 1),
@@ -328,6 +334,7 @@ where
             model,
             runner,
             snap,
+            expert_snapshot: None,
             pending_verify: None,
             parked: vec![None],
             batch_seqs: Vec::with_capacity(MAX_DECODE_COLUMNS - 1),
@@ -430,6 +437,18 @@ pub(crate) trait EngineHandle {
     fn expert_store_stats(&self) -> Option<ExpertStoreStats> {
         None
     }
+
+    /// Binds the loaded model's expert store bank snapshot handle, so the run and the server
+    /// can save its cache snapshot. A no-op for an engine without a bank.
+    fn bind_expert_snapshot(&mut self, handle: ExpertSnapshotHandle) {
+        let _ = handle;
+    }
+
+    /// Writes the engine's expert store bank cache snapshot (`exit`, `shutdown`), or
+    /// `Ok(None)` when the routed experts are the checkpoint's own or the bank keeps no
+    /// snapshot.
+    fn save_expert_store_snapshot(&self, why: &str) -> Result<Option<usize>, String>;
+
     fn format_decode_profile(&self, decode_steps: usize, decode_secs: f64) -> Option<String>;
 
     fn forward_prefill_chunk(
@@ -795,6 +814,17 @@ where
 
     fn expert_store_stats(&self) -> Option<ExpertStoreStats> {
         self.model.expert_store_stats()
+    }
+
+    fn bind_expert_snapshot(&mut self, handle: ExpertSnapshotHandle) {
+        self.expert_snapshot = Some(handle);
+    }
+
+    fn save_expert_store_snapshot(&self, why: &str) -> Result<Option<usize>, String> {
+        match &self.expert_snapshot {
+            Some(handle) => handle.save(why),
+            None => Ok(None),
+        }
     }
 
     fn format_decode_profile(&self, decode_steps: usize, decode_secs: f64) -> Option<String> {
@@ -1858,6 +1888,12 @@ pub(crate) trait ModelLoader: fmt::Debug + Send + Sync {
         false
     }
 
+    /// Whether this architecture's expert-store bank restores and saves `K3SN` cache snapshots
+    /// (`--expert-snapshot`). The registry refuses the flag for a loader that does not.
+    fn supports_expert_snapshot(&self) -> bool {
+        false
+    }
+
     /// Loads the tokenizer and initialized [`EngineHandle`] from `checkpoint`, plus
     /// where the loader placed the compute ([`ComputePlacement`]).
     fn load(
@@ -2152,6 +2188,10 @@ impl ModelLoader for Glm5Loader {
     }
 
     fn supports_expert_store(&self) -> bool {
+        true
+    }
+
+    fn supports_expert_snapshot(&self) -> bool {
         true
     }
 
@@ -2478,6 +2518,13 @@ impl ModelLoaderRegistry {
                     )
                     .into());
                 }
+                if options.snapshot_path().is_some() && !loader.supports_expert_snapshot() {
+                    return Err(format!(
+                        "`--expert-snapshot` is not supported for architecture `{}`",
+                        loader.architecture()
+                    )
+                    .into());
+                }
                 let ModelCheckpoint::Gguf(gguf) = &checkpoint else {
                     return Err(
                         "`--expert-store` takes a GGUF checkpoint, not a model bundle".into(),
@@ -2509,7 +2556,10 @@ impl ModelLoaderRegistry {
             expert_store: checked.as_ref(),
             allocator,
         };
-        let (tokenizer, engine, compute_placement) = loader.load(checkpoint, &args)?;
+        let (tokenizer, mut engine, compute_placement) = loader.load(checkpoint, &args)?;
+        if let Some(checked) = &checked {
+            engine.bind_expert_snapshot(checked.snapshot_handle().clone());
+        }
         Ok(LoadedEngine {
             tokenizer,
             engine,
@@ -3482,6 +3532,42 @@ pub(crate) mod tests {
         assert_eq!(
             refused(&serving, &bundle_dir)?,
             "`--expert-store` takes a GGUF checkpoint, not a model bundle"
+        );
+        // An architecture that serves `--expert-store` without bank snapshots (`qwen3next`)
+        // refuses `--expert-snapshot` before opening the store, rather than silently ignoring it.
+        let qnext_path = dir.path().join("snapshot_refused_qnext.gguf");
+        write_gguf(
+            &mut std::fs::File::create(&qnext_path)?,
+            &[GgufKv::Str("general.architecture", "qwen3next")],
+            &[],
+        )?;
+        let with_snap = options
+            .clone()
+            .with_snapshot(Some(dir.path().join("bank.k3sn")), 300)?;
+        let snap_refused = match ModelLoaderRegistry::builtin()?.load_path(
+            &qnext_path,
+            EngineLoadOptions {
+                threads: 1,
+                max_seq_len: 16,
+                kv_precision: None,
+                gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: Some(&with_snap),
+                allocator: None,
+            },
+        ) {
+            Ok(_) => "loaded".to_owned(),
+            Err(err) => err.to_string(),
+        };
+        assert_eq!(
+            snap_refused,
+            "`--expert-snapshot` is not supported for architecture `qwen3next`"
         );
         Ok(())
     }

@@ -35,7 +35,9 @@
 //!   leaves the hits where they are and parks its fills at the head, so a long prompt does not
 //!   evict the working set of the generation that follows.
 //!
-//! Plans reuse buffers sized at construction; planning allocates nothing.
+//! Plans reuse buffers sized at construction; planning allocates nothing. The snapshot
+//! restore's [`ExpertBank::plan_snapshot_restore`] is the exception: it runs once at startup
+//! and allocates for the plan it hands back.
 //!
 //! The one operation that decides is [`ExpertBank::select`], which applies a selection the way
 //! the fork's cache does for the path that made it (protect, then plan or look up), so the order
@@ -373,6 +375,8 @@ pub enum BankError {
         expert: u32,
         slot: u32,
     },
+    /// The geometry is not the one this bank was built from.
+    GeometryMismatch,
 }
 
 impl fmt::Display for BankError {
@@ -435,11 +439,247 @@ impl fmt::Display for BankError {
                 f,
                 "expert bank: layer {layer} expert {expert} already landed in slot {slot}"
             ),
+            Self::GeometryMismatch => {
+                f.write_str("expert bank: the geometry is not the one this bank was built from")
+            }
         }
     }
 }
 
 impl std::error::Error for BankError {}
+
+/// One resident expert of a snapshot: the global logical key
+/// `model_layer * n_expert + expert` (never a group-local layer index, so a snapshot outlives
+/// a change of group membership) and how many uses the bank had counted for the expert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotEntry {
+    key: i32,
+    uses: u16,
+}
+
+impl SnapshotEntry {
+    #[must_use]
+    pub const fn new(key: i32, uses: u16) -> Self {
+        Self { key, uses }
+    }
+
+    /// The global logical key `model_layer * n_expert + expert`.
+    #[must_use]
+    pub const fn key(&self) -> i32 {
+        self.key
+    }
+
+    /// The bank's use count for the expert.
+    #[must_use]
+    pub const fn uses(&self) -> u16 {
+        self.uses
+    }
+}
+
+/// One group of a snapshot: its layer count when the snapshot was taken, the record size its
+/// layers shared, and the resident entries in recency order, least recent first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSnapshot {
+    n_layers: u32,
+    record_bytes: u64,
+    entries: Vec<SnapshotEntry>,
+}
+
+impl GroupSnapshot {
+    #[must_use]
+    pub const fn new(n_layers: u32, record_bytes: u64, entries: Vec<SnapshotEntry>) -> Self {
+        Self {
+            n_layers,
+            record_bytes,
+            entries,
+        }
+    }
+
+    /// How many layers the group had when the snapshot was taken.
+    #[must_use]
+    pub const fn n_layers(&self) -> u32 {
+        self.n_layers
+    }
+
+    /// The record size the group's layers shared.
+    #[must_use]
+    pub const fn record_bytes(&self) -> u64 {
+        self.record_bytes
+    }
+
+    /// The resident entries, least recently used first.
+    #[must_use]
+    pub fn entries(&self) -> &[SnapshotEntry] {
+        &self.entries
+    }
+}
+
+/// A bank's resident state as a snapshot carries it: the store it was taken for, the routing
+/// it was sized under, and one [`GroupSnapshot`] per group in group order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BankSnapshot {
+    store_bytes: u64,
+    n_expert: u32,
+    n_layer: u32,
+    groups: Vec<GroupSnapshot>,
+}
+
+impl BankSnapshot {
+    #[must_use]
+    pub const fn new(
+        store_bytes: u64,
+        n_expert: u32,
+        n_layer: u32,
+        groups: Vec<GroupSnapshot>,
+    ) -> Self {
+        Self {
+            store_bytes,
+            n_expert,
+            n_layer,
+            groups,
+        }
+    }
+
+    /// Size of the store the snapshot was taken for.
+    #[must_use]
+    pub const fn store_bytes(&self) -> u64 {
+        self.store_bytes
+    }
+
+    /// Experts per layer.
+    #[must_use]
+    pub const fn n_expert(&self) -> u32 {
+        self.n_expert
+    }
+
+    /// Layer count of the routing the bank was sized under.
+    #[must_use]
+    pub const fn n_layer(&self) -> u32 {
+        self.n_layer
+    }
+
+    /// One snapshot per group, in group order.
+    #[must_use]
+    pub fn groups(&self) -> &[GroupSnapshot] {
+        &self.groups
+    }
+
+    /// Entries of every group together.
+    #[must_use]
+    pub fn total_entries(&self) -> usize {
+        self.groups.iter().map(|g| g.entries.len()).sum()
+    }
+}
+
+/// Whether a snapshot's group can go back into a live group: only the record size must match.
+/// A group's layer count may differ between the save and the restore, for instance when a
+/// draft layer joins or leaves the group; such a group's entries are filtered by the live
+/// membership, and the layers that left say so in [`ChangedGroupLayers`].
+#[must_use]
+pub const fn snapshot_group_ok(saved_record_bytes: u64, live_record_bytes: u64) -> bool {
+    saved_record_bytes == live_record_bytes
+}
+
+/// Where a snapshot entry's key sits in a live bank: the `(model layer, expert)` it names,
+/// when the key is in range and the layer belongs to `group` of the live bank. `layer_group`
+/// maps every model layer to the group its slots belong to, or `None` for a layer the bank
+/// does not cache.
+#[must_use]
+pub fn snapshot_entry_ok(
+    key: i32,
+    n_expert: u32,
+    layer_group: &[Option<usize>],
+    group: usize,
+) -> Option<(u32, u32)> {
+    if key < 0 || n_expert == 0 {
+        return None;
+    }
+    let key = key as u64;
+    let il = key / u64::from(n_expert);
+    if il >= layer_group.len() as u64 {
+        return None;
+    }
+    if layer_group[il as usize] != Some(group) {
+        return None;
+    }
+    let expert = (key % u64::from(n_expert)) as u32;
+    Some((il as u32, expert))
+}
+
+/// Why a bank refused to take a snapshot's state. Every refusal is found before the bank
+/// changes, so a refused restore leaves the bank exactly as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotRestoreError {
+    /// The snapshot was taken for a store of another size.
+    StoreBytesMismatch { saved: u64, live: u64 },
+    /// The snapshot names another count of experts per layer.
+    ExpertCountMismatch { saved: u32, live: u32 },
+    /// The snapshot names another layer count.
+    LayerCountMismatch { saved: u32, live: u32 },
+    /// The snapshot holds another count of groups.
+    GroupCountMismatch { saved: usize, live: usize },
+    /// A group's record size changed between the save and the restore.
+    GroupRecordBytesMismatch { group: usize, saved: u64, live: u64 },
+    /// The geometry is not the one this bank was built from.
+    GeometryMismatch,
+}
+
+impl fmt::Display for SnapshotRestoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StoreBytesMismatch { saved, live } => write!(
+                f,
+                "the snapshot was taken for a store of {saved} bytes, this one is {live}"
+            ),
+            Self::ExpertCountMismatch { saved, live } => write!(
+                f,
+                "the snapshot holds {saved} experts per layer, this bank serves {live}"
+            ),
+            Self::LayerCountMismatch { saved, live } => write!(
+                f,
+                "the snapshot covers {saved} layers, this bank serves {live}"
+            ),
+            Self::GroupCountMismatch { saved, live } => {
+                write!(f, "the snapshot holds {saved} groups, this bank has {live}")
+            }
+            Self::GroupRecordBytesMismatch { group, saved, live } => write!(
+                f,
+                "group {group}: the snapshot's records are {saved} bytes, this bank's are {live}"
+            ),
+            Self::GeometryMismatch => {
+                write!(f, "the geometry is not the one this bank was built from")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SnapshotRestoreError {}
+
+/// One restored record: the `(model layer, expert)` whose record the caller must read into
+/// `slot` and land with [`ExpertBank::land`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlannedRestore {
+    pub layer: u32,
+    pub expert: u32,
+    pub slot: u32,
+}
+
+/// A group whose layer count changed between the save and the restore: the entries of the
+/// layers that left were dropped, the layers that joined hold nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedGroupLayers {
+    pub group: usize,
+    pub saved_layers: u32,
+    pub live_layers: usize,
+}
+
+/// What a restore plans: per group, the records to read into their slots, and the groups
+/// whose layer count changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotRestorePlan {
+    pub groups: Vec<Vec<PlannedRestore>>,
+    pub changed_groups: Vec<ChangedGroupLayers>,
+}
 
 /// The experts of the last [`PROTECTED_LAYERS`] distinct layers looked up.
 #[derive(Debug)]
@@ -516,6 +756,9 @@ struct GroupBank {
     /// `[layers * n_expert]` decayed use frequency (LFU).
     frequency: Vec<f64>,
     clock: u64,
+    /// `[layers * n_expert]` use counts the snapshot round-trips, so a restored bank saves
+    /// back what it read in.
+    uses: Vec<u16>,
 }
 
 impl GroupBank {
@@ -543,6 +786,7 @@ impl GroupBank {
             chance: vec![0; n as usize],
             frequency: vec![0.0; if lfu { keys } else { 0 }],
             clock: 0,
+            uses: vec![0; keys],
         }
     }
 
@@ -700,6 +944,246 @@ impl ExpertBank {
     #[must_use]
     pub fn evicted(&self) -> u64 {
         self.groups.iter().map(|group| group.evictions).sum()
+    }
+
+    /// Slots across every group that hold a landed record right now: a planned slot whose
+    /// record has not landed is not resident and is not counted.
+    #[must_use]
+    pub fn resident_records(&self) -> u64 {
+        self.groups
+            .iter()
+            .map(|group| {
+                u64::try_from(
+                    group
+                        .key_of
+                        .iter()
+                        .zip(&group.landed)
+                        .filter(|(key, landed)| **key != NIL && landed.load(Ordering::Acquire))
+                        .count(),
+                )
+                .unwrap_or(u64::MAX)
+            })
+            .sum()
+    }
+
+    /// Puts the bank back the way [`ExpertBank::new`] made it: every slot free and in its
+    /// place in the recency list, every use count, frequency and reprieve zero, the
+    /// protection window empty, and the eviction counts forgotten with the rest, so a restore
+    /// that fails starts the cache cold with its counters at zero.
+    pub fn reset_cold(&mut self) {
+        for group in &mut self.groups {
+            group.key_of.fill(NIL);
+            for landed in &group.landed {
+                landed.store(false, Ordering::Relaxed);
+            }
+            group.slot_of.fill(NIL);
+            let n = group.n_slots;
+            for s in 0..n {
+                group.prev[s as usize] = if s == 0 { NIL } else { s - 1 };
+                group.next[s as usize] = if s + 1 < n { s + 1 } else { NIL };
+            }
+            group.head = if n == 0 { NIL } else { 0 };
+            group.tail = if n == 0 { NIL } else { n - 1 };
+            group.n_filled = 0;
+            group.evictions = 0;
+            group.chance.fill(0);
+            group.frequency.fill(0.0);
+            group.clock = 0;
+            group.uses.fill(0);
+        }
+        self.window = ProtectedWindow::new(self.n_expert as usize);
+    }
+
+    /// What the bank holds that a snapshot can carry: every landed resident record of every
+    /// group, in each group's recency order (least recent first), keyed by the global logical
+    /// key `model_layer * n_expert + expert`. An unlanded planned slot is never captured.
+    /// `geometry` has to be the one the bank was built from; `store_bytes` is the store's
+    /// size, which a restore matches before it looks at anything else.
+    ///
+    /// The one failure is a global key that no longer fits the signed `i32` a snapshot
+    /// carries: a routing whose `n_layer * n_expert` grew past it cannot be snapshotted.
+    pub fn capture_snapshot(
+        &self,
+        geometry: &BankGeometry,
+        store_bytes: u64,
+    ) -> Result<BankSnapshot, BankError> {
+        if geometry.groups().len() != self.groups.len() {
+            return Err(BankError::GeometryMismatch);
+        }
+        let n_expert = u64::from(self.n_expert);
+        let n_layer = u32::try_from(self.layer_of.len()).map_err(|_| BankError::SizeOverflow)?;
+        let mut groups = Vec::with_capacity(self.groups.len());
+        for (g, geom) in self.groups.iter().zip(geometry.groups()) {
+            let mut entries = Vec::new();
+            let mut s = g.head;
+            while s != NIL {
+                let local_key = g.key_of[s as usize];
+                if local_key != NIL && g.landed[s as usize].load(Ordering::Acquire) {
+                    let (local_layer, expert) =
+                        (local_key / self.n_expert, local_key % self.n_expert);
+                    let model_layer = g.layers[local_layer as usize];
+                    let global = u64::from(model_layer) * n_expert + u64::from(expert);
+                    let key = i32::try_from(global).map_err(|_| BankError::SizeOverflow)?;
+                    entries.push(SnapshotEntry::new(key, g.uses[local_key as usize]));
+                }
+                s = g.next[s as usize];
+            }
+            let n_layers = u32::try_from(g.layers.len()).map_err(|_| BankError::SizeOverflow)?;
+            groups.push(GroupSnapshot::new(n_layers, geom.record_bytes(), entries));
+        }
+        Ok(BankSnapshot::new(
+            store_bytes,
+            self.n_expert,
+            n_layer,
+            groups,
+        ))
+    }
+
+    /// Plans taking `snapshot`'s state: the bank starts cold, then each kept entry takes a
+    /// slot of its group, unlanded — the record the plan names is read into the slot and
+    /// landed with [`ExpertBank::land`] before anything serves the expert from it. Entries
+    /// whose key is out of range, names a layer that left the group, or repeats an earlier
+    /// entry's `(layer, expert)` are dropped; when more entries survive than the group has
+    /// slots, the oldest are dropped so the most recent ones stay. The restored recency list
+    /// puts the empty slots first, so the next miss fills an empty slot instead of evicting a
+    /// warm restored expert.
+    ///
+    /// Every refusal above is found before the bank changes; once the checks pass the bank is
+    /// reset cold and replanned, so a plan that returns leaves the bank holding exactly the
+    /// snapshot's kept entries, all unlanded.
+    pub fn plan_snapshot_restore(
+        &mut self,
+        geometry: &BankGeometry,
+        store_bytes: u64,
+        snapshot: &BankSnapshot,
+    ) -> Result<SnapshotRestorePlan, SnapshotRestoreError> {
+        if geometry.groups().len() != self.groups.len() {
+            return Err(SnapshotRestoreError::GeometryMismatch);
+        }
+        if snapshot.store_bytes() != store_bytes {
+            return Err(SnapshotRestoreError::StoreBytesMismatch {
+                saved: snapshot.store_bytes(),
+                live: store_bytes,
+            });
+        }
+        if snapshot.n_expert() != self.n_expert {
+            return Err(SnapshotRestoreError::ExpertCountMismatch {
+                saved: snapshot.n_expert(),
+                live: self.n_expert,
+            });
+        }
+        let live_n_layer = u32::try_from(self.layer_of.len()).map_err(|_| {
+            SnapshotRestoreError::LayerCountMismatch {
+                saved: snapshot.n_layer(),
+                live: u32::MAX,
+            }
+        })?;
+        if snapshot.n_layer() != live_n_layer {
+            return Err(SnapshotRestoreError::LayerCountMismatch {
+                saved: snapshot.n_layer(),
+                live: live_n_layer,
+            });
+        }
+        if snapshot.groups().len() != self.groups.len() {
+            return Err(SnapshotRestoreError::GroupCountMismatch {
+                saved: snapshot.groups().len(),
+                live: self.groups.len(),
+            });
+        }
+        for (gi, (saved, live)) in snapshot.groups().iter().zip(geometry.groups()).enumerate() {
+            if !snapshot_group_ok(saved.record_bytes(), live.record_bytes()) {
+                return Err(SnapshotRestoreError::GroupRecordBytesMismatch {
+                    group: gi,
+                    saved: saved.record_bytes(),
+                    live: live.record_bytes(),
+                });
+            }
+        }
+        // Every model layer and the group its slots belong to.
+        let layer_group: Vec<Option<usize>> = self
+            .layer_of
+            .iter()
+            .map(|&(g, _)| (g != NIL).then_some(g as usize))
+            .collect();
+        self.reset_cold();
+        let n_expert = self.n_expert as usize;
+        let mut groups = Vec::with_capacity(snapshot.groups().len());
+        let mut changed_groups = Vec::new();
+        for (gi, saved) in snapshot.groups().iter().enumerate() {
+            let live_layers = geometry.groups()[gi].layers().len();
+            if saved.n_layers() as usize != live_layers {
+                changed_groups.push(ChangedGroupLayers {
+                    group: gi,
+                    saved_layers: saved.n_layers(),
+                    live_layers,
+                });
+            }
+            let n_slots = self.groups[gi].n_slots;
+            if n_slots == 0 {
+                groups.push(Vec::new());
+                continue;
+            }
+            // Kept entries in snapshot recency order: (model layer, local layer, expert, uses).
+            let mut kept: Vec<(u32, u32, u32, u16)> = Vec::new();
+            let mut taken = vec![false; live_layers * n_expert];
+            for entry in saved.entries() {
+                let Some((model_layer, expert)) =
+                    snapshot_entry_ok(entry.key(), self.n_expert, &layer_group, gi)
+                else {
+                    continue;
+                };
+                let (_, local_layer) = self.layer_of[model_layer as usize];
+                let local_key = local_layer * self.n_expert + expert;
+                if taken[local_key as usize] {
+                    continue;
+                }
+                taken[local_key as usize] = true;
+                kept.push((model_layer, local_layer, expert, entry.uses()));
+            }
+            if kept.is_empty() {
+                groups.push(Vec::new());
+                continue;
+            }
+            if kept.len() > n_slots as usize {
+                kept.drain(..kept.len() - n_slots as usize);
+            }
+            let group = &mut self.groups[gi];
+            let mut plan = Vec::with_capacity(kept.len());
+            for (i, &(model_layer, local_layer, expert, uses)) in kept.iter().enumerate() {
+                let slot = i as u32;
+                let local_key = local_layer * self.n_expert + expert;
+                group.key_of[slot as usize] = local_key;
+                group.slot_of[local_key as usize] = slot;
+                group.uses[local_key as usize] = uses;
+                group.landed[slot as usize].store(false, Ordering::Relaxed);
+                plan.push(PlannedRestore {
+                    layer: model_layer,
+                    expert,
+                    slot,
+                });
+            }
+            group.n_filled = kept.len() as u32;
+            // The recency list: empty slots first — they are taken before anything is
+            // evicted — then the filled slots in snapshot recency order, least recent at the
+            // head, most recent at the tail.
+            let mut order: Vec<u32> = (kept.len() as u32..n_slots).collect();
+            order.extend(0..kept.len() as u32);
+            group.head = order[0];
+            group.tail = order[order.len() - 1];
+            for (i, &s) in order.iter().enumerate() {
+                group.prev[s as usize] = if i == 0 { NIL } else { order[i - 1] };
+                group.next[s as usize] = if i + 1 == order.len() {
+                    NIL
+                } else {
+                    order[i + 1]
+                };
+            }
+            groups.push(plan);
+        }
+        Ok(SnapshotRestorePlan {
+            groups,
+            changed_groups,
+        })
     }
 
     /// Whether `layer`'s group holds bank slots (`n_slots > 0`).
@@ -1957,6 +2441,340 @@ mod tests {
                 hits: 0
             }
         );
+        Ok(())
+    }
+
+    const LRU0: EvictionPolicy = EvictionPolicy::Lru { second_chance: 0 };
+    const STORE_BYTES: u64 = 1 << 20;
+
+    /// One group of `layers` layers with 8 experts each and `n_slots` slots of 4096-byte
+    /// records, and the geometry it was built from.
+    fn bank_and_geometry(
+        layers: u32,
+        n_slots: u32,
+    ) -> Result<(ExpertBank, BankGeometry), BankError> {
+        let layout = BankGroupLayout::new((0..layers).collect(), 4096, 4096)?;
+        let budget = 4096 * (u64::from(n_slots) + 1);
+        let geometry = BankGeometry::plan(budget, 4096, Routing::new(layers, 8, 2)?, vec![layout])?;
+        assert_eq!(geometry.groups()[0].n_slots(), n_slots);
+        Ok((ExpertBank::new(&geometry, LRU0), geometry))
+    }
+
+    /// Captures `b`'s state against its own geometry.
+    fn capture(b: &ExpertBank, geometry: &BankGeometry) -> Result<BankSnapshot, BankError> {
+        b.capture_snapshot(geometry, STORE_BYTES)
+    }
+
+    /// The `(model layer, expert)` pairs of a snapshot's first group, in recency order.
+    fn entries_of(snapshot: &BankSnapshot) -> Vec<(i32, u16)> {
+        snapshot.groups()[0]
+            .entries()
+            .iter()
+            .map(|entry| (entry.key(), entry.uses()))
+            .collect()
+    }
+
+    /// A snapshot of one group, its entries the `(key, uses)` pairs given.
+    fn one_group_snapshot(
+        n_layers: u32,
+        record_bytes: u64,
+        entries: &[(i32, u16)],
+    ) -> BankSnapshot {
+        BankSnapshot::new(
+            STORE_BYTES,
+            8,
+            n_layers,
+            vec![GroupSnapshot::new(
+                n_layers,
+                record_bytes,
+                entries
+                    .iter()
+                    .map(|&(key, uses)| SnapshotEntry::new(key, uses))
+                    .collect(),
+            )],
+        )
+    }
+
+    #[test]
+    fn a_snapshot_group_is_ok_when_its_record_bytes_match_and_an_entry_sits_in_its_own_group()
+    -> TestResult {
+        // Only the record size must match; the layer counts may differ.
+        assert!(snapshot_group_ok(4096, 4096));
+        assert!(!snapshot_group_ok(4096, 8192));
+
+        // A live bank of two groups: group 0 holds layers 0..45, group 1 the draft layer 45
+        // alone (a draft layer that joined the store).
+        let mut layer_group = vec![Some(0); 45];
+        layer_group.push(Some(1));
+        // The draft layer's entries belong to group 1 only.
+        assert_eq!(
+            snapshot_entry_ok(45 * 8 + 3, 8, &layer_group, 1),
+            Some((45, 3))
+        );
+        assert_eq!(snapshot_entry_ok(45 * 8 + 3, 8, &layer_group, 0), None);
+        // And the trunk's entries never cross into the draft group.
+        assert_eq!(
+            snapshot_entry_ok(4 * 8 + 7, 8, &layer_group, 0),
+            Some((4, 7))
+        );
+        assert_eq!(snapshot_entry_ok(4 * 8 + 7, 8, &layer_group, 1), None);
+
+        let none: [Option<usize>; 3] = [None, None, None];
+        // A negative key, a key one past the last layer, and a key that is i32::MAX are all
+        // outside the bank.
+        assert_eq!(snapshot_entry_ok(-1, 8, &layer_group, 0), None);
+        assert_eq!(snapshot_entry_ok(46 * 8, 8, &layer_group, 0), None);
+        assert_eq!(snapshot_entry_ok(i32::MAX, 8, &layer_group, 0), None);
+        // A bank without experts per layer cannot place anything.
+        assert_eq!(snapshot_entry_ok(0, 0, &layer_group, 0), None);
+        assert_eq!(snapshot_entry_ok(0, 8, &none, 0), None);
+        Ok(())
+    }
+
+    #[test]
+    fn a_capture_carries_only_landed_residents_in_recency_order_and_round_trips() -> WideResult {
+        let (mut b, geometry) = bank_and_geometry(2, 4)?;
+        assert_eq!(capture(&b, &geometry)?.total_entries(), 0);
+        // Planned, not landed: a capture never carries an unlanded planned slot.
+        b.plan(0, &[0, 1], true, true)?;
+        assert_eq!(entries_of(&capture(&b, &geometry)?), []);
+        for fill in b.plan(0, &[0, 1], true, true)?.fills.to_vec() {
+            b.land(0, &fill)?;
+        }
+        for fill in b.plan(1, &[3, 2], true, true)?.fills.to_vec() {
+            b.land(1, &fill)?;
+        }
+        // Recency, least recent first: layer 0's pair, then layer 1's.
+        let saved = capture(&b, &geometry)?;
+        let keys: Vec<i32> = saved.groups()[0]
+            .entries()
+            .iter()
+            .map(|entry| entry.key())
+            .collect();
+        assert_eq!(keys, [0, 1, 10, 11]);
+        assert_eq!(saved.total_entries(), 4);
+        assert_eq!(
+            (saved.store_bytes(), saved.n_expert(), saved.n_layer()),
+            (STORE_BYTES, 8, 2)
+        );
+
+        // Restoring into a fresh bank of the same shape gives the same capture back, uses
+        // included, once the records land.
+        let uses: Vec<(i32, u16)> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, &key)| (key, u16::try_from(100 + i).unwrap_or(u16::MAX)))
+            .collect();
+        let snapshot = one_group_snapshot(2, 4096, &uses);
+        let (mut restored, geometry) = bank_and_geometry(2, 4)?;
+        let plan = restored.plan_snapshot_restore(&geometry, STORE_BYTES, &snapshot)?;
+        let planned: Vec<(u32, u32, u32)> = plan.groups[0]
+            .iter()
+            .map(|restore| (restore.layer, restore.expert, restore.slot))
+            .collect();
+        assert_eq!(planned, [(0, 0, 0), (0, 1, 1), (1, 2, 2), (1, 3, 3)]);
+        assert_eq!(plan.changed_groups, &[]);
+        // Planned, not landed: nothing is resident yet.
+        assert_eq!(restored.resident_records(), 0);
+        assert_eq!(entries_of(&capture(&restored, &geometry)?), []);
+        for restore in &plan.groups[0] {
+            restored.land(
+                restore.layer,
+                &Fill {
+                    expert: restore.expert,
+                    slot: restore.slot,
+                },
+            )?;
+        }
+        assert_eq!(restored.resident_records(), 4);
+        assert_eq!(entries_of(&capture(&restored, &geometry)?), uses);
+        check_invariants(&restored);
+        Ok(())
+    }
+
+    #[test]
+    fn a_restore_into_a_smaller_bank_keeps_the_most_recent_entries() -> WideResult {
+        let (mut b, geometry) = bank_and_geometry(1, 5)?;
+        for expert in 0..5u32 {
+            let fills = b.plan(0, &[expert], true, true)?.fills.to_vec();
+            for fill in &fills {
+                b.land(0, fill)?;
+            }
+        }
+        let saved = capture(&b, &geometry)?;
+        assert_eq!(saved.total_entries(), 5);
+        // Three slots: the two least recent experts (0 and 1) are dropped.
+        let (mut small, geometry) = bank_and_geometry(1, 3)?;
+        let plan = small.plan_snapshot_restore(&geometry, STORE_BYTES, &saved)?;
+        assert_eq!(plan.groups[0].len(), 3);
+        for restore in &plan.groups[0] {
+            small.land(
+                restore.layer,
+                &Fill {
+                    expert: restore.expert,
+                    slot: restore.slot,
+                },
+            )?;
+        }
+        let keys: Vec<i32> = capture(&small, &geometry)?.groups()[0]
+            .entries()
+            .iter()
+            .map(|entry| entry.key())
+            .collect();
+        assert_eq!(keys, [2, 3, 4], "the most recent three survive");
+        check_invariants(&small);
+        Ok(())
+    }
+
+    #[test]
+    fn a_restore_into_a_larger_bank_fills_empty_slots_before_it_evicts() -> WideResult {
+        let (mut b, geometry) = bank_and_geometry(1, 3)?;
+        for expert in 0..3u32 {
+            let fills = b.plan(0, &[expert], true, true)?.fills.to_vec();
+            for fill in &fills {
+                b.land(0, fill)?;
+            }
+        }
+        let saved = capture(&b, &geometry)?;
+        let (mut wide, geometry) = bank_and_geometry(1, 5)?;
+        let plan = wide.plan_snapshot_restore(&geometry, STORE_BYTES, &saved)?;
+        for restore in &plan.groups[0] {
+            wide.land(
+                restore.layer,
+                &Fill {
+                    expert: restore.expert,
+                    slot: restore.slot,
+                },
+            )?;
+        }
+        // The first miss after a restore takes an empty slot: no restored expert is evicted.
+        let fills = wide.plan(0, &[3], true, true)?.fills.to_vec();
+        for fill in &fills {
+            wide.land(0, fill)?;
+        }
+        assert_eq!(wide.evictions(0), Some(0));
+        for expert in 0..4u32 {
+            assert!(
+                wide.resident_slot(0, expert)?.is_some(),
+                "expert {expert} is still resident"
+            );
+        }
+        check_invariants(&wide);
+        Ok(())
+    }
+
+    #[test]
+    fn a_restore_drops_repeated_entries_and_keeps_the_first() -> WideResult {
+        let snapshot = one_group_snapshot(
+            1,
+            4096,
+            &[
+                (0, 7),
+                (1, 9),
+                (0, 3), // a repeat of layer 0 expert 0: dropped, the first stays
+            ],
+        );
+        let (mut b, geometry) = bank_and_geometry(1, 4)?;
+        let plan = b.plan_snapshot_restore(&geometry, STORE_BYTES, &snapshot)?;
+        assert_eq!(plan.groups[0].len(), 2);
+        for restore in &plan.groups[0] {
+            b.land(
+                restore.layer,
+                &Fill {
+                    expert: restore.expert,
+                    slot: restore.slot,
+                },
+            )?;
+        }
+        let saved = capture(&b, &geometry)?;
+        let keys: Vec<i32> = saved.groups()[0]
+            .entries()
+            .iter()
+            .map(|entry| entry.key())
+            .collect();
+        assert_eq!(keys, [0, 1]);
+        // The first occurrence's uses won.
+        let uses: Vec<u16> = saved.groups()[0]
+            .entries()
+            .iter()
+            .map(|entry| entry.uses())
+            .collect();
+        assert_eq!(uses, [7, 9]);
+        check_invariants(&b);
+        Ok(())
+    }
+
+    #[test]
+    fn a_restore_refuses_a_mismatch_without_touching_the_bank() -> WideResult {
+        let (mut b, geometry) = bank_and_geometry(1, 3)?;
+        for expert in 0..3u32 {
+            let fills = b.plan(0, &[expert], true, true)?.fills.to_vec();
+            for fill in &fills {
+                b.land(0, fill)?;
+            }
+        }
+        let before = capture(&b, &geometry)?;
+
+        let mut refuses =
+            |snapshot: &BankSnapshot| b.plan_snapshot_restore(&geometry, STORE_BYTES, snapshot);
+        // A store of another size.
+        let other_store = BankSnapshot::new(
+            STORE_BYTES + 1,
+            before.n_expert(),
+            before.n_layer(),
+            before.groups().to_vec(),
+        );
+        assert_eq!(
+            refuses(&other_store),
+            Err(SnapshotRestoreError::StoreBytesMismatch {
+                saved: STORE_BYTES + 1,
+                live: STORE_BYTES
+            })
+        );
+        // Another count of experts, layers, or groups.
+        for (n_expert, n_layer, n_groups) in [(9, 1, 1), (8, 2, 1), (8, 1, 2)] {
+            let groups = (0..n_groups)
+                .map(|_| GroupSnapshot::new(1, 4096, Vec::new()))
+                .collect();
+            let other = BankSnapshot::new(STORE_BYTES, n_expert, n_layer, groups);
+            let err = refuses(&other).err().ok_or("a refusal was expected")?;
+            assert!(
+                matches!(
+                    err,
+                    SnapshotRestoreError::ExpertCountMismatch { .. }
+                        | SnapshotRestoreError::LayerCountMismatch { .. }
+                        | SnapshotRestoreError::GroupCountMismatch { .. }
+                ),
+                "{err}"
+            );
+        }
+        // A group whose records weigh another size.
+        let other_record = one_group_snapshot(1, 8192, &[(0, 1)]);
+        assert_eq!(
+            refuses(&other_record),
+            Err(SnapshotRestoreError::GroupRecordBytesMismatch {
+                group: 0,
+                saved: 8192,
+                live: 4096
+            })
+        );
+        // A geometry the bank was not built from: two groups where the bank has one.
+        let other_geometry = BankGeometry::plan(
+            4096 * 7,
+            4096,
+            Routing::new(2, 8, 2)?,
+            vec![
+                BankGroupLayout::new(vec![0], 4096, 4096)?,
+                BankGroupLayout::new(vec![1], 4096, 4096)?,
+            ],
+        )?;
+        assert_eq!(
+            b.plan_snapshot_restore(&other_geometry, STORE_BYTES, &before),
+            Err(SnapshotRestoreError::GeometryMismatch)
+        );
+        // Every refusal left the bank exactly as it was.
+        assert_eq!(capture(&b, &geometry)?, before);
+        check_invariants(&b);
         Ok(())
     }
 }

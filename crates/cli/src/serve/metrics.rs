@@ -32,8 +32,17 @@
 //! `400 invalid_request_error`; the `bench.py`
 //! query for `llamacpp:kv_cache_usage_ratio` comes back empty against the fork too, which
 //! emits no such metric.
+//!
+//! When the model was loaded with `--expert-store`, ten `fwe_expert_store_*` series follow
+//! the fork's: seven counters for what the bank did (lookups, hits, records and bytes read,
+//! evictions, snapshot-restored records, snapshot saves) and three gauges for its shape
+//! (slots, resident records, bytes), formatted as exact `u64` decimal integers so multi-GiB
+//! byte totals never round to six digits. Without the store, none of them render, and the
+//! output is byte-identical to a run without one.
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use crate::glm5_expert_store::ExpertStoreStats;
 
 /// A count/steps/time triple (`server_metrics::bucket`).
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -92,6 +101,10 @@ pub(super) struct MetricsState {
     n_accepted_per_pos: Vec<u64>,
     /// The open global prompt wall-time window (`t_prompt_start` + `n_prompt_queued`).
     prompt_window: Option<PromptWindow>,
+    /// What the model's expert store bank did so far, or `None` without `--expert-store`.
+    /// Replaced, never summed: the stats are the bank's own cumulative counts, and every
+    /// drain hands over the freshest view of them.
+    expert_store: Option<ExpertStoreStats>,
 }
 
 impl MetricsState {
@@ -152,6 +165,12 @@ impl MetricsState {
     /// `server-context.cpp:5414`).
     pub(super) fn record_prompt_cached(&mut self, cached: u64) {
         self.n_prompt_cached += cached;
+    }
+
+    /// Replaces the expert store's accounting with the freshest view of it (`None` without
+    /// `--expert-store`).
+    pub(super) fn set_expert_store(&mut self, expert_store: Option<ExpertStoreStats>) {
+        self.expert_store = expert_store;
     }
 
     /// Whether a prompt wall-time window is still open: a step with a trunk forward
@@ -256,6 +275,10 @@ impl MetricsState {
             }
             (None, Some(incoming)) => self.prompt_window = Some(incoming),
             (Some(_), None) | (None, None) => {}
+        }
+        // The bank's own counts are cumulative since it was opened: the freshest view wins.
+        if other.expert_store.is_some() {
+            self.expert_store = other.expert_store;
         }
     }
 
@@ -362,6 +385,72 @@ impl MetricsState {
             for (i, &n) in self.n_accepted_per_pos.iter().enumerate() {
                 out.push_str(&format!(
                     "llamacpp:spec_decode_num_accepted_tokens_per_pos_total{{position=\"{i}\"}} {n}\n"
+                ));
+            }
+        }
+        if let Some(es) = &self.expert_store {
+            let counters = [
+                (
+                    "fwe_expert_store_lookups_total",
+                    "Expert store: distinct experts selected across all bank lookups",
+                    es.lookups,
+                ),
+                (
+                    "fwe_expert_store_hits_total",
+                    "Expert store: selected experts whose records were resident in the bank",
+                    es.hits,
+                ),
+                (
+                    "fwe_expert_store_records_read_total",
+                    "Expert store: records read into the bank",
+                    es.records_read,
+                ),
+                (
+                    "fwe_expert_store_bytes_read_total",
+                    "Expert store: bytes read into the bank",
+                    es.bytes_read,
+                ),
+                (
+                    "fwe_expert_store_evictions_total",
+                    "Expert store: records whose slots the bank gave to other experts",
+                    es.evictions,
+                ),
+                (
+                    "fwe_expert_store_snapshot_restored_records_total",
+                    "Expert store: records restored from the cache snapshot at startup",
+                    es.snapshot_restored_records,
+                ),
+                (
+                    "fwe_expert_store_snapshot_saves_total",
+                    "Expert store: cache snapshots written",
+                    es.snapshot_saves,
+                ),
+            ];
+            for (name, desc, value) in counters {
+                out.push_str(&format!(
+                    "# HELP {name} {desc}\n# TYPE {name} counter\n{name} {value}\n"
+                ));
+            }
+            let gauges = [
+                (
+                    "fwe_expert_store_bank_slots",
+                    "Expert store: bank slots in total",
+                    es.slots.iter().map(|&slots| u64::from(slots)).sum::<u64>(),
+                ),
+                (
+                    "fwe_expert_store_bank_resident_records",
+                    "Expert store: bank slots currently holding a landed record",
+                    es.resident_records,
+                ),
+                (
+                    "fwe_expert_store_bank_bytes",
+                    "Expert store: bytes of bank records",
+                    es.bytes,
+                ),
+            ];
+            for (name, desc, value) in gauges {
+                out.push_str(&format!(
+                    "# HELP {name} {desc}\n# TYPE {name} gauge\n{name} {value}\n"
                 ));
             }
         }
@@ -701,6 +790,112 @@ mod tests {
             "a zero-token queue opens no window"
         );
         Ok(())
+    }
+
+    fn expert_store_stats() -> ExpertStoreStats {
+        ExpertStoreStats {
+            layers: 42,
+            slots: vec![233, 4, 10],
+            bytes: 81_788_928_017,
+            compared: 43,
+            runs: 9,
+            records_read: 120,
+            evictions: 7,
+            lookups: 1_000_003,
+            hits: 240,
+            bytes_read: 1_048_576,
+            resident_records: 100,
+            snapshot_restored_records: 88,
+            snapshot_saves: 2,
+        }
+    }
+
+    #[test]
+    fn without_an_expert_store_the_render_has_no_expert_series() {
+        let mut m = MetricsState::default();
+        m.init();
+        m.add_prompt_window(10, 500_000);
+        let text = m.render_and_reset_bucket(0, 0);
+        assert!(
+            !text.contains("fwe_expert_store"),
+            "no expert series without the store: {text}"
+        );
+    }
+
+    #[test]
+    fn with_an_expert_store_the_render_appends_the_ten_expert_series()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = MetricsState::default();
+        m.init();
+        m.set_expert_store(Some(expert_store_stats()));
+        let text = m.render_and_reset_bucket(0, 0);
+        let expected = concat!(
+            "# HELP fwe_expert_store_lookups_total Expert store: distinct experts selected across all bank lookups\n",
+            "# TYPE fwe_expert_store_lookups_total counter\n",
+            "fwe_expert_store_lookups_total 1000003\n",
+            "# HELP fwe_expert_store_hits_total Expert store: selected experts whose records were resident in the bank\n",
+            "# TYPE fwe_expert_store_hits_total counter\n",
+            "fwe_expert_store_hits_total 240\n",
+            "# HELP fwe_expert_store_records_read_total Expert store: records read into the bank\n",
+            "# TYPE fwe_expert_store_records_read_total counter\n",
+            "fwe_expert_store_records_read_total 120\n",
+            "# HELP fwe_expert_store_bytes_read_total Expert store: bytes read into the bank\n",
+            "# TYPE fwe_expert_store_bytes_read_total counter\n",
+            "fwe_expert_store_bytes_read_total 1048576\n",
+            "# HELP fwe_expert_store_evictions_total Expert store: records whose slots the bank gave to other experts\n",
+            "# TYPE fwe_expert_store_evictions_total counter\n",
+            "fwe_expert_store_evictions_total 7\n",
+            "# HELP fwe_expert_store_snapshot_restored_records_total Expert store: records restored from the cache snapshot at startup\n",
+            "# TYPE fwe_expert_store_snapshot_restored_records_total counter\n",
+            "fwe_expert_store_snapshot_restored_records_total 88\n",
+            "# HELP fwe_expert_store_snapshot_saves_total Expert store: cache snapshots written\n",
+            "# TYPE fwe_expert_store_snapshot_saves_total counter\n",
+            "fwe_expert_store_snapshot_saves_total 2\n",
+            "# HELP fwe_expert_store_bank_slots Expert store: bank slots in total\n",
+            "# TYPE fwe_expert_store_bank_slots gauge\n",
+            "fwe_expert_store_bank_slots 247\n",
+            "# HELP fwe_expert_store_bank_resident_records Expert store: bank slots currently holding a landed record\n",
+            "# TYPE fwe_expert_store_bank_resident_records gauge\n",
+            "fwe_expert_store_bank_resident_records 100\n",
+            "# HELP fwe_expert_store_bank_bytes Expert store: bytes of bank records\n",
+            "# TYPE fwe_expert_store_bank_bytes gauge\n",
+            "fwe_expert_store_bank_bytes 81788928017\n",
+        );
+        assert!(
+            text.contains(expected),
+            "the ten expert series follow the fork's:\n{text}"
+        );
+        // The fork's series still render first.
+        let fork_at = text
+            .find("llamacpp:prompt_tokens_total")
+            .ok_or("the fork's series are missing")?;
+        let expert_at = text
+            .find("fwe_expert_store_lookups_total")
+            .ok_or("the expert series are missing")?;
+        assert!(fork_at < expert_at, "the fork's series come first:\n{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn merge_replaces_the_expert_store_with_the_freshest_view() {
+        let mut base = MetricsState::default();
+        base.set_expert_store(Some(expert_store_stats()));
+        let mut delta = MetricsState::default();
+        delta.set_expert_store(None);
+        base.merge(delta);
+        assert!(base.expert_store.is_some(), "an empty delta keeps the view");
+
+        let mut newer = expert_store_stats();
+        newer.lookups = 2_000;
+        newer.snapshot_saves = 3;
+        let mut delta = MetricsState::default();
+        delta.set_expert_store(Some(newer));
+        base.merge(delta);
+        assert_eq!(base.expert_store.as_ref().map(|es| es.lookups), Some(2_000));
+        assert_eq!(
+            base.expert_store.as_ref().map(|es| es.snapshot_saves),
+            Some(3)
+        );
     }
 
     #[test]

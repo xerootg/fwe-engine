@@ -491,3 +491,174 @@ fn write_reference_inputs() -> TestResult {
     println!("{}", write_fixture(&dir)?.display());
     Ok(())
 }
+
+// --- K3SN bank snapshots ---
+
+use fwe_core::expert_bank::{BankSnapshot, GroupSnapshot, SnapshotEntry};
+use fwe_formats::expert_store::{
+    MAX_SNAPSHOT_BYTES, SNAPSHOT_HEADER_BYTES, SNAPSHOT_MAGIC, SNAPSHOT_VERSION, SnapshotError,
+    decode_snapshot, encode_snapshot, read_snapshot_file, write_snapshot_file,
+};
+
+/// Hand-assembles the reference fork's snapshot bytes for a bank of one group holding two
+/// residents, so a decode proves the field order byte for byte.
+fn reference_snapshot_bytes() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"K3SN");
+    bytes.extend_from_slice(&1_u32.to_le_bytes());
+    bytes.extend_from_slice(&0x1234_5678_9abc_def0_u64.to_le_bytes()); // store size
+    bytes.extend_from_slice(&288_u32.to_le_bytes()); // experts per layer
+    bytes.extend_from_slice(&46_u32.to_le_bytes()); // layers
+    bytes.extend_from_slice(&1_u32.to_le_bytes()); // groups
+    bytes.extend_from_slice(&39_u32.to_le_bytes()); // group layers
+    bytes.extend_from_slice(&8_060_928_u64.to_le_bytes()); // record size
+    bytes.extend_from_slice(&2_u32.to_le_bytes()); // entries
+    // (i32 key, u16 uses), recency order, least recent first.
+    let last_key: i32 = 46 * 288 - 1;
+    bytes.extend_from_slice(&(-5_i32).to_le_bytes());
+    bytes.extend_from_slice(&7_u16.to_le_bytes());
+    bytes.extend_from_slice(&last_key.to_le_bytes());
+    bytes.extend_from_slice(&65_535_u16.to_le_bytes());
+    bytes
+}
+
+#[test]
+fn a_reference_snapshot_decodes_and_reencodes_byte_for_byte() -> TestResult {
+    let raw = reference_snapshot_bytes();
+    let snapshot = decode_snapshot(&raw)?;
+    assert_eq!(snapshot.store_bytes(), 0x1234_5678_9abc_def0);
+    assert_eq!(snapshot.n_expert(), 288);
+    assert_eq!(snapshot.n_layer(), 46);
+    assert_eq!(snapshot.groups().len(), 1);
+    let group = &snapshot.groups()[0];
+    assert_eq!(group.n_layers(), 39);
+    assert_eq!(group.record_bytes(), 8_060_928);
+    let last_key: i32 = 46 * 288 - 1;
+    let entries: Vec<(i32, u16)> = group
+        .entries()
+        .iter()
+        .map(|entry| (entry.key(), entry.uses()))
+        .collect();
+    assert_eq!(entries, [(-5, 7), (last_key, 65_535)]);
+    assert_eq!(encode_snapshot(&snapshot)?, raw, "re-encodes identically");
+
+    // A captured snapshot encodes to exactly what its decode reads back.
+    let captured = BankSnapshot::new(
+        1 << 20,
+        8,
+        2,
+        vec![
+            GroupSnapshot::new(1, 4096, vec![SnapshotEntry::new(0, 3)]),
+            GroupSnapshot::new(1, 8192, vec![]),
+        ],
+    );
+    let round = decode_snapshot(&encode_snapshot(&captured)?)?;
+    assert_eq!(round, captured);
+    Ok(())
+}
+
+#[test]
+fn a_snapshot_round_trips_through_a_file_atomically() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("bank.k3sn");
+    let entries: Vec<SnapshotEntry> = (0..4)
+        .map(|i| Ok::<_, std::num::TryFromIntError>(SnapshotEntry::new(i, u16::try_from(i)?)))
+        .collect::<Result<_, _>>()?;
+    let snapshot = BankSnapshot::new(4096, 8, 1, vec![GroupSnapshot::new(1, 4096, entries)]);
+    let written = write_snapshot_file(&path, &snapshot)?;
+    assert_eq!(written, SNAPSHOT_HEADER_BYTES + 16 + 4 * 6);
+    let read = read_snapshot_file(&path)?;
+    assert_eq!(read, snapshot);
+    Ok(())
+}
+
+#[test]
+fn a_snapshot_refuses_what_it_cannot_decode() -> TestResult {
+    let good = reference_snapshot_bytes();
+    // Bad magic.
+    let mut bad = good.clone();
+    bad[0] = b'X';
+    assert!(matches!(
+        decode_snapshot(&bad),
+        Err(SnapshotError::BadMagic)
+    ));
+    // Versions 0 and 2 are refused.
+    for version in [0_u32, 2] {
+        let mut bad = good.clone();
+        bad[4..8].copy_from_slice(&version.to_le_bytes());
+        assert!(
+            matches!(
+                decode_snapshot(&bad),
+                Err(SnapshotError::UnsupportedVersion(v)) if v == version
+            ),
+            "version {version}"
+        );
+    }
+    // A header cut short, and a group header or an entry cut short.
+    for cut in [SNAPSHOT_HEADER_BYTES - 1, SNAPSHOT_HEADER_BYTES + 15] {
+        assert!(matches!(
+            decode_snapshot(&good[..cut]),
+            Err(SnapshotError::Truncated)
+        ));
+    }
+    let cut_entry = SNAPSHOT_HEADER_BYTES + 16 + 6;
+    assert!(matches!(
+        decode_snapshot(&good[..cut_entry]),
+        Err(SnapshotError::Truncated)
+    ));
+    // A crafted entry count far beyond the buffer fails the remaining-bytes check as Truncated.
+    let mut huge = good.clone();
+    huge[SNAPSHOT_HEADER_BYTES + 12..SNAPSHOT_HEADER_BYTES + 16]
+        .copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        decode_snapshot(&huge),
+        Err(SnapshotError::Truncated)
+    ));
+    // A crafted group count too.
+    let mut huge = good.clone();
+    huge[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        decode_snapshot(&huge),
+        Err(SnapshotError::Truncated)
+    ));
+    // A store packed onto a larger raw block partition keeps its logical index length as
+    // `total_bytes()` (the size written into a K3SN snapshot header) while `capacity_matches`
+    // accepts trailing partition space only when `allow_trailing_capacity` is set.
+    let ref_head_len = StoreLayout::head_len(REFERENCE_STORE)?;
+    let ref_total = u64::try_from(REFERENCE_STORE.len())?;
+    let block_layout = StoreLayout::from_head_for_capacity(
+        &REFERENCE_STORE[..ref_head_len],
+        ref_total + (1 << 20),
+        true,
+    )?;
+    assert_eq!(block_layout.total_bytes(), ref_total);
+    assert!(block_layout.capacity_matches(ref_total, false));
+    assert!(!block_layout.capacity_matches(ref_total + 4096, false));
+    assert!(!block_layout.capacity_matches(0, false));
+    assert!(block_layout.capacity_matches(ref_total, true));
+    assert!(block_layout.capacity_matches(ref_total + (1 << 20), true));
+    assert!(!block_layout.capacity_matches(ref_total - 4096, true));
+    // A trailing byte is refused.
+    let mut extra = good.clone();
+    extra.push(0);
+    assert!(matches!(
+        decode_snapshot(&extra),
+        Err(SnapshotError::TrailingBytes(1))
+    ));
+    // A file over the cap is refused before it is read.
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("too-big.k3sn");
+    std::fs::write(&path, vec![0_u8; usize::try_from(MAX_SNAPSHOT_BYTES)? + 1])?;
+    assert!(matches!(
+        read_snapshot_file(&path),
+        Err(SnapshotError::BoundedIo(_))
+    ));
+    // A missing file says so through the bounded-I/O error.
+    assert!(matches!(
+        read_snapshot_file(&dir.path().join("absent.k3sn")),
+        Err(SnapshotError::BoundedIo(_))
+    ));
+    assert_eq!(SNAPSHOT_MAGIC, *b"K3SN");
+    assert_eq!(SNAPSHOT_VERSION, 1);
+    Ok(())
+}

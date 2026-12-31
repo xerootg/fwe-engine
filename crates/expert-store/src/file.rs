@@ -130,6 +130,16 @@ impl StoreFile {
         self.mode
     }
 
+    /// Checks whether the open descriptor's current byte capacity still matches the validated
+    /// layout (exact byte equality for a regular file, or partition capacity at least
+    /// `layout().total_bytes()` for a raw block device).
+    pub fn capacity_still_matches(&self) -> Result<bool, Error> {
+        let (capacity_bytes, is_block_device) = store_file_capacity(&self.file)?;
+        Ok(self
+            .layout
+            .capacity_matches(capacity_bytes, is_block_device))
+    }
+
     /// Reads expert `expert`'s whole record (payload and padding) of MoE layer `layer` into
     /// `dst`, which must be exactly the record's size, and with direct I/O must start on a page
     /// boundary. The store has to hold the record, and the file has to hold all of it.

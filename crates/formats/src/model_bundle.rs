@@ -237,6 +237,41 @@ impl ModelBundleTensor {
     }
 }
 
+/// The expert store a bundle carries beside its weights: the packed store file and, when the
+/// bundle ships one, the bank snapshot a restarted engine warms up from. Both are bundle-
+/// relative blob paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelBundleExpertStore {
+    store_file: String,
+    snapshot_file: Option<String>,
+}
+
+impl ModelBundleExpertStore {
+    pub fn new(
+        store_file: impl Into<PathBuf>,
+        snapshot_file: Option<PathBuf>,
+    ) -> Result<Self, ModelBundleError> {
+        let store_file = validate_relative_blob_name(&store_file.into())?;
+        let snapshot_file = snapshot_file
+            .map(|path| validate_relative_blob_name(&path))
+            .transpose()?;
+        Ok(Self {
+            store_file,
+            snapshot_file,
+        })
+    }
+
+    #[must_use]
+    pub fn store_file(&self) -> &str {
+        &self.store_file
+    }
+
+    #[must_use]
+    pub fn snapshot_file(&self) -> Option<&str> {
+        self.snapshot_file.as_deref()
+    }
+}
+
 /// Validated manifest for a full runnable Qwen3.8 model bundle.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelBundleManifest {
@@ -244,6 +279,7 @@ pub struct ModelBundleManifest {
     model_config: ModelConfig,
     tokenizer_file: String,
     tensors: Vec<ModelBundleTensor>,
+    expert_store: Option<ModelBundleExpertStore>,
 }
 
 impl ModelBundleManifest {
@@ -296,7 +332,15 @@ impl ModelBundleManifest {
             model_config,
             tokenizer_file,
             tensors,
+            expert_store: None,
         })
+    }
+
+    /// Attaches the bundle's expert store entry.
+    #[must_use]
+    pub fn with_expert_store(mut self, expert_store: ModelBundleExpertStore) -> Self {
+        self.expert_store = Some(expert_store);
+        self
     }
 
     #[must_use]
@@ -317,6 +361,12 @@ impl ModelBundleManifest {
     #[must_use]
     pub fn tensors(&self) -> &[ModelBundleTensor] {
         &self.tensors
+    }
+
+    /// The bundle's expert store entry, or `None` when it ships none.
+    #[must_use]
+    pub const fn expert_store(&self) -> Option<&ModelBundleExpertStore> {
+        self.expert_store.as_ref()
     }
 
     /// Atomically writes `model_bundle.json` via sibling `.tmp` + `sync_all` + `rename`.
@@ -997,6 +1047,33 @@ struct ModelBundleManifestDto {
     model_config: ModelConfigDto,
     tokenizer_file: String,
     tensors: Vec<ModelBundleTensorDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expert_store: Option<ModelBundleExpertStoreDto>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelBundleExpertStoreDto {
+    store_file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_file: Option<String>,
+}
+
+impl From<&ModelBundleExpertStore> for ModelBundleExpertStoreDto {
+    fn from(expert_store: &ModelBundleExpertStore) -> Self {
+        Self {
+            store_file: expert_store.store_file.clone(),
+            snapshot_file: expert_store.snapshot_file.clone(),
+        }
+    }
+}
+
+impl TryFrom<ModelBundleExpertStoreDto> for ModelBundleExpertStore {
+    type Error = ModelBundleError;
+
+    fn try_from(dto: ModelBundleExpertStoreDto) -> Result<Self, ModelBundleError> {
+        Self::new(dto.store_file, dto.snapshot_file.map(PathBuf::from))
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1125,6 +1202,7 @@ impl ModelBundleManifestDto {
                     byte_len: t.byte_len,
                 })
                 .collect(),
+            expert_store: m.expert_store.as_ref().map(Into::into),
         }
     }
 
@@ -1147,7 +1225,13 @@ impl ModelBundleManifestDto {
                 t.byte_len,
             )?);
         }
-        ModelBundleManifest::new(self.model_id, cfg, self.tokenizer_file, tensors)
+        let mut manifest =
+            ModelBundleManifest::new(self.model_id, cfg, self.tokenizer_file, tensors)?;
+        if let Some(expert_store) = self.expert_store {
+            let expert_store = ModelBundleExpertStore::try_from(expert_store)?;
+            manifest = manifest.with_expert_store(expert_store);
+        }
+        Ok(manifest)
     }
 }
 
@@ -1240,6 +1324,9 @@ impl std::error::Error for ModelBundleError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fwe_core::config::{
+        AttentionSpec, ConfigError, LayerKind, LinearAttentionSpec, MtpSpec, RopeSpec,
+    };
 
     #[test]
     fn tensor_offsets_must_be_bundle_aligned() -> Result<(), ModelBundleError> {
@@ -1261,6 +1348,108 @@ mod tests {
                 offset: 4096,
                 ..
             }))
+        ));
+        Ok(())
+    }
+
+    fn mini_config() -> Result<ModelConfig, ConfigError> {
+        let attention = AttentionSpec::new(4, 2, 64, true)?;
+        let linear = LinearAttentionSpec::new(4, 2, 32, 4, 32)?;
+        let rope = RopeSpec::new(1_000_000.0, 16, 64, true, [3, 3, 2])?;
+        ModelConfig::new(
+            256,
+            512,
+            1024,
+            2048,
+            1e-6,
+            false,
+            2,
+            vec![
+                LayerKind::LinearAttention,
+                LayerKind::LinearAttention,
+                LayerKind::LinearAttention,
+                LayerKind::FullAttention,
+            ],
+            attention,
+            linear,
+            rope,
+            MtpSpec::new(1, false),
+        )
+    }
+
+    fn manifest() -> Result<ModelBundleManifest, ModelBundleError> {
+        let tensor = ModelBundleTensor::new(
+            "t",
+            ModelTensorStorage::F32,
+            vec![4],
+            DEFAULT_WEIGHTS_BLOB,
+            0,
+            16,
+        )?;
+        let config =
+            mini_config().map_err(|err| ModelBundleError::Bundle(BundleError::Config(err)))?;
+        ModelBundleManifest::new("model", config, "tokenizer.json", vec![tensor])
+    }
+
+    #[test]
+    fn the_expert_store_entry_round_trips_through_the_manifest_json()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("model_bundle.json");
+
+        // Without an entry: written and read back unchanged, and no field in the JSON.
+        let bare = manifest()?;
+        assert_eq!(bare.expert_store(), None);
+        bare.write_json(&path)?;
+        let json = std::fs::read_to_string(&path)?;
+        assert!(!json.contains("expert_store"), "{json}");
+        assert_eq!(ModelBundleManifest::read_json(&path)?, bare);
+
+        // With an entry: the store file and its snapshot survive the round trip.
+        let with = bare.clone().with_expert_store(ModelBundleExpertStore::new(
+            "experts.k3xs",
+            Some("bank.k3sn".into()),
+        )?);
+        assert_eq!(
+            with.expert_store().map(ModelBundleExpertStore::store_file),
+            Some("experts.k3xs")
+        );
+        assert_eq!(
+            with.expert_store()
+                .and_then(ModelBundleExpertStore::snapshot_file),
+            Some("bank.k3sn")
+        );
+        with.write_json(&path)?;
+        assert!(std::fs::read_to_string(&path)?.contains("expert_store"));
+        assert_eq!(ModelBundleManifest::read_json(&path)?, with);
+        Ok(())
+    }
+
+    #[test]
+    fn the_expert_store_entry_refuses_paths_outside_the_bundle()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(matches!(
+            ModelBundleExpertStore::new("../outside.k3xs", None),
+            Err(ModelBundleError::Bundle(BundleError::InvalidBlobPath(_)))
+        ));
+        assert!(matches!(
+            ModelBundleExpertStore::new("/abs.k3xs", None),
+            Err(ModelBundleError::Bundle(BundleError::InvalidBlobPath(_)))
+        ));
+        assert!(matches!(
+            ModelBundleExpertStore::new("store.k3xs", Some("../outside.k3sn".into())),
+            Err(ModelBundleError::Bundle(BundleError::InvalidBlobPath(_)))
+        ));
+        // A manifest read from JSON with such a path is refused too.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("model_bundle.json");
+        manifest()?.write_json(&path)?;
+        let mut dto: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        dto["expert_store"] = serde_json::json!({ "store_file": "../outside.k3xs" });
+        std::fs::write(&path, serde_json::to_vec(&dto)?)?;
+        assert!(matches!(
+            ModelBundleManifest::read_json(&path),
+            Err(ModelBundleError::Bundle(BundleError::InvalidBlobPath(_)))
         ));
         Ok(())
     }
