@@ -2213,9 +2213,9 @@ where
                 weight,
                 IN_DIM,
                 OUT_DIM,
-                MOE_N_SLOTS,
                 slot_stride,
                 MOE_TENSOR_OFFSET,
+                MOE_N_SLOTS,
             )
             .map_err(|e| e.to_string())?;
 
@@ -2239,9 +2239,15 @@ where
                 }
             }
 
-            let mut fmt_pool = Vec::new();
+            let shared_region = fwe_core::backend::SharedHostRegion::new(bank.clone())
+                .map_err(|e| e.to_string())?;
+            let p_bank = backend
+                .register_host(shared_region)
+                .map_err(|e| e.to_string())?;
             let fmt_res = (|| -> Result<(), String> {
-                let (_, p_bank) = alloc_bytes(backend, host_kind, &mut fmt_pool, &bank)?;
+                if !p_bank.is_read_only() {
+                    return Err("register_host must yield a read-only DevicePtr".to_owned());
+                }
                 let p_moe_base = p_bank
                     .slice(MOE_TENSOR_OFFSET, bank.len() - MOE_TENSOR_OFFSET)
                     .map_err(|e| e.to_string())?;
@@ -2420,9 +2426,9 @@ where
                 Ok(())
             })();
 
-            let fmt_free = free_pool(backend, fmt_pool);
+            let fmt_unreg = backend.unregister_host(p_bank).map_err(|e| e.to_string());
             fmt_res?;
-            fmt_free?;
+            fmt_unreg?;
         }
 
         Ok(())

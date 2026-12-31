@@ -4000,6 +4000,8 @@ mod device_tests {
             CUDA_PRELUDE,
             HostKind::Mapped,
         )?;
+        assert!(cuda.live.user_host_buffers.is_empty());
+        assert!(cuda.live.registered_regions.is_empty());
         Ok(())
     }
 
@@ -4023,6 +4025,8 @@ mod device_tests {
             CUDA_PRELUDE,
             HostKind::Mapped,
         )?;
+        assert!(cuda.live.user_host_buffers.is_empty());
+        assert!(cuda.live.registered_regions.is_empty());
         Ok(())
     }
 
@@ -4046,6 +4050,8 @@ mod device_tests {
             CUDA_PRELUDE,
             HostKind::Mapped,
         )?;
+        assert!(cuda.live.user_host_buffers.is_empty());
+        assert!(cuda.live.registered_regions.is_empty());
         Ok(())
     }
 
@@ -4069,6 +4075,8 @@ mod device_tests {
             CUDA_PRELUDE,
             HostKind::Mapped,
         )?;
+        assert!(cuda.live.user_host_buffers.is_empty());
+        assert!(cuda.live.registered_regions.is_empty());
         Ok(())
     }
 }
