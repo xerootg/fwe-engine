@@ -214,9 +214,9 @@ impl From<QuantError> for Glm5GgufError {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct MappedDot {
-    weight: DotWeight,
-    slice: MappedTensorSlice,
+pub(crate) struct MappedDot {
+    pub(crate) weight: DotWeight,
+    pub(crate) slice: MappedTensorSlice,
 }
 
 impl MappedDot {
@@ -240,7 +240,7 @@ impl MappedDot {
 }
 
 #[derive(Debug)]
-enum MappedMixer {
+pub(crate) enum MappedMixer {
     Kda {
         q: MappedDot,
         k: MappedDot,
@@ -279,7 +279,7 @@ enum MappedMixer {
 
 /// Where a MoE layer's routed experts come from.
 #[derive(Debug)]
-enum MoeExperts {
+pub(crate) enum MoeExperts {
     /// The GGUF's three expert tensors.
     Stacked {
         gate: MappedDot,
@@ -291,7 +291,7 @@ enum MoeExperts {
 }
 
 #[derive(Debug)]
-enum MappedFfn {
+pub(crate) enum MappedFfn {
     Dense {
         gate: MappedDot,
         up: MappedDot,
@@ -311,27 +311,27 @@ enum MappedFfn {
 }
 
 #[derive(Debug)]
-struct MappedTrunkLayer {
-    hc_attn_fn: MappedDot,
-    hc_attn: McHyperConnection,
-    attn_norm: Box<[f32]>,
-    mixer: MappedMixer,
-    hc_ffn_fn: MappedDot,
-    hc_ffn: McHyperConnection,
-    ffn_norm: Box<[f32]>,
-    ffn: MappedFfn,
+pub(crate) struct MappedTrunkLayer {
+    pub(crate) hc_attn_fn: MappedDot,
+    pub(crate) hc_attn: McHyperConnection,
+    pub(crate) attn_norm: Box<[f32]>,
+    pub(crate) mixer: MappedMixer,
+    pub(crate) hc_ffn_fn: MappedDot,
+    pub(crate) hc_ffn: McHyperConnection,
+    pub(crate) ffn_norm: Box<[f32]>,
+    pub(crate) ffn: MappedFfn,
 }
 
 #[derive(Debug)]
-struct Glm5WeightStore {
-    config: Glm5Config,
-    map: ShardedGgufMap,
+pub(crate) struct Glm5WeightStore {
+    pub(crate) config: Glm5Config,
+    pub(crate) map: ShardedGgufMap,
     embed_qtype: QuantType,
     embed_row_bytes: usize,
     embed_slice: MappedTensorSlice,
-    output_norm: Box<[f32]>,
-    lm_head: MappedDot,
-    layers: Vec<MappedTrunkLayer>,
+    pub(crate) output_norm: Box<[f32]>,
+    pub(crate) lm_head: MappedDot,
+    pub(crate) layers: Vec<MappedTrunkLayer>,
     f32_island_bytes: usize,
     loaded_tensors: Vec<LoadedGlm5Tensor>,
     /// Mapped byte ranges of every tensor belonging to each trunk layer, grouped so a streaming
@@ -1313,6 +1313,12 @@ impl Glm5GgufModel {
     pub const fn profile(&self) -> Glm5CpuProfile {
         self.exec.profile
     }
+
+    #[cfg(any(feature = "cuda", feature = "hip"))]
+    #[must_use]
+    pub(crate) const fn weight_store(&self) -> &Glm5WeightStore {
+        &self.store
+    }
 }
 
 impl Glm5WeightProvider for Glm5GgufModel {
@@ -1370,6 +1376,10 @@ impl Glm5WeightProvider for Glm5GgufModel {
 
     fn output_norm(&self) -> &[f32] {
         &self.store.output_norm
+    }
+
+    fn lm_head_matrix(&self) -> Option<DotMatrix<'_>> {
+        self.store.lm_head.matrix(&self.store.map).ok()
     }
 
     fn release_layer_weights(&mut self, layer: usize) -> Result<(), Glm5RunnerError> {

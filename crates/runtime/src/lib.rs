@@ -4,6 +4,8 @@
 
 pub mod arena;
 pub mod cache;
+pub mod glm5_gpu;
+pub mod glm5_ieee_ref;
 pub mod glm5_model;
 pub mod grammar;
 pub mod model;

@@ -119,6 +119,15 @@ pub const SHARED_KERNEL_UNITS: [KernelUnit; 8] = [
     GLM_MOE_TILE_UNIT,
 ];
 
+/// Ordered list of the five GLM-5.3-Flash `IeeeLane32` + `IeeeInt8Tile` device translation units.
+pub const GLM_KERNEL_UNITS: [KernelUnit; 5] = [
+    GLM_MMVQ_UNIT,
+    GLM_SMALL_UNIT,
+    GLM_KDA_UNIT,
+    GLM_MLA_INDEXER_UNIT,
+    GLM_MOE_TILE_UNIT,
+];
+
 /// Device contract probe unit: executes the exactness-relevant hardware behavior the
 /// `IeeeLane32` order is written against (unfused multiply-add, single-rounded explicit `fma`,
 /// IEEE subnormal preservation, the signed 4-byte dot, the 32-lane wave) and writes one 32-bit
@@ -149,6 +158,124 @@ pub const DEVICE_PROBE_INPUTS: [u32; 8] = [
     0xc07f_7f80,
     0xffff_ffef,
 ];
+
+/// Probe results read back from a CUDA or HIP device, verified against host-computed expectations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceProbeResults {
+    /// `a * b + c` double-rounded: contraction is off, so this must equal the unfused value.
+    pub raw_mad_unfused: u32,
+    /// `ieee_add(ieee_mul(a, b), c)`: the no-contract-attribute guard result.
+    pub guarded_mad: u32,
+    /// `fwe_fma_f32(a, b, c)`: single-rounded, the `2^-46` tail preserved.
+    pub explicit_fma: u32,
+    /// Half the minimum normal: `0x00400000` under IEEE, `0x00000000` under FTZ.
+    pub subnormal_half: u32,
+    /// The minimum subnormal times one: `0x00000001` under IEEE, `0x00000000` under FTZ.
+    pub subnormal_min: u32,
+    /// Minimum subnormal plus itself: `0x00000002` under IEEE, `0x00000000` under FTZ.
+    pub subnormal_sum: u32,
+    /// Signed 4-byte dot edge case, `28273` when `dp4a`/`sudot4` behaves.
+    pub sudot4_edge: u32,
+    /// Active lanes reported under the fixed 32-thread launch.
+    pub wave_lanes: u32,
+}
+
+/// Verifies a 32-byte readback of [`DEVICE_PROBE_UNIT`] outputs against the same expressions
+/// computed on the host in strict IEEE-754 binary32 semantics.
+pub fn verify_device_probe_readback(
+    readback: &[u8],
+) -> Result<DeviceProbeResults, fwe_core::backend::BackendError> {
+    if readback.len() != 32 {
+        return Err(fwe_core::backend::BackendError::InvalidCapability(
+            "device probe readback must be exactly 32 bytes of little-endian words",
+        ));
+    }
+    let words: [u32; 8] = readback
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| {
+            fwe_core::backend::BackendError::InvalidCapability(
+                "device probe readback must be exactly 32 bytes of little-endian words",
+            )
+        })?;
+    let results = DeviceProbeResults {
+        raw_mad_unfused: words[0],
+        guarded_mad: words[1],
+        explicit_fma: words[2],
+        subnormal_half: words[3],
+        subnormal_min: words[4],
+        subnormal_sum: words[5],
+        sudot4_edge: words[6],
+        wave_lanes: words[7],
+    };
+    let (a, b, c) = (
+        f32::from_bits(DEVICE_PROBE_INPUTS[0]),
+        f32::from_bits(DEVICE_PROBE_INPUTS[1]),
+        f32::from_bits(DEVICE_PROBE_INPUTS[2]),
+    );
+    let sub_in = f32::from_bits(DEVICE_PROBE_INPUTS[3]);
+    let min_sub = f32::from_bits(DEVICE_PROBE_INPUTS[4]);
+    let unfused = (a * b + c).to_bits();
+    let dot = DEVICE_PROBE_INPUTS[5]
+        .to_le_bytes()
+        .into_iter()
+        .zip(DEVICE_PROBE_INPUTS[6].to_le_bytes())
+        .map(|(x, y)| i32::from(x as i8) * i32::from(y as i8))
+        .sum::<i32>()
+        + (DEVICE_PROBE_INPUTS[7] as i32);
+    let probes = [
+        (
+            "raw multiply-add (contraction must be off)",
+            results.raw_mad_unfused,
+            unfused,
+        ),
+        (
+            "guarded ieee multiply-add (must stay unfused)",
+            results.guarded_mad,
+            unfused,
+        ),
+        (
+            "explicit fma (must be single-rounded)",
+            results.explicit_fma,
+            a.mul_add(b, c).to_bits(),
+        ),
+        (
+            "subnormal times one half (IEEE, not FTZ)",
+            results.subnormal_half,
+            (sub_in * 0.5).to_bits(),
+        ),
+        (
+            "minimum subnormal times one (IEEE, not FTZ)",
+            results.subnormal_min,
+            (min_sub * 1.0).to_bits(),
+        ),
+        (
+            "minimum subnormal addition (IEEE, not FTZ)",
+            results.subnormal_sum,
+            (min_sub + min_sub).to_bits(),
+        ),
+        (
+            "signed 4-byte dot edge case (sudot4)",
+            results.sudot4_edge,
+            dot as u32,
+        ),
+        ("wave lane count", results.wave_lanes, REQUIRED_WARP_LANES),
+    ];
+    for (probe, got, expected) in probes {
+        if got != expected {
+            return Err(fwe_core::backend::BackendError::ProbeMismatch {
+                probe,
+                expected,
+                got,
+            });
+        }
+    }
+    Ok(results)
+}
 
 /// Every `extern "C" __global__` entry point exported across [`SHARED_KERNEL_UNITS`].
 pub const SHARED_ENTRY_POINTS: [&CStr; 79] = [

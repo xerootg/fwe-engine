@@ -96,6 +96,9 @@ pub struct HipRuntimeApi {
         unsafe extern "C" fn(*mut c_void, *const c_void, usize, HipStream) -> HipError,
     pub hip_memcpy_d_to_h_async:
         unsafe extern "C" fn(*mut c_void, *mut c_void, usize, HipStream) -> HipError,
+    pub hip_memcpy_d_to_d_async:
+        unsafe extern "C" fn(*mut c_void, *mut c_void, usize, HipStream) -> HipError,
+    pub hip_memset_async: unsafe extern "C" fn(*mut c_void, c_int, usize, HipStream) -> HipError,
     pub hip_stream_create_with_flags: unsafe extern "C" fn(*mut HipStream, c_uint) -> HipError,
     pub hip_stream_destroy: unsafe extern "C" fn(HipStream) -> HipError,
     pub hip_stream_synchronize: unsafe extern "C" fn(HipStream) -> HipError,
@@ -274,6 +277,8 @@ impl HipRuntimeApi {
                 hip_host_unregister: load_sym(raw_handle, c"hipHostUnregister")?,
                 hip_memcpy_h_to_d_async: load_sym(raw_handle, c"hipMemcpyHtoDAsync")?,
                 hip_memcpy_d_to_h_async: load_sym(raw_handle, c"hipMemcpyDtoHAsync")?,
+                hip_memcpy_d_to_d_async: load_sym(raw_handle, c"hipMemcpyDtoDAsync")?,
+                hip_memset_async: load_sym(raw_handle, c"hipMemsetAsync")?,
                 hip_stream_create_with_flags: load_sym(raw_handle, c"hipStreamCreateWithFlags")?,
                 hip_stream_destroy: load_sym(raw_handle, c"hipStreamDestroy")?,
                 hip_stream_synchronize: load_sym(raw_handle, c"hipStreamSynchronize")?,

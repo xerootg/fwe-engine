@@ -27,15 +27,17 @@ use std::sync::Arc;
 #[cfg(all(feature = "hip", target_os = "linux"))]
 use std::time::Instant;
 
+use fwe_backend_gpu_kernels::HIP_PRELUDE;
 #[cfg(all(feature = "hip", target_os = "linux"))]
-use fwe_backend_gpu_kernels::{DEVICE_PROBE_ENTRY_POINTS, DEVICE_PROBE_UNIT, HIP_PRELUDE};
+use fwe_backend_gpu_kernels::{DEVICE_PROBE_ENTRY_POINTS, DEVICE_PROBE_UNIT};
+#[cfg(all(feature = "hip", target_os = "linux"))]
+use fwe_core::backend::CompileOptions;
 use fwe_core::backend::{
-    BackendError, CompiledModule, DeviceAllocator, DeviceCapabilities, DevicePtr, DigestHook,
-    FnHandle, HostBuffer, HostKind, KernelArg, KernelUnit, Launch, MemoryTopology, ModuleHandle,
-    SharedHostRegion, StreamHandle,
+    BackendError, CompiledModule, DeviceAllocator, DeviceCapabilities, DeviceCodeCompiler,
+    DevicePtr, DeviceTarget, DeviceTransfer, DigestHook, FnHandle, GpuDeviceBackend, HostBuffer,
+    HostKind, KernelArg, KernelUnit, Launch, MemoryTopology, ModuleHandle, SharedHostRegion,
+    StreamHandle,
 };
-#[cfg(all(feature = "hip", target_os = "linux"))]
-use fwe_core::backend::{CompileOptions, DeviceCodeCompiler, DeviceTarget};
 #[cfg(all(feature = "hip", target_os = "linux"))]
 use fwe_core::digest::{FORK_FNV_BASIS, fork_fnv1a64_bytes};
 use fwe_core::ggml_quant::QuantType;
@@ -47,9 +49,7 @@ pub const REFERENCE_ORDER: ReferenceOrder = ReferenceOrder::IeeeLane32;
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
 use crate::code_object::{HipParamSpec, pack_hip_kernel_args, parse_code_object_kernels};
-#[cfg(all(feature = "hip", target_os = "linux"))]
-use crate::hiprtc::HiprtcCompiler;
-use crate::hiprtc::{DEFAULT_HIP_SHARED_BYTES, GfxArch, HipTarget};
+use crate::hiprtc::{DEFAULT_HIP_SHARED_BYTES, GfxArch, HipTarget, HiprtcCompiler};
 pub use crate::memory_plan::{DEFAULT_WEIGHT_ARENA_ALIGN, HipMemoryPlan};
 #[cfg(all(feature = "hip", target_os = "linux"))]
 use crate::memory_plan::{
@@ -1408,6 +1408,186 @@ impl DigestHook for HipBackend {
         #[cfg(not(all(feature = "hip", target_os = "linux")))]
         {
             let _ = (ptr, bytes);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `hip` feature",
+            ))
+        }
+    }
+}
+
+impl DeviceTransfer for HipBackend {
+    fn copy_host_to_device(&mut self, dst: DevicePtr, src: &[u8]) -> Result<(), BackendError> {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        {
+            if dst.is_read_only() {
+                return Err(BackendError::InvalidCapability(
+                    "HIP copy_host_to_device refuses read-only DevicePtr",
+                ));
+            }
+            if src.len() > dst.byte_len() {
+                return Err(BackendError::BufferBoundsExceeded {
+                    buffer_len: dst.byte_len(),
+                    offset: 0,
+                    len: src.len(),
+                });
+            }
+            self.validate_live_device_range(dst)?;
+            // SAFETY: `dst` was validated as live and writable in `self`, and `src.len() <= dst.byte_len()`.
+            unsafe { self.live.ctx.write_bytes(dst.raw(), src, &self.live.stream) }
+        }
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        {
+            let _ = (dst, src);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `hip` feature",
+            ))
+        }
+    }
+
+    fn copy_device_to_host(&self, src: DevicePtr, dst: &mut [u8]) -> Result<(), BackendError> {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        {
+            HipBackend::copy_device_to_host(self, src, dst)
+        }
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        {
+            let _ = (src, dst);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `hip` feature",
+            ))
+        }
+    }
+
+    fn copy_device_to_device(
+        &mut self,
+        dst: DevicePtr,
+        src: DevicePtr,
+        bytes: usize,
+        stream: StreamHandle,
+    ) -> Result<(), BackendError> {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        {
+            if stream != StreamHandle::DEFAULT {
+                return Err(BackendError::InvalidCapability("unknown HIP StreamHandle"));
+            }
+            if dst.is_read_only() {
+                return Err(BackendError::InvalidCapability(
+                    "HIP copy_device_to_device refuses read-only destination DevicePtr",
+                ));
+            }
+            if bytes > dst.byte_len() {
+                return Err(BackendError::BufferBoundsExceeded {
+                    buffer_len: dst.byte_len(),
+                    offset: 0,
+                    len: bytes,
+                });
+            }
+            if bytes > src.byte_len() {
+                return Err(BackendError::BufferBoundsExceeded {
+                    buffer_len: src.byte_len(),
+                    offset: 0,
+                    len: bytes,
+                });
+            }
+            let bytes_u64 = u64::try_from(bytes)
+                .map_err(|_| BackendError::InvalidCapability("HIP D2D copy length overflow"))?;
+            let src_end =
+                src.raw()
+                    .checked_add(bytes_u64)
+                    .ok_or(BackendError::InvalidCapability(
+                        "HIP D2D src range overflow",
+                    ))?;
+            let dst_end =
+                dst.raw()
+                    .checked_add(bytes_u64)
+                    .ok_or(BackendError::InvalidCapability(
+                        "HIP D2D dst range overflow",
+                    ))?;
+            if bytes > 0 && src.raw() < dst_end && dst.raw() < src_end {
+                return Err(BackendError::InvalidCapability(
+                    "HIP copy_device_to_device refuses overlapping ranges",
+                ));
+            }
+            self.validate_live_device_range(src)?;
+            self.validate_live_device_range(dst)?;
+            // SAFETY: both ranges are validated as live and non-overlapping, and `dst` is writable.
+            unsafe {
+                self.live
+                    .ctx
+                    .copy_d2d_async(dst.raw(), src.raw(), bytes, &self.live.stream)
+            }
+        }
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        {
+            let _ = (dst, src, bytes, stream);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `hip` feature",
+            ))
+        }
+    }
+
+    fn zero_device(&mut self, dst: DevicePtr, stream: StreamHandle) -> Result<(), BackendError> {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        {
+            if stream != StreamHandle::DEFAULT {
+                return Err(BackendError::InvalidCapability("unknown HIP StreamHandle"));
+            }
+            if dst.is_read_only() {
+                return Err(BackendError::InvalidCapability(
+                    "HIP zero_device refuses read-only DevicePtr",
+                ));
+            }
+            self.validate_live_device_range(dst)?;
+            // SAFETY: `dst` was validated as live and writable in `self`.
+            unsafe {
+                self.live
+                    .ctx
+                    .zero_bytes_async(dst.raw(), dst.byte_len(), &self.live.stream)
+            }
+        }
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        {
+            let _ = (dst, stream);
+            Err(BackendError::HardwareUnavailable(
+                "compiled without `hip` feature",
+            ))
+        }
+    }
+}
+
+impl GpuDeviceBackend for HipBackend {
+    fn target(&self) -> &dyn DeviceTarget {
+        self.profile.target()
+    }
+
+    fn capabilities(&self) -> &DeviceCapabilities {
+        self.profile.capabilities()
+    }
+
+    fn compiler(&self) -> &dyn DeviceCodeCompiler {
+        static COMPILER: HiprtcCompiler = HiprtcCompiler::new();
+        &COMPILER
+    }
+
+    fn kernel_prelude(&self) -> &'static str {
+        HIP_PRELUDE
+    }
+
+    fn upload_readonly_weight(&mut self, bytes: &[u8]) -> Result<DevicePtr, BackendError> {
+        #[cfg(all(feature = "hip", target_os = "linux"))]
+        {
+            if self.live.weight_arena.is_some() {
+                return self.alloc_weight_slice(bytes);
+            }
+            let ptr = self.alloc_device(bytes.len())?;
+            if let Err(err) = self.copy_host_to_device(ptr, bytes) {
+                return Err(rollback_error_or(err, self.free_device(ptr)));
+            }
+            DevicePtr::new_read_only(ptr.raw(), ptr.byte_len())
+        }
+        #[cfg(not(all(feature = "hip", target_os = "linux")))]
+        {
+            let _ = bytes;
             Err(BackendError::HardwareUnavailable(
                 "compiled without `hip` feature",
             ))

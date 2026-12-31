@@ -1161,6 +1161,17 @@ impl IeeeDsaSlotCache {
         })
     }
 
+    /// Resets `slot_id` back to sequence length `0`, zeroing its open-pool rows and sequence cursor.
+    pub fn reset_slot(&mut self, slot_id: usize) -> Result<(), IeeeMlaIndexerError> {
+        let empty = IeeeDsaSlotSnapshot {
+            seq_len: 0,
+            latent_rows: Vec::new(),
+            open_rows: Vec::new(),
+            pooled_keys: Vec::new(),
+        };
+        self.restore_slot(slot_id, &empty)
+    }
+
     /// Restores `slot_id` from a snapshot captured at any `N mod 4` phase.
     pub fn restore_slot(
         &mut self,
@@ -1361,7 +1372,7 @@ mod tests {
         let idx_spec = IndexerSpec::new(16, 32, 4, 32, 1e-6)?;
         let max_tokens = 135usize; // > 4 * top_k (128) + 3
         let mut ieee_cache = IeeeDsaSlotCache::new(&mla_spec, &idx_spec, 1, max_tokens)?;
-        let mut cpu_idx_cache = KpoolIndexerCache::new(&idx_spec);
+        let mut cpu_idx_cache = KpoolIndexerCache::new(&idx_spec)?;
         let mut cpu_latent_cache = vec![0u16; max_tokens * mla_spec.latent()];
 
         let mut rng = SplitMix64::new(0xdead_beef_cafe_1234);

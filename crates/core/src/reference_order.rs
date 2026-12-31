@@ -36,6 +36,9 @@ pub const IEEE_LANE32_ORDER_ID: &str = "ieee-lane32@v1";
 /// Canonical wire identifier for [`ReferenceOrder::IeeeInt8Tile`].
 pub const IEEE_INT8_TILE_ORDER_ID: &str = "ieee-int8-tile@v1";
 
+/// Canonical wire identifier for [`ReferenceOrder::IeeeLane32Int8Tile`].
+pub const IEEE_LANE32_INT8_TILE_ORDER_ID: &str = "ieee-lane32+int8-tile@v1";
+
 /// Row-reduction warp geometry within the CUDA `mmvq` / `mmq` kernel family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RowOrder {
@@ -77,11 +80,14 @@ pub enum ReferenceOrder {
     /// with fixed sequential left-to-right outer `f32` `fma` accumulation and subnormals
     /// preserved.
     IeeeInt8Tile,
+    /// Composite vendor-neutral IEEE-754 GPU serving order pairing [`Self::IeeeLane32`] decode
+    /// and narrow prefill (`n_cols <= 8`) with [`Self::IeeeInt8Tile`] wide prefill (`n_cols > 8`).
+    IeeeLane32Int8Tile,
 }
 
 impl ReferenceOrder {
     /// Complete list of defined reference orders.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::GgmlCpuNeon,
         Self::CudaMmvq {
             rows: RowOrder::FourWarp,
@@ -97,6 +103,7 @@ impl ReferenceOrder {
         },
         Self::IeeeLane32,
         Self::IeeeInt8Tile,
+        Self::IeeeLane32Int8Tile,
     ];
 
     /// Canonical wire and gold-header identifier (`<family>@<revision>`).
@@ -118,6 +125,7 @@ impl ReferenceOrder {
             } => CUDA_MMVQ_MMQ_ORDER_ID,
             Self::IeeeLane32 => IEEE_LANE32_ORDER_ID,
             Self::IeeeInt8Tile => IEEE_INT8_TILE_ORDER_ID,
+            Self::IeeeLane32Int8Tile => IEEE_LANE32_INT8_TILE_ORDER_ID,
         }
     }
 
@@ -215,6 +223,17 @@ mod tests {
         assert_eq!(
             IEEE_INT8_TILE_ORDER_ID,
             format!("ieee-int8-tile@{IEEE_INT8_TILE_SPEC_REV}")
+        );
+        assert_eq!(
+            IEEE_LANE32_INT8_TILE_ORDER_ID,
+            format!("ieee-lane32+int8-tile@{IEEE_LANE32_SPEC_REV}")
+        );
+        assert_eq!(
+            ReferenceOrder::IeeeLane32Int8Tile.require_same_order(IEEE_LANE32_ORDER_ID),
+            Err(OrderMismatchError::CrossOrderComparisonRefused {
+                expected: IEEE_LANE32_INT8_TILE_ORDER_ID,
+                actual: IEEE_LANE32_ORDER_ID.to_owned(),
+            })
         );
         assert_eq!(
             ReferenceOrder::IeeeInt8Tile.require_same_order(IEEE_LANE32_ORDER_ID),

@@ -15,6 +15,7 @@ use fwe_formats::gguf::ShardedGgufFile;
 use fwe_formats::model_bundle::{DEFAULT_BUNDLE_MANIFEST, ModelBundleReader};
 use fwe_formats::tokenizer::BpeTokenizer;
 use fwe_runtime::cache::LayerCache;
+use fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy;
 use fwe_runtime::glm5_model::{Glm5Runner, Glm5WeightProvider};
 use fwe_runtime::model::{Qwen35Runner, Qwen35Weights, argmax_token};
 use fwe_runtime::qwen4_model::{Qwen4Runner, Qwen4WeightProvider};
@@ -25,6 +26,9 @@ use fwe_runtime::stage_digest::{StageDigest, StageId};
 use crate::call_trace::CallTrace;
 use crate::gguf_model::{CudaStateConfig, FpgaSplitConfig, GgufCpuModel};
 use crate::glm5_expert_store::{CheckedExpertStore, ExpertStoreOptions, ExpertStoreStats};
+#[cfg(any(feature = "cuda", feature = "hip"))]
+use crate::glm5_gpu_model::OpenedGpuBackend;
+use crate::glm5_gpu_model::{GpuBackendChoice, open_glm5_gpu_backend};
 use crate::glm5_model::{Glm5GgufModel, Glm5TensorRole};
 use crate::qwen3next_model::Qwen3NextGgufModel;
 use crate::qwen4_model::Qwen4GgufModel;
@@ -43,7 +47,13 @@ pub(crate) type LoadedParts = (BpeTokenizer, Box<dyn EngineHandle>, ComputePlace
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ComputePlacement {
     SingleCpu,
+    /// Legacy Qwen3.8/Qwen4 CUDA fast-math (`cuda-mmvq-fourwarp-fastmath@028082ef8`).
     SingleCuda,
+    /// Vendor-neutral IEEE-754 GPU execution (`CUDA` or `HIP`) in `IeeeLane32`, with optional
+    /// `IeeeInt8Tile` wide prefill.
+    SingleGpuIeee {
+        int8_tile_prefill: bool,
+    },
     Split,
 }
 
@@ -486,9 +496,14 @@ pub(crate) trait EngineHandle {
         max_seq_len: usize,
     ) -> Result<(usize, u32), String>;
 
-    /// Whether this engine can capture sequence checkpoints (host-resident sequence state,
-    /// no accelerator-resident conversation).
+    /// Whether this engine can capture sequence checkpoints (host-resident or multi-slot
+    /// device-resident sequence state, no single-conversation accelerator lock).
     fn supports_checkpoints(&self) -> bool;
+
+    /// Whether this engine supports multi-slot concurrent conversations (`--parallel > 1`).
+    fn supports_multi_slot(&self) -> bool {
+        self.supports_checkpoints()
+    }
 
     /// Captures a sequence checkpoint of the bound conversation at its current trunk
     /// position, refusing while an uncommitted draft verification is armed.
@@ -1719,6 +1734,9 @@ pub(crate) struct ModelLoadArgs<'a> {
     pub(crate) max_seq_len: usize,
     pub(crate) kv_precision: KvPrecision,
     pub(crate) gpu_vram_bytes: u64,
+    pub(crate) gpu_backend: Option<GpuBackendChoice>,
+    pub(crate) glm_prefill_policy: Glm5GpuPrefillPolicy,
+    pub(crate) initial_slots: usize,
     pub(crate) cuda_state: Option<CudaStateConfig>,
     pub(crate) fpga_cfg: Option<&'a FpgaSplitConfig>,
     pub(crate) use_speculative: bool,
@@ -1743,6 +1761,9 @@ pub(crate) struct EngineLoadOptions<'a> {
     /// `None` takes the architecture's [`ModelLoader::default_kv_precision`].
     pub(crate) kv_precision: Option<KvPrecision>,
     pub(crate) gpu_vram_bytes: u64,
+    pub(crate) gpu_backend: Option<GpuBackendChoice>,
+    pub(crate) glm_prefill_policy: Glm5GpuPrefillPolicy,
+    pub(crate) initial_slots: usize,
     pub(crate) fpga_cfg: Option<&'a FpgaSplitConfig>,
     pub(crate) use_speculative: bool,
     pub(crate) accel_qsa: bool,
@@ -2158,42 +2179,109 @@ impl ModelLoader for Glm5Loader {
         if args.max_seq_len == 0 {
             return Err(fwe_runtime::cache::CacheError::ZeroMaxSeqLen.into());
         }
-        if args.gpu_vram_bytes > 0 {
-            return Err(
-                "GPU VRAM offload (`--gpu-vram-mib`) is not yet wired for architecture `glm5-next`"
-                    .into(),
-            );
-        }
         if args.fpga_cfg.is_some() {
             return Err(
                 "FPGA split offload (`--fpga-dev`) is not supported for architecture `glm5-next`"
                     .into(),
             );
         }
+        let effective_backend = match args.gpu_backend {
+            Some(choice) => choice,
+            None => {
+                if args.gpu_vram_bytes > 0 {
+                    GpuBackendChoice::Auto
+                } else {
+                    GpuBackendChoice::Cpu
+                }
+            }
+        };
         match checkpoint {
             ModelCheckpoint::Gguf(mut sharded) => {
                 let tokenizer = BpeTokenizer::from_sharded_gguf(&mut sharded)?;
-                let mut model = match args.expert_store {
-                    None => Glm5GgufModel::from_sharded_gguf(sharded, args.threads)?,
-                    Some(store) => Glm5GgufModel::from_sharded_gguf_with_expert_store(
-                        sharded,
-                        args.threads,
-                        store,
-                    )?,
-                };
-                if args.mmap_release_after_use {
-                    model.enable_mmap_release_after_use();
+                if effective_backend == GpuBackendChoice::Cpu {
+                    let mut model = match args.expert_store {
+                        None => Glm5GgufModel::from_sharded_gguf(sharded, args.threads)?,
+                        Some(store) => Glm5GgufModel::from_sharded_gguf_with_expert_store(
+                            sharded,
+                            args.threads,
+                            store,
+                        )?,
+                    };
+                    if args.mmap_release_after_use {
+                        model.enable_mmap_release_after_use();
+                    }
+                    let runner = Glm5Runner::new_boxed_with_allocator(
+                        model.config().clone(),
+                        args.max_seq_len,
+                        args.kv_precision,
+                        std::sync::Arc::clone(&args.allocator),
+                    )?;
+                    let engine = Engine::without_draft_head(model, runner, args.use_speculative)?;
+                    return Ok((tokenizer, Box::new(engine), ComputePlacement::SingleCpu));
                 }
-                let runner = Glm5Runner::new_boxed_with_allocator(
-                    model.config().clone(),
+
+                let host = match args.expert_store {
+                    None => Glm5GgufModel::from_sharded_gguf(sharded, 1)?,
+                    Some(store) => {
+                        Glm5GgufModel::from_sharded_gguf_with_expert_store(sharded, 1, store)?
+                    }
+                };
+                let cfg = host.config().clone();
+                let policy = args.glm_prefill_policy;
+                let initial_slots = args.initial_slots.max(1);
+                let placement = ComputePlacement::SingleGpuIeee {
+                    int8_tile_prefill: policy.uses_int8_tile_prefill(),
+                };
+                #[cfg(not(any(feature = "cuda", feature = "hip")))]
+                let _ = (&cfg, placement);
+                let opened = open_glm5_gpu_backend(
+                    effective_backend,
+                    &host,
+                    args.gpu_vram_bytes,
                     args.max_seq_len,
-                    args.kv_precision,
-                    std::sync::Arc::clone(&args.allocator),
+                    initial_slots,
                 )?;
-                let engine = Engine::without_draft_head(model, runner, args.use_speculative)?;
-                // This loader refuses GPU VRAM and FPGA split above, so the compute is
-                // the host CPU's alone.
-                Ok((tokenizer, Box::new(engine), ComputePlacement::SingleCpu))
+                match opened {
+                    #[cfg(feature = "cuda")]
+                    OpenedGpuBackend::Cuda(dev) => {
+                        let model = crate::glm5_gpu_model::Glm5GpuModel::from_host_model(
+                            host,
+                            *dev,
+                            "cuda",
+                            args.max_seq_len,
+                            initial_slots,
+                            args.gpu_vram_bytes,
+                            None,
+                            policy,
+                        )?;
+                        let runner =
+                            Glm5Runner::new_gpu_boxed(cfg, args.max_seq_len, args.kv_precision)?;
+                        let engine =
+                            Engine::without_draft_head(model, runner, args.use_speculative)?;
+                        Ok((tokenizer, Box::new(engine), placement))
+                    }
+                    #[cfg(feature = "hip")]
+                    OpenedGpuBackend::Hip {
+                        dev,
+                        weight_arena_bytes,
+                    } => {
+                        let model = crate::glm5_gpu_model::Glm5GpuModel::from_host_model(
+                            host,
+                            *dev,
+                            "hip",
+                            args.max_seq_len,
+                            initial_slots,
+                            args.gpu_vram_bytes,
+                            weight_arena_bytes,
+                            policy,
+                        )?;
+                        let runner =
+                            Glm5Runner::new_gpu_boxed(cfg, args.max_seq_len, args.kv_precision)?;
+                        let engine =
+                            Engine::without_draft_head(model, runner, args.use_speculative)?;
+                        Ok((tokenizer, Box::new(engine), placement))
+                    }
+                }
             }
             ModelCheckpoint::Bundle(_) => {
                 Err("model bundle loading is not supported for architecture `glm5-next`".into())
@@ -2337,6 +2425,9 @@ impl ModelLoaderRegistry {
             max_seq_len,
             kv_precision,
             gpu_vram_bytes,
+            gpu_backend,
+            glm_prefill_policy,
+            initial_slots,
             fpga_cfg,
             use_speculative,
             accel_qsa,
@@ -2347,6 +2438,28 @@ impl ModelLoaderRegistry {
         let allocator =
             allocator.unwrap_or_else(|| std::sync::Arc::new(fwe_core::elastic::EagerHeapAllocator));
         let loader = self.resolve(arch)?;
+        if gpu_backend == Some(GpuBackendChoice::Cpu) && gpu_vram_bytes > 0 {
+            return Err("`--gpu-backend cpu` cannot be combined with `--gpu-vram-mib > 0`".into());
+        }
+        if gpu_backend == Some(GpuBackendChoice::Hip) && loader.architecture() != "glm5-next" {
+            return Err(format!(
+                "`--gpu-backend hip` is currently supported for architecture `glm5-next`, not `{}`",
+                loader.architecture()
+            )
+            .into());
+        }
+        if matches!(
+            gpu_backend,
+            Some(GpuBackendChoice::Cuda | GpuBackendChoice::Auto)
+        ) && gpu_vram_bytes == 0
+            && loader.architecture() != "glm5-next"
+        {
+            return Err(format!(
+                "`--gpu-backend` on architecture `{}` requires `--gpu-vram-mib <MiB>` to set the CUDA VRAM budget",
+                loader.architecture()
+            )
+            .into());
+        }
         if mmap_release_after_use && !loader.supports_mmap_release_after_use() {
             return Err(format!(
                 "`--mmap-release-after-use` is not supported for architecture `{}`",
@@ -2386,6 +2499,9 @@ impl ModelLoaderRegistry {
             max_seq_len,
             kv_precision: resolved_kv,
             gpu_vram_bytes,
+            gpu_backend,
+            glm_prefill_policy,
+            initial_slots: initial_slots.max(1),
             cuda_state,
             fpga_cfg,
             use_speculative,
@@ -2876,6 +2992,9 @@ pub(crate) mod tests {
                 max_seq_len: 48,
                 kv_precision: Some(KvPrecision::F32),
                 gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
                 fpga_cfg: None,
                 use_speculative: false,
                 accel_qsa: true,
@@ -2892,6 +3011,9 @@ pub(crate) mod tests {
                 max_seq_len: 48,
                 kv_precision: Some(KvPrecision::F32),
                 gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
                 fpga_cfg: None,
                 use_speculative: true,
                 accel_qsa: true,
@@ -3031,6 +3153,9 @@ pub(crate) mod tests {
                 max_seq_len: 32,
                 kv_precision: Some(KvPrecision::F32),
                 gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
                 fpga_cfg: None,
                 use_speculative: false,
                 accel_qsa: true,
@@ -3318,6 +3443,9 @@ pub(crate) mod tests {
                         max_seq_len: 16,
                         kv_precision: None,
                         gpu_vram_bytes: 0,
+                        gpu_backend: None,
+                        glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                        initial_slots: 1,
                         fpga_cfg: None,
                         use_speculative: false,
                         accel_qsa: true,
@@ -3383,6 +3511,9 @@ pub(crate) mod tests {
                             max_seq_len: 16,
                             kv_precision: None,
                             gpu_vram_bytes: 0,
+                            gpu_backend: None,
+                            glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                            initial_slots: 1,
                             fpga_cfg: None,
                             use_speculative: false,
                             accel_qsa: true,
@@ -3425,6 +3556,9 @@ pub(crate) mod tests {
                 max_seq_len: 32,
                 kv_precision: None,
                 gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
                 fpga_cfg: None,
                 use_speculative: false,
                 accel_qsa: true,
@@ -3456,6 +3590,9 @@ pub(crate) mod tests {
                 max_seq_len: 32,
                 kv_precision: Some(KvPrecision::F32),
                 gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
                 fpga_cfg: None,
                 use_speculative: false,
                 accel_qsa: true,
@@ -3479,6 +3616,9 @@ pub(crate) mod tests {
                 max_seq_len: 32,
                 kv_precision: Some(KvPrecision::F32),
                 gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
                 fpga_cfg: None,
                 use_speculative: false,
                 accel_qsa: true,
@@ -3505,6 +3645,9 @@ pub(crate) mod tests {
                 max_seq_len: 32,
                 kv_precision: None,
                 gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
                 fpga_cfg: None,
                 use_speculative: false,
                 accel_qsa: true,
@@ -3527,6 +3670,9 @@ pub(crate) mod tests {
                 max_seq_len: 32,
                 kv_precision: None,
                 gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
                 fpga_cfg: None,
                 use_speculative: false,
                 accel_qsa: true,
@@ -3559,6 +3705,9 @@ pub(crate) mod tests {
                     max_seq_len: 32,
                     kv_precision: Some(KvPrecision::F32),
                     gpu_vram_bytes: 0,
+                    gpu_backend: None,
+                    glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                    initial_slots: 1,
                     fpga_cfg: None,
                     use_speculative: false,
                     accel_qsa: true,
@@ -3601,6 +3750,9 @@ pub(crate) mod tests {
                 max_seq_len: 32,
                 kv_precision: Some(KvPrecision::F32),
                 gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
                 fpga_cfg: None,
                 use_speculative: false,
                 accel_qsa: true,
@@ -3642,6 +3794,9 @@ pub(crate) mod tests {
                     max_seq_len: 32,
                     kv_precision: Some(KvPrecision::F32),
                     gpu_vram_bytes: 0,
+                    gpu_backend: None,
+                    glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                    initial_slots: 1,
                     fpga_cfg: None,
                     use_speculative: false,
                     accel_qsa: true,
@@ -3682,6 +3837,9 @@ pub(crate) mod tests {
             max_seq_len: 16,
             kv_precision: KvPrecision::F32,
             gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
             cuda_state: None,
             fpga_cfg: None,
             use_speculative: false,
@@ -3749,6 +3907,9 @@ pub(crate) mod tests {
                 max_seq_len: 16,
                 kv_precision: None,
                 gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
                 fpga_cfg: None,
                 use_speculative: false,
                 accel_qsa: true,
