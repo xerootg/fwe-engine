@@ -14,6 +14,10 @@ pub const PINNED_GGML_FORK_REV: &str = "028082ef8";
 /// Specification revision tag of [`ReferenceOrder::IeeeLane32`] (`crates/core/src/ieee_lane32.rs`).
 pub const IEEE_LANE32_SPEC_REV: &str = "v1";
 
+/// Specification revision tag of [`ReferenceOrder::IeeeInt8Tile`]
+/// (`crates/core/src/ieee_int8_tile.rs`).
+pub const IEEE_INT8_TILE_SPEC_REV: &str = "v1";
+
 /// Canonical wire identifier for [`ReferenceOrder::GgmlCpuNeon`].
 pub const GGML_CPU_NEON_ORDER_ID: &str = "ggml-cpu-neon@028082ef8";
 
@@ -28,6 +32,9 @@ pub const CUDA_MMVQ_MMQ_ORDER_ID: &str = "cuda-mmvq-mmq-fastmath@028082ef8";
 
 /// Canonical wire identifier for [`ReferenceOrder::IeeeLane32`].
 pub const IEEE_LANE32_ORDER_ID: &str = "ieee-lane32@v1";
+
+/// Canonical wire identifier for [`ReferenceOrder::IeeeInt8Tile`].
+pub const IEEE_INT8_TILE_ORDER_ID: &str = "ieee-int8-tile@v1";
 
 /// Row-reduction warp geometry within the CUDA `mmvq` / `mmq` kernel family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,11 +71,17 @@ pub enum ReferenceOrder {
     /// source-defined `exp` polynomial and Newton reciprocal sequence (no division or hardware
     /// special functions in device kernels), and an explicit 32-lane xor butterfly tree.
     IeeeLane32,
+    /// Vendor-neutral IEEE-754 binary32 integer matrix-core prefill order
+    /// ([`crate::ieee_int8_tile`]): `Q8_1` activations multiplied against losslessly unpacked `i8`
+    /// quantized weights via exact `INT8 x INT8 -> INT32` matrix cores (`16x16x32` / `16x16x16`)
+    /// with fixed sequential left-to-right outer `f32` `fma` accumulation and subnormals
+    /// preserved.
+    IeeeInt8Tile,
 }
 
 impl ReferenceOrder {
     /// Complete list of defined reference orders.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::GgmlCpuNeon,
         Self::CudaMmvq {
             rows: RowOrder::FourWarp,
@@ -83,6 +96,7 @@ impl ReferenceOrder {
             float: CudaFloatProfile::CudaFastMath,
         },
         Self::IeeeLane32,
+        Self::IeeeInt8Tile,
     ];
 
     /// Canonical wire and gold-header identifier (`<family>@<revision>`).
@@ -103,6 +117,7 @@ impl ReferenceOrder {
                 float: CudaFloatProfile::CudaFastMath,
             } => CUDA_MMVQ_MMQ_ORDER_ID,
             Self::IeeeLane32 => IEEE_LANE32_ORDER_ID,
+            Self::IeeeInt8Tile => IEEE_INT8_TILE_ORDER_ID,
         }
     }
 
@@ -196,6 +211,17 @@ mod tests {
         assert_eq!(
             IEEE_LANE32_ORDER_ID,
             format!("ieee-lane32@{IEEE_LANE32_SPEC_REV}")
+        );
+        assert_eq!(
+            IEEE_INT8_TILE_ORDER_ID,
+            format!("ieee-int8-tile@{IEEE_INT8_TILE_SPEC_REV}")
+        );
+        assert_eq!(
+            ReferenceOrder::IeeeInt8Tile.require_same_order(IEEE_LANE32_ORDER_ID),
+            Err(OrderMismatchError::CrossOrderComparisonRefused {
+                expected: IEEE_INT8_TILE_ORDER_ID,
+                actual: IEEE_LANE32_ORDER_ID.to_owned(),
+            })
         );
         assert_eq!(
             ReferenceOrder::IeeeLane32.require_same_order(GGML_CPU_NEON_ORDER_ID),

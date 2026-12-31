@@ -569,7 +569,7 @@ mod tests {
 
     #[test]
     fn cuda_target_and_kernel_bundle_implement_core_contracts() -> TestResult {
-        use fwe_backend_gpu_kernels::CUDA_PRELUDE;
+        use fwe_backend_gpu_kernels::{CUDA_PRELUDE, SHARED_ENTRY_POINTS, SHARED_KERNEL_UNITS};
         assert_eq!(
             ComputeArch::parse_target("compute_90")?,
             ComputeArch::new(9, 0)?
@@ -586,9 +586,9 @@ mod tests {
         assert!(CudaTarget::new(ComputeArch::new(8, 6)?, 32, 0, false).is_err());
 
         let bundle = CudaKernelBundle;
-        assert_eq!(bundle.units().len(), 4);
+        assert_eq!(bundle.units().len(), SHARED_KERNEL_UNITS.len());
         let entries = bundle.entry_points();
-        assert_eq!(entries.len(), 34);
+        assert_eq!(entries.len(), SHARED_ENTRY_POINTS.len());
         for (i, &sym) in entries.iter().enumerate() {
             assert!(!sym.to_bytes().is_empty());
             assert!(

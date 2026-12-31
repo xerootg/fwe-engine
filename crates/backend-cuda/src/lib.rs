@@ -3979,4 +3979,104 @@ mod device_tests {
         cuda.free_host(x_host)?;
         Ok(())
     }
+
+    #[test]
+    fn glm_small_device_kernels_match_ieee_glm5_ops_bit_for_bit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = DEVICE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cuda = CudaBackend::initialize_with_limits(
+            0,
+            TEST_VRAM_BUDGET_BYTES,
+            TEST_MAX_STAGING_DIM,
+            TEST_MAX_STAGING_DIM,
+        )?;
+        let target_id = cuda.target().id().to_owned();
+        fwe_backend_gpu_kernels::device_suite::verify_glm_small_device_kernels(
+            &mut cuda,
+            &NvrtcCompiler,
+            &target_id,
+            CUDA_PRELUDE,
+            HostKind::Mapped,
+        )?;
+        assert!(cuda.live.user_host_buffers.is_empty());
+        assert!(cuda.live.registered_regions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn glm_kda_device_kernels_match_ieee_kda_bit_for_bit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let _lock = DEVICE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cuda = CudaBackend::initialize_with_limits(
+            0,
+            TEST_VRAM_BUDGET_BYTES,
+            TEST_MAX_STAGING_DIM,
+            TEST_MAX_STAGING_DIM,
+        )?;
+        let target_id = cuda.target().id().to_owned();
+        fwe_backend_gpu_kernels::device_suite::verify_glm_kda_device_kernels(
+            &mut cuda,
+            &NvrtcCompiler,
+            &target_id,
+            CUDA_PRELUDE,
+            HostKind::Mapped,
+        )?;
+        assert!(cuda.live.user_host_buffers.is_empty());
+        assert!(cuda.live.registered_regions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn glm_mla_indexer_device_kernels_match_ieee_mla_indexer_bit_for_bit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = DEVICE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cuda = CudaBackend::initialize_with_limits(
+            0,
+            TEST_VRAM_BUDGET_BYTES,
+            TEST_MAX_STAGING_DIM,
+            TEST_MAX_STAGING_DIM,
+        )?;
+        let target_id = cuda.target().id().to_owned();
+        fwe_backend_gpu_kernels::device_suite::verify_glm_mla_indexer_device_kernels(
+            &mut cuda,
+            &NvrtcCompiler,
+            &target_id,
+            CUDA_PRELUDE,
+            HostKind::Mapped,
+        )?;
+        assert!(cuda.live.user_host_buffers.is_empty());
+        assert!(cuda.live.registered_regions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn glm_moe_and_int8_tile_device_kernels_match_ieee_int8_tile_bit_for_bit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = DEVICE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cuda = CudaBackend::initialize_with_limits(
+            0,
+            TEST_VRAM_BUDGET_BYTES,
+            TEST_MAX_STAGING_DIM,
+            TEST_MAX_STAGING_DIM,
+        )?;
+        let target_id = cuda.target().id().to_owned();
+        fwe_backend_gpu_kernels::device_suite::verify_glm_moe_and_int8_tile_device_kernels(
+            &mut cuda,
+            &NvrtcCompiler,
+            &target_id,
+            CUDA_PRELUDE,
+            HostKind::Mapped,
+        )?;
+        assert!(cuda.live.user_host_buffers.is_empty());
+        assert!(cuda.live.registered_regions.is_empty());
+        Ok(())
+    }
 }

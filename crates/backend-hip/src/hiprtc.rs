@@ -558,7 +558,7 @@ mod tests {
 
     #[test]
     fn hip_target_and_bundle_enforce_wave32_and_refuse_fast_math() -> Result<(), BackendError> {
-        use fwe_backend_gpu_kernels::HIP_PRELUDE;
+        use fwe_backend_gpu_kernels::{HIP_PRELUDE, SHARED_ENTRY_POINTS, SHARED_KERNEL_UNITS};
         let arch = GfxArch::parse("gfx1151")?;
         let target = HipTarget::from_arch(arch.clone());
         assert_eq!(target.id(), "gfx1151");
@@ -570,8 +570,8 @@ mod tests {
         assert!(HipTarget::new(arch, 32, 0, true).is_err());
 
         let bundle = HipKernelBundle;
-        assert_eq!(bundle.units().len(), 4);
-        assert_eq!(bundle.entry_points().len(), 34);
+        assert_eq!(bundle.units().len(), SHARED_KERNEL_UNITS.len());
+        assert_eq!(bundle.entry_points().len(), SHARED_ENTRY_POINTS.len());
         assert_eq!(bundle.prelude(&target), HIP_PRELUDE);
 
         let compiler = HiprtcCompiler::new();

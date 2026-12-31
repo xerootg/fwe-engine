@@ -2073,4 +2073,84 @@ mod device_tests {
         assert_eq!(hip.memory_plan().registered_host_bytes(), 0);
         Ok(())
     }
+
+    #[test]
+    fn glm_small_device_kernels_match_ieee_glm5_ops_bit_for_bit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = DEVICE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut hip = HipBackend::initialize()?;
+        let compiler = HiprtcCompiler::new();
+        let target_id = hip.profile().target().id().to_owned();
+        fwe_backend_gpu_kernels::device_suite::verify_glm_small_device_kernels(
+            &mut hip,
+            &compiler,
+            &target_id,
+            HIP_PRELUDE,
+            HostKind::Coherent,
+        )?;
+        assert_eq!(hip.memory_plan().host_pinned_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn glm_kda_device_kernels_match_ieee_kda_bit_for_bit() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let _lock = DEVICE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut hip = HipBackend::initialize()?;
+        let compiler = HiprtcCompiler::new();
+        let target_id = hip.profile().target().id().to_owned();
+        fwe_backend_gpu_kernels::device_suite::verify_glm_kda_device_kernels(
+            &mut hip,
+            &compiler,
+            &target_id,
+            HIP_PRELUDE,
+            HostKind::Coherent,
+        )?;
+        assert_eq!(hip.memory_plan().host_pinned_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn glm_mla_indexer_device_kernels_match_ieee_mla_indexer_bit_for_bit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = DEVICE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut hip = HipBackend::initialize()?;
+        let compiler = HiprtcCompiler::new();
+        let target_id = hip.profile().target().id().to_owned();
+        fwe_backend_gpu_kernels::device_suite::verify_glm_mla_indexer_device_kernels(
+            &mut hip,
+            &compiler,
+            &target_id,
+            HIP_PRELUDE,
+            HostKind::Coherent,
+        )?;
+        assert_eq!(hip.memory_plan().host_pinned_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn glm_moe_and_int8_tile_device_kernels_match_ieee_int8_tile_bit_for_bit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _lock = DEVICE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut hip = HipBackend::initialize()?;
+        let compiler = HiprtcCompiler::new();
+        let target_id = hip.profile().target().id().to_owned();
+        fwe_backend_gpu_kernels::device_suite::verify_glm_moe_and_int8_tile_device_kernels(
+            &mut hip,
+            &compiler,
+            &target_id,
+            HIP_PRELUDE,
+            HostKind::Coherent,
+        )?;
+        assert_eq!(hip.memory_plan().host_pinned_bytes(), 0);
+        Ok(())
+    }
 }

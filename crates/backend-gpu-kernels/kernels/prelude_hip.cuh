@@ -397,4 +397,130 @@ __device__ __forceinline__ float fwe_warp_reduce_max_xor_f32(float val) {
     return val;
 }
 
+// Canonical per-lane `(row, col)` output coordinates (`0..15`) for wave32
+// `fwe_mma_i32_16x16x32_s8` and `fwe_mma_i32_16x16x16_s8` (RDNA 3 / 3.5 / 4 WMMA layouts).
+__device__ __forceinline__ u32 fwe_mma_c_row(u32 lane, int l) {
+#if defined(FWE_AMD_RDNA4)
+    return 8u * (lane / 16u) + (u32)l;
+#else
+    return 2u * (u32)l + (lane / 16u);
+#endif
+}
+
+__device__ __forceinline__ u32 fwe_mma_c_col(u32 lane, int l) {
+    (void)l;
+    return lane % 16u;
+}
+
+// Wave32 `16 rows x 16 cols x 32 bytes` signed `INT8 x INT8 -> INT32` matrix multiply:
+// `sm_a` holds 16 rows of 8 packed `s8x4` `int32` words (row stride `a_stride_i32 >= 8`);
+// `sm_b` holds 16 cols of 8 packed `s8x4` `int32` words (row stride `b_stride_i32 >= 8`).
+__device__ __forceinline__ void fwe_mma_i32_16x16x32_s8(
+    const int* sm_a,
+    u32 a_stride_i32,
+    const int* sm_b,
+    u32 b_stride_i32,
+    int (&out)[8],
+    u32 lane
+) {
+#if defined(FWE_AMD_RDNA4)
+    using fwe_i32x2_t = __attribute__((__vector_size__(2 * sizeof(int)))) int;
+    using fwe_i32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
+    const u32 idx16 = lane % 16u;
+    const u32 hw = lane / 16u;
+    const int* ap = sm_a + idx16 * a_stride_i32;
+    const int* bp = sm_b + idx16 * b_stride_i32;
+    const fwe_i32x2_t a0 = { ap[2u * hw + 0u], ap[2u * hw + 1u] };
+    const fwe_i32x2_t b0 = { bp[2u * hw + 0u], bp[2u * hw + 1u] };
+    const fwe_i32x2_t a1 = { ap[4u + 2u * hw + 0u], ap[4u + 2u * hw + 1u] };
+    const fwe_i32x2_t b1 = { bp[4u + 2u * hw + 0u], bp[4u + 2u * hw + 1u] };
+    fwe_i32x8_t d = {0, 0, 0, 0, 0, 0, 0, 0};
+    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, d, false);
+    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, d, false);
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) out[l] = d[l];
+#elif defined(FWE_AMD_RDNA3) || defined(FWE_AMD_RDNA3_5)
+    using fwe_i32x4_t = __attribute__((__vector_size__(4 * sizeof(int)))) int;
+    using fwe_i32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
+    const u32 idx16 = lane % 16u;
+    const int* ap = sm_a + idx16 * a_stride_i32;
+    const int* bp = sm_b + idx16 * b_stride_i32;
+    const fwe_i32x4_t a0 = { ap[0], ap[1], ap[2], ap[3] };
+    const fwe_i32x4_t b0 = { bp[0], bp[1], bp[2], bp[3] };
+    const fwe_i32x4_t a1 = { ap[4], ap[5], ap[6], ap[7] };
+    const fwe_i32x4_t b1 = { bp[4], bp[5], bp[6], bp[7] };
+    fwe_i32x8_t d = {0, 0, 0, 0, 0, 0, 0, 0};
+    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, d, false);
+    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, d, false);
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) out[l] = d[l];
+#else
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        const u32 r = fwe_mma_c_row(lane, l);
+        const u32 c = fwe_mma_c_col(lane, l);
+        const int* ap = sm_a + r * a_stride_i32;
+        const int* bp = sm_b + c * b_stride_i32;
+        int acc = 0;
+        #pragma unroll
+        for (u32 k = 0; k < 8u; ++k) {
+            acc = fwe_dp4a(ap[k], bp[k], acc);
+        }
+        out[l] = acc;
+    }
+#endif
+}
+
+// Wave32 `16 rows x 16 cols x 16 bytes` signed `INT8 x INT8 -> INT32` matrix multiply
+// (native single WMMA instruction on RDNA 3 / 3.5 / 4 for 16-element sub-scale formats).
+__device__ __forceinline__ void fwe_mma_i32_16x16x16_s8(
+    const int* sm_a,
+    u32 a_stride_i32,
+    const int* sm_b,
+    u32 b_stride_i32,
+    int (&out)[8],
+    u32 lane
+) {
+#if defined(FWE_AMD_RDNA4)
+    using fwe_i32x2_t = __attribute__((__vector_size__(2 * sizeof(int)))) int;
+    using fwe_i32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
+    const u32 idx16 = lane % 16u;
+    const u32 hw = lane / 16u;
+    const int* ap = sm_a + idx16 * a_stride_i32;
+    const int* bp = sm_b + idx16 * b_stride_i32;
+    const fwe_i32x2_t a0 = { ap[2u * hw + 0u], ap[2u * hw + 1u] };
+    const fwe_i32x2_t b0 = { bp[2u * hw + 0u], bp[2u * hw + 1u] };
+    fwe_i32x8_t d = {0, 0, 0, 0, 0, 0, 0, 0};
+    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, d, false);
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) out[l] = d[l];
+#elif defined(FWE_AMD_RDNA3) || defined(FWE_AMD_RDNA3_5)
+    using fwe_i32x4_t = __attribute__((__vector_size__(4 * sizeof(int)))) int;
+    using fwe_i32x8_t = __attribute__((__vector_size__(8 * sizeof(int)))) int;
+    const u32 idx16 = lane % 16u;
+    const int* ap = sm_a + idx16 * a_stride_i32;
+    const int* bp = sm_b + idx16 * b_stride_i32;
+    const fwe_i32x4_t a0 = { ap[0], ap[1], ap[2], ap[3] };
+    const fwe_i32x4_t b0 = { bp[0], bp[1], bp[2], bp[3] };
+    fwe_i32x8_t d = {0, 0, 0, 0, 0, 0, 0, 0};
+    d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, d, false);
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) out[l] = d[l];
+#else
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        const u32 r = fwe_mma_c_row(lane, l);
+        const u32 c = fwe_mma_c_col(lane, l);
+        const int* ap = sm_a + r * a_stride_i32;
+        const int* bp = sm_b + c * b_stride_i32;
+        int acc = 0;
+        #pragma unroll
+        for (u32 k = 0; k < 4u; ++k) {
+            acc = fwe_dp4a(ap[k], bp[k], acc);
+        }
+        out[l] = acc;
+    }
+#endif
+}
+
 #endif // FWE_DEVICE_PRELUDE_H
