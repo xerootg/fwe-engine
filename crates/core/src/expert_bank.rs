@@ -770,6 +770,12 @@ struct GroupBank {
     /// Parked slots in release order, most recent last: re-arming pops from the end, so the
     /// most recently released slots come back first.
     released_order: Vec<u32>,
+    /// `[n_slots]` whether the group's latest [`RoutingKind::Applied`] selection handed the
+    /// slot out for the run currently being consumed: [`ExpertBank::release_slots`] skips it
+    /// until the group's next planning selection replaces the active run.
+    retained: Vec<bool>,
+    /// Slots currently marked in `retained`, so clearing the active run is `O(selected)`.
+    retained_list: Vec<u32>,
 }
 
 impl GroupBank {
@@ -801,6 +807,15 @@ impl GroupBank {
             parked: vec![false; n as usize],
             n_parked: 0,
             released_order: Vec::new(),
+            retained: vec![false; n as usize],
+            retained_list: Vec::with_capacity(n as usize),
+        }
+    }
+
+    /// Clears the slots pinned by the group's previous [`RoutingKind::Applied`] run.
+    fn clear_retained(&mut self) {
+        for s in self.retained_list.drain(..) {
+            self.retained[s as usize] = false;
         }
     }
 
@@ -1007,6 +1022,7 @@ impl ExpertBank {
             group.parked.fill(false);
             group.n_parked = 0;
             group.released_order.clear();
+            group.clear_retained();
         }
         self.window = ProtectedWindow::new(self.n_expert as usize);
     }
@@ -1279,6 +1295,10 @@ impl ExpertBank {
                 slot: fill.slot,
             });
         }
+        if group.retained[slot] {
+            group.retained[slot] = false;
+            group.retained_list.retain(|&s| s != fill.slot);
+        }
         group.landed[slot].store(false, Ordering::Relaxed);
         group.key_of[slot] = NIL;
         group.slot_of[key] = NIL;
@@ -1321,6 +1341,17 @@ impl ExpertBank {
         ids: &[u32],
         promote: bool,
         protect: bool,
+    ) -> Result<FillPlan<'_>, BankError> {
+        self.plan_with_retain(layer, ids, promote, protect, false)
+    }
+
+    fn plan_with_retain(
+        &mut self,
+        layer: u32,
+        ids: &[u32],
+        promote: bool,
+        protect: bool,
+        retain_run: bool,
     ) -> Result<FillPlan<'_>, BankError> {
         let (gi, local) = self.locate(layer)?;
         self.check_ids(layer, ids)?;
@@ -1385,6 +1416,10 @@ impl ExpertBank {
             }
             g.count_frequency(local, n_expert, &self.uniq, half_life.get());
         }
+
+        // The group's previous `Applied` run has been consumed before this plan mutates
+        // assignments; clear its valve-release pin now that the up-front checks passed.
+        g.clear_retained();
 
         let chance_max = match self.policy {
             EvictionPolicy::Lru { second_chance } => second_chance,
@@ -1511,6 +1546,15 @@ impl ExpertBank {
                 g.demote(f.slot);
             }
         }
+        if retain_run {
+            for &e in &self.uniq {
+                let s = g.slot_of[base + e as usize];
+                if s != NIL && !g.retained[s as usize] {
+                    g.retained[s as usize] = true;
+                    g.retained_list.push(s);
+                }
+            }
+        }
         Ok(FillPlan {
             selected: self.uniq.len(),
             hits,
@@ -1531,12 +1575,14 @@ pub enum RoutingKind {
     PromptBank,
     /// A prompt batch staged outside the bank (the set of used experts, no multiplicity).
     PromptStaged,
-    /// A selection of a consumer that applies its plan before it plans again. The plan protects
-    /// nothing, since nothing reads a plan's slots once the next plan is made, and its victim
-    /// search may take any slot outside the plan: under LFU as under LRU, a plan of no more
-    /// distinct experts than the group's usable slots ([`ExpertBank::usable_slots`], the slots
-    /// the memory valve has not parked) always lands. Recency and use counts move as they do
-    /// for a decode plan.
+    /// A selection of a consumer that applies its plan before it plans again. Cross-layer
+    /// victim search is unconstrained — since nothing reads a plan's slots once the group's
+    /// next plan is made, a plan of no more distinct experts than the group's usable slots
+    /// ([`ExpertBank::usable_slots`], the slots the memory valve has not parked) always lands
+    /// under LFU as under LRU — while the selected slots stay pinned against
+    /// [`ExpertBank::release_slots`] until the group's next plan replaces them, so a
+    /// concurrent memory-valve release never drops an active run's experts. Recency and use
+    /// counts move as they do for a decode plan.
     Applied,
 }
 
@@ -1580,7 +1626,7 @@ impl ExpertBank {
             }
             RoutingKind::Applied => {
                 let promote = ids.len() <= 32 * self.n_used as usize;
-                self.plan(layer, ids, promote, false)
+                self.plan_with_retain(layer, ids, promote, false, true)
                     .map(Selection::Planned)
             }
             RoutingKind::PromptBank => {
@@ -1682,7 +1728,7 @@ impl ExpertBank {
                 && freed < want_bytes
                 && (group.n_slots as usize) - (group.n_parked as usize) - victims.len() > keep_min
             {
-                if !group.parked[s as usize] {
+                if !group.parked[s as usize] && !group.retained[s as usize] {
                     let key = group.key_of[s as usize];
                     // Any layer's entry in the protection window keeps its slots: the
                     // accelerator may still be reading them.
@@ -1733,14 +1779,15 @@ impl ExpertBank {
         }
     }
 
-    /// Re-arms parked slots, at most `max_slots` of them and at most `budget_bytes` worth,
-    /// popping each group's release order from the end (the most recently released come back
-    /// first). Every re-armed slot is unparked and demoted to the head of its group's recency
-    /// list, so the next misses fill it before any resident record is evicted. Returns the
-    /// re-armed slots per group, ascending within a group, so the caller can coalesce
-    /// contiguous runs for the page take. `geometry` has to be the one the bank was built
-    /// from.
-    pub fn rearm_slots(
+    /// Claims parked slots for re-arming, at most `max_slots` of them across every group and
+    /// at most `budget_bytes` worth, popping each group's release order from the end (most
+    /// recently released first) while leaving `parked` set so no plan, fill, snapshot or
+    /// second re-arm touches them while their pages are taken outside the bank lock.
+    ///
+    /// Pair with [`ExpertBank::finish_rearm_slots`] once the page take succeeds (or
+    /// [`ExpertBank::abort_rearm_slots`] if the page take fails). Returns the claimed slots
+    /// per group, ascending within a group, so the caller can coalesce contiguous runs.
+    pub fn begin_rearm_slots(
         &mut self,
         geometry: &BankGeometry,
         budget_bytes: u64,
@@ -1760,9 +1807,6 @@ impl ExpertBank {
                 && rearmed_bytes.saturating_add(stride) <= budget_bytes
             {
                 group.released_order.pop();
-                group.parked[s as usize] = false;
-                group.n_parked -= 1;
-                group.demote(s);
                 taken.push(s);
                 total_taken += 1;
                 rearmed_bytes = rearmed_bytes.saturating_add(stride);
@@ -1773,6 +1817,79 @@ impl ExpertBank {
             }
         }
         Ok(rearmed)
+    }
+
+    /// Unparks and demotes to the head of each group's recency list the slots previously
+    /// claimed by [`ExpertBank::begin_rearm_slots`], so the next misses fill them before any
+    /// resident record is evicted.
+    pub fn finish_rearm_slots(
+        &mut self,
+        geometry: &BankGeometry,
+        taken: &[(usize, Vec<u32>)],
+    ) -> Result<(), BankError> {
+        if geometry.groups().len() != self.groups.len() {
+            return Err(BankError::GeometryMismatch);
+        }
+        for (gi, slots) in taken {
+            let group = self
+                .groups
+                .get_mut(*gi)
+                .ok_or(BankError::GeometryMismatch)?;
+            for &s in slots {
+                if s >= group.n_slots {
+                    return Err(BankError::GeometryMismatch);
+                }
+                if group.parked[s as usize] {
+                    group.parked[s as usize] = false;
+                    group.n_parked -= 1;
+                    group.demote(s);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns slots claimed by [`ExpertBank::begin_rearm_slots`] back to their group's
+    /// release order still parked when a page take fails before [`ExpertBank::finish_rearm_slots`].
+    pub fn abort_rearm_slots(
+        &mut self,
+        geometry: &BankGeometry,
+        taken: &[(usize, Vec<u32>)],
+    ) -> Result<(), BankError> {
+        if geometry.groups().len() != self.groups.len() {
+            return Err(BankError::GeometryMismatch);
+        }
+        for (gi, slots) in taken {
+            let group = self
+                .groups
+                .get_mut(*gi)
+                .ok_or(BankError::GeometryMismatch)?;
+            for &s in slots {
+                if s >= group.n_slots {
+                    return Err(BankError::GeometryMismatch);
+                }
+                if group.parked[s as usize] && !group.released_order.contains(&s) {
+                    group.released_order.push(s);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-arms parked slots in one step, at most `max_slots` of them and at most
+    /// `budget_bytes` worth, popping each group's release order from the end (the most
+    /// recently released come back first). Every re-armed slot is unparked and demoted to the
+    /// head of its group's recency list, so the next misses fill it before any resident record
+    /// is evicted. Returns the re-armed slots per group, ascending within a group.
+    pub fn rearm_slots(
+        &mut self,
+        geometry: &BankGeometry,
+        budget_bytes: u64,
+        max_slots: usize,
+    ) -> Result<Vec<(usize, Vec<u32>)>, BankError> {
+        let taken = self.begin_rearm_slots(geometry, budget_bytes, max_slots)?;
+        self.finish_rearm_slots(geometry, &taken)?;
+        Ok(taken)
     }
 
     /// Parked slots across every group.
@@ -1895,6 +2012,20 @@ mod tests {
             assert_eq!(order, (0..g.n_slots).collect::<Vec<_>>());
             let filled = g.key_of.iter().filter(|&&k| k != NIL).count();
             assert_eq!(filled, g.n_filled as usize);
+            let parked = g.parked.iter().filter(|&&p| p).count();
+            assert_eq!(parked, g.n_parked as usize);
+            for (s, &is_parked) in g.parked.iter().enumerate() {
+                if is_parked {
+                    assert_eq!(g.key_of[s], NIL, "a parked slot holds no key");
+                    assert!(!g.retained[s], "a parked slot cannot be retained");
+                }
+            }
+            let retained_true = g.retained.iter().filter(|&&r| r).count();
+            assert_eq!(retained_true, g.retained_list.len());
+            for &s in &g.retained_list {
+                assert!(g.retained[s as usize]);
+                assert_ne!(g.key_of[s as usize], NIL);
+            }
         }
     }
 
@@ -3216,6 +3347,150 @@ mod tests {
         assert_eq!(count_two, 5, "max_slots caps total slots across all groups");
         assert_eq!(two.parked_slots(), parked_before - 5);
         check_invariants(&two);
+        Ok(())
+    }
+
+    #[test]
+    fn an_applied_selection_keeps_its_slots_out_of_valve_release_until_the_next_plan() -> TestResult
+    {
+        // Two layers sharing a 6-slot group (8 experts per layer, 2 experts per token).
+        let (mut b, geometry) = bank_and_geometry(2, 6)?;
+        // An Applied run of all 6 distinct experts fills every slot of the group.
+        select_read(&mut b, 0, RoutingKind::Applied, &[0, 1, 2, 3, 4, 5])?;
+        // A concurrent valve release while the run is still active must not touch any of its
+        // 6 slots, even with a 0% floor.
+        assert_eq!(b.release_slots(&geometry, u64::MAX, 0)?, []);
+        assert_eq!(b.parked_slots(), 0);
+        for expert in 0..6u32 {
+            assert!(
+                b.resident_slot(0, expert)?.is_some(),
+                "expert {expert} of the active Applied run stays resident"
+            );
+        }
+        check_invariants(&b);
+
+        // Once the next Applied plan runs (selecting 2 experts on layer 1), the previous run's
+        // pin is replaced: the 4 slots outside layer 1's active run are now releasable.
+        select_read(&mut b, 1, RoutingKind::Applied, &[0, 1])?;
+        let released = b.release_slots(&geometry, u64::MAX, 0)?;
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].1.len(), 4);
+        assert!(b.resident_slot(1, 0)?.is_some());
+        assert!(b.resident_slot(1, 1)?.is_some());
+        check_invariants(&b);
+
+        // Scan-resistant prefill (`ids.len() > 32 * n_used`, `promote == false`) into a full
+        // group demotes its new fills to `head` — right where `release_slots` begins walking —
+        // yet `release_slots` must still skip every slot of that active prefill run.
+        let (mut scan_bank, scan_geom) = bank_and_geometry(2, 8)?;
+        select_read(
+            &mut scan_bank,
+            0,
+            RoutingKind::Applied,
+            &[0, 1, 2, 3, 4, 5, 6, 7],
+        )?;
+        let mut big_prefill = Vec::with_capacity(66);
+        for step in 0..66usize {
+            big_prefill.push((step % 4) as u32);
+        }
+        assert!(big_prefill.len() > 32 * 2);
+        select_read(&mut scan_bank, 1, RoutingKind::Applied, &big_prefill)?;
+        // Layer 1's 4 fills were demoted to `head`, but `release_slots` skips them and only
+        // releases layer 0's 4 unretained slots behind them.
+        let released = scan_bank.release_slots(&scan_geom, u64::MAX, 0)?;
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].1.len(), 4);
+        for expert in 0..4u32 {
+            assert!(
+                scan_bank.resident_slot(1, expert)?.is_some(),
+                "scan-demoted prefill expert {expert} stays resident across valve release"
+            );
+        }
+        check_invariants(&scan_bank);
+        Ok(())
+    }
+
+    #[test]
+    fn lfu_and_second_chance_lru_never_hand_a_parked_slot_to_a_miss_and_usable_slots_tracks_parking()
+    -> TestResult {
+        // 1. LFU: fill all 6 slots so every unparked slot has `key_of != NIL` and
+        //    `frequency > 0`, then park 2 slots (whose `key_of` becomes `NIL`, which would
+        //    score `-1.0` if `eligible` ignored `parked`).
+        let layout = BankGroupLayout::new(vec![0, 1], 4096, 4096)?;
+        let geometry = BankGeometry::plan(4096 * 7, 4096, Routing::new(2, 8, 2)?, vec![layout])?;
+        let mut lfu = ExpertBank::new(&geometry, LFU);
+        assert_eq!(lfu.usable_slots(0)?, 6);
+        select_read(&mut lfu, 0, RoutingKind::Applied, &[0, 1, 2, 3, 4, 5])?;
+        select_read(&mut lfu, 1, RoutingKind::Applied, &[0, 1])?;
+        let released = lfu.release_slots(&geometry, 2 * 4096, 0)?;
+        let parked_lfu = released[0].1.clone();
+        assert_eq!(parked_lfu.len(), 2);
+        assert_eq!(lfu.usable_slots(0)?, 4);
+        assert_eq!(lfu.usable_slots(1)?, 4);
+        for (kind, layer) in [(RoutingKind::Decode, 0_u32), (RoutingKind::Applied, 1_u32)] {
+            let fills = select_landed(&mut lfu, layer, kind, &[6, 7])?;
+            assert!(!fills.is_empty());
+            for fill in &fills {
+                assert!(
+                    !parked_lfu.contains(&fill.slot),
+                    "{kind:?} under LFU handed parked slot {} to a miss",
+                    fill.slot
+                );
+            }
+            check_invariants(&lfu);
+        }
+
+        // Two-phase re-arm (`begin_rearm_slots` / `abort_rearm_slots` / `finish_rearm_slots`)
+        // keeps claimed slots parked until `finish_rearm_slots` commits them.
+        let claimed = lfu.begin_rearm_slots(&geometry, 4096, 1)?;
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(
+            lfu.usable_slots(0)?,
+            4,
+            "claimed slots stay parked during unlocked page take"
+        );
+        lfu.abort_rearm_slots(&geometry, &claimed)?;
+        assert_eq!(lfu.usable_slots(0)?, 4);
+        let claimed = lfu.begin_rearm_slots(&geometry, 4096, 1)?;
+        lfu.finish_rearm_slots(&geometry, &claimed)?;
+        assert_eq!(lfu.usable_slots(0)?, 5);
+        lfu.rearm_slots(&geometry, u64::MAX, 8)?;
+        assert_eq!(lfu.usable_slots(0)?, 6);
+        check_invariants(&lfu);
+
+        // 2. LRU with second chance: fill all 6 slots, park 2 slots, then hit the 4 unparked
+        //    residents so each earns a reprieve AND moves past the parked slots — leaving the
+        //    2 parked slots at `head`, where the second-chance victim scan starts and wraps.
+        let mut sc = ExpertBank::new(&geometry, EvictionPolicy::Lru { second_chance: 2 });
+        select_read(&mut sc, 0, RoutingKind::Applied, &[0, 1, 2, 3, 4, 5])?;
+        select_read(&mut sc, 1, RoutingKind::Applied, &[0, 1])?;
+        let released_sc = sc.release_slots(&geometry, 2 * 4096, 0)?;
+        let parked_sc = released_sc[0].1.clone();
+        assert_eq!(parked_sc.len(), 2);
+        // Hit every resident expert still in the bank so they move to the tail with `chance > 0`
+        // and push the 2 parked slots to `head`.
+        for layer in [0_u32, 1] {
+            for expert in 0..6u32 {
+                if sc.resident_slot(layer, expert)?.is_some() {
+                    select_read(&mut sc, layer, RoutingKind::Applied, &[expert])?;
+                }
+            }
+        }
+        assert!(
+            parked_sc.contains(&sc.groups[0].head),
+            "parked slots now lead the recency list"
+        );
+        let fills = select_landed(&mut sc, 0, RoutingKind::Applied, &[6, 7])?;
+        assert_eq!(fills.len(), 2);
+        for fill in &fills {
+            assert!(
+                !parked_sc.contains(&fill.slot),
+                "second-chance LRU handed parked slot {} to a miss",
+                fill.slot
+            );
+        }
+        assert_eq!(sc.usable_slots(0)?, 4);
+        check_invariants(&sc);
         Ok(())
     }
 }

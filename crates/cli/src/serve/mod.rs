@@ -1886,7 +1886,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         lfu_half_life,
         second_chance,
         expert_bank_lru,
-        expert_store.is_some(),
+        expert_store.is_some() || nvme_p2p.is_some(),
         |name| std::env::var(name).ok(),
     )?;
     let mut expert_store_options = match (&expert_store, &nvme_p2p) {

@@ -73,6 +73,8 @@ pub struct ValveCounters {
     pub released_slots: u64,
     /// Slot bytes released in all.
     pub released_bytes: u64,
+    /// Early sampler wake-ups delivered by the PSI memory trigger.
+    pub psi_triggers: u64,
 }
 
 /// The bank side of the valve: the store bank answers these under its own lock, which the
@@ -160,9 +162,13 @@ impl ValveState {
         }
     }
 
-    /// One sampler step: the reserve hysteresis, then the re-arm of a calm host, then the
+    /// One sampler step: the reserve hysteresis (releasing inside the first band as well when
+    /// woken by a `psi` memory-stall trigger), then the re-arm of a calm host, then the
     /// pinning of every released slot behind the resident records.
-    fn sample_once(&mut self, config: &ValveConfig, now: Instant) {
+    fn sample(&mut self, config: &ValveConfig, now: Instant, psi: bool) {
+        if psi {
+            self.counters.psi_triggers += 1;
+        }
         let Some(host) = (self.probe)() else {
             return;
         };
@@ -172,18 +178,30 @@ impl ValveState {
                 .map_or(host, |lowest| lowest.min(host)),
         );
         let band = Self::band(config);
+        let release_below = if psi {
+            config.reserve_bytes.saturating_add(band)
+        } else {
+            config.reserve_bytes
+        };
+        let rearm_at = config.reserve_bytes.saturating_add(2 * band);
         let parked = self
             .target
             .upgrade()
             .map_or(0, |target| target.parked_slots());
-        if host < config.reserve_bytes {
+        if host < release_below {
             self.calm_since = None;
-            self.release(config, (config.reserve_bytes + band).saturating_sub(host));
-        } else if host >= config.reserve_bytes + 2 * band {
+            self.release(
+                config,
+                config
+                    .reserve_bytes
+                    .saturating_add(band)
+                    .saturating_sub(host),
+            );
+        } else if host >= rearm_at {
             if parked > 0 {
                 let calm = *self.calm_since.get_or_insert(now);
                 if now.duration_since(calm) >= config.regrow_calm {
-                    self.rearm(config, host - (config.reserve_bytes + 2 * band));
+                    self.rearm(config, host - rearm_at);
                 }
             } else {
                 self.calm_since = None;
@@ -209,12 +227,12 @@ impl ValveState {
     }
 }
 
-/// The sampler's wake-up pipe: one byte written when the valve is dropped, so the sampler
-/// reads and exits instead of waiting out an interval. The read end is handed to the
-/// sampler in [`MemoryValve::spawn_sampler`].
+/// The sampler's wake-up pipe: one byte written and the write end closed when the valve is
+/// dropped, so the sampler wakes at once instead of waiting out an interval. The read end is
+/// handed to the sampler in [`MemoryValve::spawn_sampler`].
 struct Wakeup {
     read: Mutex<Option<io::PipeReader>>,
-    write: io::PipeWriter,
+    write: Mutex<Option<io::PipeWriter>>,
 }
 
 impl Wakeup {
@@ -222,7 +240,7 @@ impl Wakeup {
         let (read, write) = io::pipe().map_err(Error::Io)?;
         Ok(Self {
             read: Mutex::new(Some(read)),
-            write,
+            write: Mutex::new(Some(write)),
         })
     }
 
@@ -232,11 +250,16 @@ impl Wakeup {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
     }
-}
 
-impl Drop for Wakeup {
-    fn drop(&mut self) {
-        let _ = self.write.write_all(&[0]);
+    fn notify(&self) {
+        if let Some(mut write) = self
+            .write
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = write.write_all(&[0]);
+        }
     }
 }
 
@@ -246,6 +269,22 @@ pub struct MemoryValve {
     config: ValveConfig,
     state: Mutex<ValveState>,
     wake: Wakeup,
+    sampler: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for MemoryValve {
+    fn drop(&mut self) {
+        self.wake.notify();
+        if let Some(handle) = self
+            .sampler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl std::fmt::Debug for MemoryValve {
@@ -282,6 +321,7 @@ impl MemoryValve {
                 counters: ValveCounters::default(),
             }),
             wake: Wakeup::new()?,
+            sampler: Mutex::new(None),
         })
     }
 
@@ -324,12 +364,19 @@ impl MemoryValve {
         state.make_room(&self.config, bytes);
     }
 
-    /// One sampler step at `now`: the reserve hysteresis, the re-arm of a calm host, and
-    /// the pinning of the released slots. Public so a test drives the hysteresis without a
-    /// thread and without a real clock.
+    /// One timer sampler step at `now`: the reserve hysteresis, the re-arm of a calm host,
+    /// and the pinning of the released slots. Public so a test drives the hysteresis without
+    /// a thread and without a real clock.
     pub fn sample_once(&self, now: Instant) {
+        self.sample_with_psi(now, false);
+    }
+
+    /// One sampler step at `now`, carrying whether a PSI memory-stall trigger woke the
+    /// sampler (`psi == true` releases whenever `host < reserve + band`, matching the
+    /// reference cache's early-warning release band).
+    pub fn sample_with_psi(&self, now: Instant, psi: bool) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.sample_once(&self.config, now);
+        state.sample(&self.config, now, psi);
     }
 
     /// Whether a release failed to give its pages back and the valve stopped releasing.
@@ -376,10 +423,11 @@ impl MemoryValve {
                 .unwrap_or(u64::MAX),
             valve: Arc::downgrade(self),
         };
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("expert-memory-valve".to_owned())
             .spawn(move || sampler.run())
             .map_err(Error::Io)?;
+        *self.sampler.lock().unwrap_or_else(PoisonError::into_inner) = Some(handle);
         Ok(())
     }
 }
@@ -431,51 +479,61 @@ struct Sampler {
 
 impl Sampler {
     fn run(&mut self) {
-        loop {
-            if !self.poll() {
-                return;
-            }
+        while let Some(psi) = self.poll() {
             let Some(valve) = self.valve.upgrade() else {
                 return;
             };
-            MemoryValve::sample_once(&valve, Instant::now());
+            valve.sample_with_psi(Instant::now(), psi);
         }
     }
 
-    /// Waits for the interval, the PSI trigger, or the valve's wake-up. `false` when the
-    /// valve is gone or the wait failed for good.
-    fn poll(&mut self) -> bool {
-        let mut polls: [libc::pollfd; 2] = [
-            libc::pollfd {
-                fd: self.psi.as_ref().map_or(-1, |psi| psi.fd.as_raw_fd()),
-                events: libc::POLLPRI,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: self.wake.as_ref().map_or(-1, |wake| wake.as_raw_fd()),
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        // A descriptor of -1 is skipped by poll, so the set always has two entries.
-        // SAFETY: `polls` holds two initialised descriptors owned by this value.
-        let rc = unsafe { libc::poll(polls.as_mut_ptr(), 2, clamp_interval(self.interval_ms)) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                return true;
+    /// Waits for the interval, the PSI trigger, or the valve's wake-up. Returns `None` when
+    /// the valve was dropped or `poll` failed permanently, `Some(true)` on a PSI `POLLPRI`
+    /// wake-up, and `Some(false)` on a timer tick (or after retiring a faulted PSI fd).
+    fn poll(&mut self) -> Option<bool> {
+        loop {
+            let mut polls: [libc::pollfd; 2] = [
+                libc::pollfd {
+                    fd: self.psi.as_ref().map_or(-1, |psi| psi.fd.as_raw_fd()),
+                    events: libc::POLLPRI,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.wake.as_ref().map_or(-1, |wake| wake.as_raw_fd()),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // A descriptor of -1 is skipped by poll, so the set always has two entries.
+            // SAFETY: `polls` holds two initialised descriptors owned by this value.
+            let rc = unsafe { libc::poll(polls.as_mut_ptr(), 2, clamp_interval(self.interval_ms)) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
             }
-            return false;
-        }
-        if polls[1].revents & libc::POLLIN != 0 {
-            // The valve was dropped: read the byte and exit.
-            if let Some(wake) = &mut self.wake {
-                let mut byte = [0_u8; 1];
-                let _ = wake.read(&mut byte);
+            if polls[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                != 0
+            {
+                // The valve was dropped: drain the byte if present and exit.
+                if polls[1].revents & libc::POLLIN != 0
+                    && let Some(wake) = &mut self.wake
+                {
+                    let mut byte = [0_u8; 1];
+                    let _ = wake.read(&mut byte);
+                }
+                return None;
             }
-            return false;
+            if rc > 0 && polls[0].revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP) != 0 {
+                // The PSI trigger went away (for example its cgroup/proc entry closed): close
+                // it and fall back to the timer rather than busy-spinning on immediate POLLERR.
+                self.psi = None;
+                return Some(false);
+            }
+            return Some(rc > 0 && (polls[0].revents & libc::POLLPRI != 0));
         }
-        true
     }
 }
 
@@ -545,8 +603,9 @@ mod tests {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             inner.calls.push("rearm");
             inner.rearms.push((budget_bytes, max_slots));
+            let slots = usize::from(budget_bytes > 0 && max_slots > 0);
             ValveRearmReport {
-                slots_rearmed: max_slots.min(1),
+                slots_rearmed: slots,
                 rearmed_bytes: budget_bytes.min(1),
             }
         }
@@ -832,5 +891,237 @@ mod tests {
     fn the_host_probe_reads_mem_available() {
         // Whatever the host reports, the valve's probe reads the same figure.
         assert_eq!(read_host_mem_available(), host_mem_available_bytes());
+    }
+
+    #[test]
+    fn psi_wakeup_releases_inside_first_band_and_faulted_psi_fd_falls_back_to_timer() -> TestResult
+    {
+        let target = Arc::new(MockTarget::default());
+        target
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dropped_share = u64::MAX;
+        // Reserve 64 MiB, band 16 MiB. Host = 70 MiB lies inside `[reserve, reserve + band)`.
+        let avail = Arc::new(Mutex::new(Some(mib(70))));
+        let v = valve(64, probe_of(&avail), weak(&target))?;
+        let now = Instant::now();
+        // A regular timer sample inside the first band does not release.
+        v.sample_once(now);
+        assert!(
+            target
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .releases
+                .is_empty()
+        );
+        assert_eq!(v.counters().psi_triggers, 0);
+
+        // A PSI wake-up inside `[reserve, reserve + band)` releases `(reserve + band) - host`.
+        v.sample_with_psi(now, true);
+        assert_eq!(
+            target
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .releases,
+            [(mib(10), 50)]
+        );
+        assert_eq!(v.counters().psi_triggers, 1);
+
+        // At `reserve + band` (`80 MiB`) and above, even a PSI wake-up does not release.
+        *avail.lock().unwrap_or_else(PoisonError::into_inner) = Some(mib(80));
+        v.sample_with_psi(now, true);
+        assert_eq!(
+            target
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .releases
+                .len(),
+            1
+        );
+        assert_eq!(v.counters().psi_triggers, 2);
+
+        // A faulted PSI fd (`POLLERR` on the write end of a pipe whose read end closed) is
+        // retired on the first poll so subsequent polls wait out the timer instead of spinning.
+        let (dead_read, dead_write) = io::pipe()?;
+        drop(dead_read);
+        let (wake_read, _wake_write) = io::pipe()?;
+        let arc_v = Arc::new(v);
+        let mut sampler = Sampler {
+            psi: Some(PsiTrigger {
+                fd: std::os::fd::OwnedFd::from(dead_write),
+            }),
+            wake: Some(wake_read),
+            interval_ms: 30,
+            valve: Arc::downgrade(&arc_v),
+        };
+        assert_eq!(sampler.poll(), Some(false));
+        assert!(
+            sampler.psi.is_none(),
+            "faulted PSI trigger must be closed and cleared on POLLERR"
+        );
+        let t_timer = Instant::now();
+        assert_eq!(sampler.poll(), Some(false));
+        assert!(
+            t_timer.elapsed() >= Duration::from_millis(15),
+            "after retiring faulted PSI fd, poll must sleep for the timer interval"
+        );
+
+        // A `POLLPRI` wake-up (TCP out-of-band urgent byte on loopback) reports `Some(true)`.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let sender = std::net::TcpStream::connect(addr)?;
+        let (receiver, _) = listener.accept()?;
+        // SAFETY: `sender` is a live connected TCP socket; sending 1 byte with `MSG_OOB` raises
+        // `POLLPRI` on `receiver`.
+        let sent =
+            unsafe { libc::send(sender.as_raw_fd(), b"!".as_ptr().cast(), 1, libc::MSG_OOB) };
+        assert_eq!(sent, 1);
+        sampler.psi = Some(PsiTrigger {
+            fd: std::os::fd::OwnedFd::from(receiver),
+        });
+        sampler.interval_ms = 5_000;
+        let t_pri = Instant::now();
+        assert_eq!(sampler.poll(), Some(true));
+        assert!(t_pri.elapsed() < Duration::from_secs(1));
+        Ok(())
+    }
+
+    #[test]
+    fn rearm_two_band_boundary_midband_calm_reset_latch_half_boundary_and_zero_rearm_counter()
+    -> TestResult {
+        let target = Arc::new(MockTarget::default());
+        target
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dropped_share = u64::MAX;
+        target
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .parked = 4;
+        // Reserve 64 MiB, band 16 MiB -> `reserve + 2 * band` = 96 MiB.
+        let two_bands = mib(96);
+        let avail = Arc::new(Mutex::new(Some(two_bands - 1)));
+        let v = MemoryValve::new(
+            ValveConfig {
+                reserve_bytes: mib(64),
+                regrow_calm: Duration::from_secs(10),
+                regrow_chunk: 16,
+                ..ValveConfig::default()
+            },
+            probe_of(&avail),
+            weak(&target),
+        )?;
+        let t0 = Instant::now();
+        // 1 byte below `reserve + 2 * band`: never starts calm or re-arms.
+        v.sample_once(t0);
+        v.sample_once(t0 + Duration::from_secs(25));
+        assert!(
+            target
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .rearms
+                .is_empty(),
+            "one byte under reserve + 2*band must never re-arm"
+        );
+
+        // Mid-band dip resets an already-running calm timer.
+        *avail.lock().unwrap_or_else(PoisonError::into_inner) = Some(mib(112));
+        v.sample_once(t0 + Duration::from_secs(30));
+        // Dip into `[reserve, reserve + 2*band)` at +36 s, then return above two bands at +37 s.
+        *avail.lock().unwrap_or_else(PoisonError::into_inner) = Some(mib(80));
+        v.sample_once(t0 + Duration::from_secs(36));
+        *avail.lock().unwrap_or_else(PoisonError::into_inner) = Some(mib(112));
+        v.sample_once(t0 + Duration::from_secs(37));
+        // At +42 s (12 s after +30 s, only 5 s after +37 s): must NOT re-arm yet.
+        v.sample_once(t0 + Duration::from_secs(42));
+        assert!(
+            target
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .rearms
+                .is_empty(),
+            "mid-band dip must reset calm_since"
+        );
+
+        // At exact `reserve + 2 * band` (`room == 0`) after the full 10 s calm (+47 s),
+        // `target.rearm(0, 16)` runs and returns `slots_rearmed == 0`, which must NOT increment
+        // `counters().rearms`.
+        *avail.lock().unwrap_or_else(PoisonError::into_inner) = Some(two_bands);
+        v.sample_once(t0 + Duration::from_secs(47));
+        assert_eq!(
+            target
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .rearms,
+            [(0, 16)]
+        );
+        assert_eq!(
+            v.counters().rearms,
+            0,
+            "a 0-slot re-arm must not increment rearms_total"
+        );
+
+        // With 1 MiB of room above `reserve + 2 * band`, 1 slot re-arms and increments the counter.
+        *avail.lock().unwrap_or_else(PoisonError::into_inner) = Some(two_bands + mib(1));
+        v.sample_once(t0 + Duration::from_secs(48));
+        assert_eq!(v.counters().rearms, 1);
+
+        // Exact half-dropped boundary (`dropped == freed / 2`) does NOT latch `broken`;
+        // one byte less (`freed / 2 - 1`) DOES latch `broken`.
+        *avail.lock().unwrap_or_else(PoisonError::into_inner) = Some(mib(40));
+        // `want` = 64 + 16 + 8 = 88 -> `freed` = 48 MiB, `freed / 2` = 24 MiB.
+        target
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dropped_share = mib(24);
+        v.make_room(mib(8));
+        assert!(
+            !v.is_broken(),
+            "giving back exact half of freed bytes must not latch the valve broken"
+        );
+        target
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dropped_share = mib(24) - 1;
+        v.make_room(mib(8));
+        assert!(
+            v.is_broken(),
+            "giving back less than half of freed bytes must latch the valve broken"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_the_valve_wakes_and_joins_a_long_interval_sampler_immediately() -> TestResult {
+        let target = Arc::new(MockTarget::default());
+        let avail = Arc::new(Mutex::new(Some(mib(256))));
+        let v = Arc::new(MemoryValve::new(
+            ValveConfig {
+                reserve_bytes: mib(64),
+                interval: Duration::from_secs(30),
+                ..ValveConfig::default()
+            },
+            probe_of(&avail),
+            weak(&target),
+        )?);
+        v.spawn_sampler()?;
+        let t0 = Instant::now();
+        drop(v);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "dropping MemoryValve must wake and join the 30 s sampler immediately"
+        );
+        Ok(())
     }
 }

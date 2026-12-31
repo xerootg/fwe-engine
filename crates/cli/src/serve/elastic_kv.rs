@@ -297,11 +297,11 @@ pub(super) fn check_and_commit(
                         "burst to {need} cells refused (available {avail} bytes + releasable {releasable} bytes < required {required} bytes)"
                     )));
                 }
-                // Admitted: the bank releases down to its reserve before the commit takes
-                // the new bytes.
-                if let Some(valve) = valve {
-                    valve.make_room(grow_bytes);
-                }
+            }
+            // Admitted (within the slot's guaranteed floor or an admitted burst): the bank
+            // releases down to its reserve before the commit takes the new bytes.
+            if let Some(valve) = valve {
+                valve.make_room(grow_bytes);
             }
         } else {
             // 4b. Without a floor, every growth consults MemAvailable — after the valve has
@@ -947,6 +947,45 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         assert_eq!(inner.make_rooms, [grow]);
+        Ok(())
+    }
+
+    #[test]
+    fn growth_inside_the_guaranteed_floor_still_asks_the_valve()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut p = policy(true, true);
+        p.floor_cells = 512;
+        p.floor_bytes = 4096;
+        // Available memory is zero (a burst past 512 cells would be refused), so growth to
+        // 256 cells is admitted via the guaranteed floor branch — and must still ask the
+        // valve to `make_room(grow_bytes)` before committing pages.
+        let avail = shared_avail(Some(0));
+        let valve = FakeValve::new(&avail, 1024, 0);
+        let grow = u64::try_from(target_cells(256, 0, 1000))?.saturating_mul(BYTES as u64);
+        let plan = check_and_commit(
+            GrowthCheck {
+                policy: &p,
+                mem_probe: &shared_probe(&avail),
+                valve: Some(&valve),
+                bytes_per_cell: BYTES,
+                slot_n_ctx: 1000,
+                cur_cells: 0,
+                need: 256,
+                other_floor_deficit_bytes: 8192,
+            },
+            &mut |_| Ok(()),
+        )
+        .map_err(|err| format!("floor growth never refuses on low MemAvailable: {err}"))?;
+        assert_eq!(plan.target_cells, target_cells(256, 0, 1000));
+        let inner = valve
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            inner.make_rooms,
+            [grow],
+            "floor growth must ask the memory valve for room before committing"
+        );
         Ok(())
     }
 }

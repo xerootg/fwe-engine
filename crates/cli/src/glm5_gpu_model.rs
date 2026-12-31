@@ -13,8 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fwe_backend_gpu_kernels::GLM_KERNEL_UNITS;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use fwe_core::attention::KvPrecision;
-#[cfg(feature = "hip")]
-use fwe_core::backend::MemoryTopology;
+#[cfg(any(feature = "cuda", feature = "hip", test))]
+use fwe_core::backend::{DeviceCapabilities, MemoryTopology};
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use fwe_core::backend::{DevicePtr, GpuDeviceBackend};
 #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -23,6 +23,8 @@ use fwe_core::ggml_dot::DotMatrix;
 use fwe_core::glm5::{Glm5Config, HC_STREAMS};
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use fwe_core::ieee_lane32::IeeeDotWeight;
+#[cfg(any(feature = "cuda", feature = "hip", test))]
+use fwe_core::tensor::DeviceKind;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use fwe_core::tensor::MAX_DECODE_COLUMNS;
 #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -83,6 +85,41 @@ impl GpuBackendChoice {
             )),
         }
     }
+}
+
+/// Validates whether an active expert-bank [`fwe_expert_store::valve::MemoryValve`] is safe
+/// to pair with GPU host-bank registration (`register_host`) on `caps`.
+///
+/// `MADV_DONTNEED` only releases physical pages and faults replacement pages coherently when
+/// the GPU reads registered host memory through the host page tables (`DeviceKind::Cuda` on
+/// [`MemoryTopology::UnifiedFlat`] or [`MemoryTopology::TwoTierNuma`]). On discrete PCIe GPUs
+/// (`MemoryTopology::Discrete`) and HIP GTT-pinned mappings (`DeviceKind::Hip`, including
+/// `MemoryTopology::UnifiedWithCarveOut`), `register_host` pins the original physical pages so
+/// `MADV_DONTNEED` cannot free them and subsequent CPU fills fault distinct pages the GPU never
+/// sees.
+#[cfg(any(feature = "cuda", feature = "hip", test))]
+pub(crate) fn validate_gpu_bank_memory_valve(
+    has_valve: bool,
+    caps: &DeviceCapabilities,
+) -> Result<(), String> {
+    if !has_valve {
+        return Ok(());
+    }
+    if matches!(
+        (caps.device(), caps.memory_topology()),
+        (
+            DeviceKind::Cuda,
+            MemoryTopology::UnifiedFlat | MemoryTopology::TwoTierNuma
+        )
+    ) {
+        return Ok(());
+    }
+    Err(format!(
+        "`--expert-reserve-mib` is not supported when `--expert-store` is registered on {:?} device `{}` ({:?} memory topology): host-bank registration pins physical pages there, so `MADV_DONTNEED` cannot release them (pass `--expert-reserve-mib 0` or `FWE_EXPERT_STORE_VALVE=0`)",
+        caps.device(),
+        caps.name(),
+        caps.memory_topology(),
+    ))
 }
 
 /// Parses `--glm-prefill-order <int8-tile|lane32>`.
@@ -334,6 +371,15 @@ impl<B: GpuDeviceBackend> Glm5GpuModel<B> {
         });
         let mut registered_bank_ptr: Option<DevicePtr> = None;
         if let Some(bank_layer) = first_bank_layer {
+            if let Err(err) = validate_gpu_bank_memory_valve(
+                bank_layer.memory_valve().is_some(),
+                dev.capabilities(),
+            ) {
+                if let Some(reg) = pre_registered.take() {
+                    let _ = reg.unregister(&mut dev);
+                }
+                return Err(err);
+            }
             let pin = match bank_layer.shared_host_pin() {
                 Ok(pin) => pin,
                 Err(err) => {
@@ -1612,6 +1658,58 @@ mod tests {
             l_split = r_split.forward_decode_batch(&mut host, &[0], &[tok], false)?;
         }
         assert_eq!(fork_fnv1a64_f32(&l_full), fork_fnv1a64_f32(&l_split));
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_bank_memory_valve_allows_only_coherent_host_page_table_cuda_topologies()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let caps = |device: DeviceKind, topology: MemoryTopology| {
+            DeviceCapabilities::new(
+                device,
+                "synthetic accelerator",
+                topology,
+                8 << 30,
+                256.0,
+                65_536,
+                Vec::new(),
+                vec![fwe_core::ggml_quant::QuantType::Q8_0],
+            )
+        };
+
+        // Without an active valve, every GPU backend and topology can register `--expert-store`.
+        for (device, topology) in [
+            (DeviceKind::Cuda, MemoryTopology::Discrete),
+            (DeviceKind::Cuda, MemoryTopology::UnifiedFlat),
+            (DeviceKind::Cuda, MemoryTopology::TwoTierNuma),
+            (DeviceKind::Hip, MemoryTopology::Discrete),
+            (DeviceKind::Hip, MemoryTopology::UnifiedWithCarveOut),
+        ] {
+            let c = caps(device, topology)?;
+            assert_eq!(validate_gpu_bank_memory_valve(false, &c), Ok(()));
+        }
+
+        // With the valve active, CUDA topologies sharing host page tables are allowed.
+        for topology in [MemoryTopology::UnifiedFlat, MemoryTopology::TwoTierNuma] {
+            let c = caps(DeviceKind::Cuda, topology)?;
+            assert_eq!(validate_gpu_bank_memory_valve(true, &c), Ok(()));
+        }
+
+        // Discrete PCIe GPUs and HIP GTT-pinned topologies refuse an active valve before
+        // `register_host` pins the bank region.
+        for (device, topology) in [
+            (DeviceKind::Cuda, MemoryTopology::Discrete),
+            (DeviceKind::Cuda, MemoryTopology::UnifiedWithCarveOut),
+            (DeviceKind::Hip, MemoryTopology::Discrete),
+            (DeviceKind::Hip, MemoryTopology::UnifiedWithCarveOut),
+            (DeviceKind::Hip, MemoryTopology::UnifiedFlat),
+        ] {
+            let c = caps(device, topology)?;
+            let err = validate_gpu_bank_memory_valve(true, &c)
+                .err()
+                .ok_or("non-coherent host-bank registration must refuse active memory valve")?;
+            assert!(err.contains("--expert-reserve-mib"), "{err}");
+        }
         Ok(())
     }
 

@@ -1487,7 +1487,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         lfu_half_life,
         second_chance,
         expert_bank_lru,
-        expert_store.is_some(),
+        expert_store.is_some() || nvme_p2p.is_some(),
         |name| std::env::var(name).ok(),
     )?;
     // The size of the bank is never implied: an expert store comes with it or is refused here,

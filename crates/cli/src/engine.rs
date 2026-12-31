@@ -2310,6 +2310,17 @@ impl ModelLoader for Glm5Loader {
                     return Ok((tokenizer, Box::new(engine), ComputePlacement::SingleCpu));
                 }
 
+                if effective_backend == GpuBackendChoice::Hip
+                    && args
+                        .expert_store
+                        .is_some_and(|store| store.options().valve_config().is_some())
+                {
+                    return Err(
+                        "`--expert-reserve-mib` is not supported with `--gpu-backend hip`: HIP host-bank registration pins physical pages in GTT, so `MADV_DONTNEED` cannot release them (pass `--expert-reserve-mib 0` or `FWE_EXPERT_STORE_VALVE=0`)"
+                            .into(),
+                    );
+                }
+
                 let host = match args.expert_store {
                     None => Glm5GgufModel::from_sharded_gguf(sharded, 1)?,
                     Some(store) => {

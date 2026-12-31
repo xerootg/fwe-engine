@@ -201,6 +201,19 @@ fn a_release_then_a_refill_then_a_rearm_answers_bit_identically() -> TestResult 
     Ok(())
 }
 
+/// Locked virtual-memory bytes (`VmLck:`) of this process from `/proc/self/status`, when
+/// readable.
+fn process_locked_bytes() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmLck:") {
+            let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kib.saturating_mul(1024));
+        }
+    }
+    None
+}
+
 #[test]
 fn a_locked_region_unlocks_to_drop_and_locks_to_take() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -248,13 +261,26 @@ fn a_locked_region_unlocks_to_drop_and_locks_to_take() -> TestResult {
     };
     assert_eq!(store_bank.region().memory_lock(), MemoryLock::Locked);
     fill_everything(&mut store_bank, &store)?;
+    let locked_before = process_locked_bytes().ok_or("VmLck unreadable")?;
     let releasable = store_bank.releasable_bytes(0)?;
     let report = store_bank.valve_release(releasable, 0)?;
     assert_eq!(
         report.dropped_bytes, report.freed_bytes,
         "the unlocked pages dropped whole"
     );
+    let locked_dropped = process_locked_bytes().ok_or("VmLck unreadable")?;
+    assert!(
+        locked_before.saturating_sub(locked_dropped) >= report.dropped_bytes / 2,
+        "releasing locked slots must lower VmLck: before={locked_before}, after={locked_dropped}, dropped={}",
+        report.dropped_bytes
+    );
     store_bank.valve_rearm(u64::MAX, usize::MAX)?;
+    let locked_retaken = process_locked_bytes().ok_or("VmLck unreadable")?;
+    assert!(
+        locked_retaken.saturating_sub(locked_dropped) >= report.dropped_bytes / 2,
+        "re-arming locked slots must restore VmLck on the mapping: dropped={locked_dropped}, retaken={locked_retaken}, expected_delta={}",
+        report.dropped_bytes
+    );
     // The re-armed pages are resident and locked again: a refill reads and lands, and the
     // records read back what the file holds.
     fill_everything(&mut store_bank, &store)?;

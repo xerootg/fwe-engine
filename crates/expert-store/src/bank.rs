@@ -434,32 +434,73 @@ impl StoreBank {
         Ok(report)
     }
 
+    /// Claims parked slots for re-arming (at most `max_slots` across all groups and at most
+    /// `budget_bytes` worth, most recently released first) while keeping them parked, and
+    /// returns a [`ClaimedRearm`] token carrying the claimed slots and a cloned [`BankRegion`]
+    /// handle so [`ClaimedRearm::take_pages`] can restore their page lock outside the caller's
+    /// bank mutex before [`Self::finish_valve_rearm`] unparks them.
+    pub fn begin_valve_rearm(
+        &mut self,
+        budget_bytes: u64,
+        max_slots: usize,
+    ) -> Result<ClaimedRearm, Error> {
+        let slots = self
+            .bank
+            .begin_rearm_slots(&self.geometry, budget_bytes, max_slots)?;
+        Ok(ClaimedRearm {
+            slots,
+            region: self.region.clone(),
+        })
+    }
+
+    /// Unparks and demotes to the head of each group's recency list the slots inside
+    /// `claimed` after [`ClaimedRearm::take_pages`] completes.
+    pub fn finish_valve_rearm(&mut self, claimed: ClaimedRearm) -> Result<ValveRearmReport, Error> {
+        let ClaimedRearm { slots, region } = claimed;
+        drop(region);
+        self.bank.finish_rearm_slots(&self.geometry, &slots)?;
+        let mut report = ValveRearmReport {
+            slots_rearmed: 0,
+            rearmed_bytes: 0,
+        };
+        for (group, group_slots) in &slots {
+            let stride = self.geometry.groups()[*group].slot_stride();
+            report.slots_rearmed += group_slots.len();
+            report.rearmed_bytes = report
+                .rearmed_bytes
+                .saturating_add(u64::try_from(group_slots.len())?.saturating_mul(stride));
+        }
+        Ok(report)
+    }
+
+    /// Rolls back [`Self::begin_valve_rearm`], returning claimed slots to `released_order`
+    /// still parked if [`ClaimedRearm::take_pages`] fails.
+    pub fn abort_valve_rearm(&mut self, claimed: ClaimedRearm) -> Result<(), Error> {
+        let ClaimedRearm { slots, region } = claimed;
+        drop(region);
+        Ok(self.bank.abort_rearm_slots(&self.geometry, &slots)?)
+    }
+
     /// Re-arms parked slots, at most `max_slots` of them and at most `budget_bytes` worth
-    /// (the most recently released first), and makes the whole pages of the contiguous runs
-    /// resident again.
+    /// (the most recently released first), and restores the page lock on the contiguous runs
+    /// before unparking them.
     pub fn valve_rearm(
         &mut self,
         budget_bytes: u64,
         max_slots: usize,
     ) -> Result<ValveRearmReport, Error> {
-        let rearmed = self
-            .bank
-            .rearm_slots(&self.geometry, budget_bytes, max_slots)?;
-        let mut report = ValveRearmReport {
-            slots_rearmed: 0,
-            rearmed_bytes: 0,
-        };
-        for (group, slots) in rearmed {
-            let stride = self.geometry.groups()[group].slot_stride();
-            report.slots_rearmed += slots.len();
-            report.rearmed_bytes = report
-                .rearmed_bytes
-                .saturating_add(u64::try_from(slots.len())?.saturating_mul(stride));
-            for (first, last) in contiguous_runs(&slots) {
-                self.region.take_slot_pages(group, first, last)?;
-            }
+        let claimed = self.begin_valve_rearm(budget_bytes, max_slots)?;
+        if claimed.is_empty() {
+            return Ok(ValveRearmReport {
+                slots_rearmed: 0,
+                rearmed_bytes: 0,
+            });
         }
-        Ok(report)
+        if let Err(err) = claimed.take_pages() {
+            let _ = self.abort_valve_rearm(claimed);
+            return Err(err);
+        }
+        self.finish_valve_rearm(claimed)
     }
 
     /// What the bank holds that a snapshot can carry: every landed resident record of every
@@ -574,6 +615,32 @@ pub struct ValveReleaseReport {
     pub slots_released: usize,
     pub freed_bytes: u64,
     pub dropped_bytes: u64,
+}
+
+/// Parked slots claimed by [`StoreBank::begin_valve_rearm`] whose page locks can be restored
+/// outside the bank mutex before [`StoreBank::finish_valve_rearm`] unparks them.
+#[derive(Debug)]
+pub struct ClaimedRearm {
+    slots: Vec<(usize, Vec<u32>)>,
+    region: BankRegion,
+}
+
+impl ClaimedRearm {
+    /// Whether no parked slots fit the re-arm budget.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Re-locks the contiguous slot runs claimed for re-arming without holding a bank mutex.
+    pub fn take_pages(&self) -> Result<(), Error> {
+        for (group, slots) in &self.slots {
+            for (first, last) in contiguous_runs(slots) {
+                self.region.take_slot_pages(*group, first, last)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What a valve re-arm brought back: slots unparked and the slot bytes they weigh.

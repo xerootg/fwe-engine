@@ -544,7 +544,7 @@ pub(crate) fn resolve_expert_valve_args(
 /// `--expert-second-chance` (environment `FWE_EXPERT_STORE_SECOND_CHANCE`, then the `LLAMA_`
 /// one). The half-life is refused when LRU was asked for by name; under LFU the second
 /// chance is validated and ignored, the way the fork's cache treats it. The flags and the
-/// environment are heard only when `--expert-store` is on.
+/// environment are heard when an expert bank (`--expert-store` or `--nvme-p2p`) is on.
 pub(crate) fn resolve_expert_bank_policy_args(
     lfu_half_life: Option<u32>,
     second_chance: Option<u8>,
@@ -1164,15 +1164,37 @@ impl ValveTarget for Bank {
     }
 
     fn rearm(&self, budget_bytes: u64, max_slots: usize) -> ValveRearmReport {
+        let empty = ValveRearmReport {
+            slots_rearmed: 0,
+            rearmed_bytes: 0,
+        };
+        let claimed = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match state.bank.begin_valve_rearm(budget_bytes, max_slots) {
+                Ok(claimed) => claimed,
+                Err(err) => {
+                    eprintln!("expert store: memory valve: re-arming slots failed: {err}");
+                    return empty;
+                }
+            }
+        };
+        if claimed.is_empty() {
+            return empty;
+        }
+        // Page lock restoration runs outside `Bank::state` while the claimed slots remain
+        // parked, so decode and prefill hand-outs never stall behind `mlock2`/`mlock`.
+        let page_res = claimed.take_pages();
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        match state.bank.valve_rearm(budget_bytes, max_slots) {
+        if let Err(err) = page_res {
+            let _ = state.bank.abort_valve_rearm(claimed);
+            eprintln!("expert store: memory valve: re-locking re-armed slots failed: {err}");
+            return empty;
+        }
+        match state.bank.finish_valve_rearm(claimed) {
             Ok(report) => report,
             Err(err) => {
-                eprintln!("expert store: memory valve: re-arming slots failed: {err}");
-                ValveRearmReport {
-                    slots_rearmed: 0,
-                    rearmed_bytes: 0,
-                }
+                eprintln!("expert store: memory valve: finishing slot re-arm failed: {err}");
+                empty
             }
         }
     }
@@ -1672,8 +1694,8 @@ impl RoutedExpertSource for BankedLayer {
                 self.layer
             )));
         }
-        // Applied before anything plans again: nothing protects these experts, and the plan
-        // is never refused once it fits the group's slots.
+        // Applied before the group's next plan: cross-layer eviction is unconstrained, while
+        // the active run's slots stay pinned against concurrent memory-valve releases.
         bank.lookup(lookup, self.layer, RoutingKind::Applied, union)
             .map_err(|err| self.unserved(&err))?;
         *lookups += u64::try_from(lookup.selected()).unwrap_or(u64::MAX);
@@ -2209,6 +2231,49 @@ mod tests {
     }
 
     #[test]
+    fn valve_release_between_retain_and_expert_preserves_the_active_run() -> TestResult {
+        let (_dir, mut banked) = banked()?;
+        let source = banked.take(3)?;
+        let ids = [0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, 8];
+        // Two columns selecting 9 distinct experts fill every slot of layer 3's 9-slot group.
+        let served = source.retain(&ids, 8, 0)?;
+        assert_eq!(served, 2);
+        // A concurrent valve release before `expert()` reads the run releases 1 idle slot
+        // from each of the other 7 groups, while layer 3's active group keeps all 9 slots and
+        // every retained expert `0..9` remains resident.
+        let during_run = ValveTarget::release(&*source.bank, u64::MAX, 0);
+        assert_eq!(during_run.slots_released, 7);
+        let usable_during = source
+            .bank
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bank
+            .usable_slots(source.layer)?;
+        assert_eq!(usable_during, 9);
+        for id in 0..9usize {
+            source.expert(id, &mut |_| true)?;
+        }
+        // Once the next `retain` on layer 3's group selects 8 experts, the 1 slot outside
+        // the new active run is unpinned and releases down to `keep_min` (`n_used = 8`).
+        assert_eq!(source.retain(&[0, 1, 2, 3, 4, 5, 6, 7], 8, 0)?, 1);
+        let after_next = ValveTarget::release(&*source.bank, u64::MAX, 0);
+        assert_eq!(after_next.slots_released, 1);
+        let usable_after = source
+            .bank
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bank
+            .usable_slots(source.layer)?;
+        assert_eq!(usable_after, 8);
+        for id in 0..8usize {
+            source.expert(id, &mut |_| true)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_panic_inside_a_hand_out_poisons_the_bank_and_the_next_ask_names_it() -> TestResult {
         let (_dir, mut banked) = banked()?;
         let source = banked.take(3)?;
@@ -2437,6 +2502,105 @@ mod tests {
             }
         );
         assert_eq!(policy(true)?, EvictionPolicy::Lru { second_chance: 0 });
+
+        // `with_bank_policy` propagates custom LFU half-life and LRU `second_chance` into
+        // `policy()` for both `--expert-store` and `--nvme-p2p`.
+        let custom_hl = NonZeroU32::new(4096).ok_or("custom half-life")?;
+        let lfu_opts = ExpertStoreOptions::new(store.clone(), None, Some(records(9)?), false)?
+            .with_bank_policy(custom_hl, 3);
+        assert_eq!(
+            lfu_opts.policy(),
+            EvictionPolicy::Lfu {
+                half_life: custom_hl
+            }
+        );
+        let lru_opts = ExpertStoreOptions::new(store, None, Some(records(9)?), true)?
+            .with_bank_policy(custom_hl, 3);
+        assert_eq!(lru_opts.policy(), EvictionPolicy::Lru { second_chance: 3 });
+        let p2p_lru = ExpertStoreOptions::new_nvme_p2p(
+            "0000:02:00.0".to_owned(),
+            None,
+            None,
+            Some(records(9)?),
+            true,
+        )?
+        .with_bank_policy(custom_hl, 5);
+        assert_eq!(p2p_lru.policy(), EvictionPolicy::Lru { second_chance: 5 });
+
+        // Both `generate` and `serve` accept `--expert-second-chance` / `--expert-lfu-half-life`
+        // alongside `--nvme-p2p` (matching `--expert-bank-lru`), while `glm5-next` refuses an
+        // active `--expert-reserve-mib` valve paired with `--gpu-backend hip`.
+        let fixture = fixture()?;
+        for run in [
+            run_generate(&[
+                fixture.gguf.display().to_string(),
+                "--prompt-ids".to_owned(),
+                "7".to_owned(),
+                "--nvme-p2p".to_owned(),
+                "0000:02:00.0".to_owned(),
+                "--expert-bank-records".to_owned(),
+                "9".to_owned(),
+                "--expert-bank-lru".to_owned(),
+                "--expert-second-chance".to_owned(),
+                "3".to_owned(),
+            ])
+            .err()
+            .map(|err| err.to_string()),
+            crate::serve::cmd_serve(&[
+                fixture.gguf.display().to_string(),
+                "--nvme-p2p".to_owned(),
+                "0000:02:00.0".to_owned(),
+                "--expert-bank-records".to_owned(),
+                "9".to_owned(),
+                "--expert-bank-lru".to_owned(),
+                "--expert-second-chance".to_owned(),
+                "3".to_owned(),
+            ])
+            .err()
+            .map(|err| err.to_string()),
+        ] {
+            let err = run.ok_or("expected nvme-p2p loader refusal after CLI policy parse")?;
+            assert!(
+                !err.contains("tune the policy of `--expert-store`"),
+                "CLI must accept policy flags with --nvme-p2p: {err}"
+            );
+        }
+        for run in [
+            run_generate(&[
+                fixture.gguf.display().to_string(),
+                "--prompt-ids".to_owned(),
+                "7".to_owned(),
+                "--expert-store".to_owned(),
+                fixture.store.display().to_string(),
+                "--expert-bank-records".to_owned(),
+                "9".to_owned(),
+                "--expert-reserve-mib".to_owned(),
+                "64".to_owned(),
+                "--gpu-backend".to_owned(),
+                "hip".to_owned(),
+            ])
+            .err()
+            .map(|err| err.to_string()),
+            crate::serve::cmd_serve(&[
+                fixture.gguf.display().to_string(),
+                "--expert-store".to_owned(),
+                fixture.store.display().to_string(),
+                "--expert-bank-records".to_owned(),
+                "9".to_owned(),
+                "--expert-reserve-mib".to_owned(),
+                "64".to_owned(),
+                "--gpu-backend".to_owned(),
+                "hip".to_owned(),
+            ])
+            .err()
+            .map(|err| err.to_string()),
+        ] {
+            let err = run.ok_or("expected --gpu-backend hip + --expert-reserve-mib refusal")?;
+            assert!(
+                err.contains("`--expert-reserve-mib` is not supported with `--gpu-backend hip`"),
+                "{err}"
+            );
+        }
         Ok(())
     }
 
