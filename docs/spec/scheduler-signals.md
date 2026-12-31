@@ -80,7 +80,7 @@ endpoint is open. The response is `application/json`.
 | `model.id` | string | The model identifier the server answers with (its served alias). |
 | `model.weights` | string | Opaque weights-identity digest: the same weight files produce the same value. It is a sampled digest, not an integrity check. See [Weights identity and arithmetic order](#weights-identity-and-arithmetic-order). |
 | `model.order_id` | string or null | The arithmetic-order identifier of the one backend that holds all compute and state after load, or `null` otherwise. See the same section. |
-| `draining` | boolean | True from the moment a graceful shutdown begins (`§Lifecycle`): an explicit shutdown request, a `SIGINT`/`SIGTERM` delivered to the process, or the slot worker gone. The server accepts no new work. |
+| `draining` | boolean | True from the moment a graceful shutdown begins (`§Lifecycle`): an explicit shutdown request, the first `SIGINT`/`SIGTERM` delivered after serving begins, or the slot worker gone. The server accepts no new work. |
 | `instance` | string | 16 lower-case hex characters drawn when the server process starts. A different value means a different process: nothing a router learned from an earlier instance applies. |
 | `queue_depth` | integer | Requests the HTTP layer has accepted that the worker has not yet admitted. A request counts from the moment its job exists, before it is sent to the worker, and stops counting when the worker admits it (or evaluates its pin) or the send is refused. An unpinned request that the worker defers — while every fitting conversation is busy, or while the remaining free slots are reserved for a higher client class — is held by the worker and keeps counting until it is admitted. |
 | `slots[].id` | integer | Conversation index, stable while the server runs. |
@@ -573,16 +573,26 @@ response keeps its own definitions and is not derived from them.
 
 ## Lifecycle
 
-A graceful shutdown starts when the process receives `SIGINT` or `SIGTERM` (installed
-explicitly via `sigaction`, so the signal is delivered even when `fwe serve` runs as
-PID 1 in a container; a second signal only latches, never aborting an in-progress
-drain or cache flush), or when the slot worker exits for any reason — every job
-sender was dropped, or the worker thread panicked. `draining` becomes true at that
-moment, and a send to the worker that finds it gone marks it too.
+During startup (while the checkpoint and expert store are still loading), `fwe serve`
+installs explicit `sigaction` handlers for `SIGINT` and `SIGTERM` that terminate the
+process immediately with status `128 + signal`, so `Ctrl-C` or a container stop never
+waits out a multi-minute load (including when `fwe serve` runs as PID 1 in a container,
+where default signal dispositions are ignored).
+
+Once the listener is bound and serving begins, a graceful shutdown starts when the
+process receives its first `SIGINT` or `SIGTERM` (a second `SIGINT` or `SIGTERM` during
+the drain force-exits immediately with status `128 + signal`, matching the reference
+server; staged `.tmp` disk-cache files are cleaned up on the next startup), or when the
+slot worker exits for any reason — every job sender was dropped, or the worker thread
+panicked. `draining` becomes true at that moment, and a send to the worker that finds
+it gone marks it too.
 
 `fwe serve --shutdown-timeout-ms MS` (environment fallback `FWE_SHUTDOWN_TIMEOUT_MS`,
-default `25000`, sized to sit well inside a 30 s container stop window) bounds the
-drain; `0` cancels already-admitted requests immediately. While draining:
+default `25000`, sized inside Kubernetes' default 30 s `terminationGracePeriodSeconds`;
+under plain `docker stop`, whose default timeout is 10 s, raise `--time` /
+`stop_grace_period` above `--shutdown-timeout-ms` plus flush time or lower
+`--shutdown-timeout-ms`) bounds the drain; `0` cancels already-admitted requests
+immediately. While draining:
 
 - `GET /health` (unauthenticated) answers `503 Service Unavailable` with
   `{"status":"draining"}` at once, and `HEAD /health` answers the same with no body;
@@ -592,8 +602,8 @@ drain; `0` cancels already-admitted requests immediately. While draining:
   refused with `503 Service Unavailable` (`unavailable_error` on the OpenAI routes,
   `overloaded_error` on `/v1/messages`, message "inference worker is shutting down");
 - requests that were already admitted finish all of their tokens within the drain
-  budget, their HTTP responses are written in full, and the acceptor stops taking
-  connections;
+  budget, the acceptor stops taking new connections, and open HTTP connections are
+  given up to 250 ms after the worker exits to finish writing their responses;
 - when the budget expires with requests still active, they are cancelled and retired —
   their unfinished conversation state is never persisted — and their clients receive
   `503 Service Unavailable` (before the response headers, or as an in-stream error

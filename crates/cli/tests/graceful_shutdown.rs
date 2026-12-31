@@ -69,6 +69,14 @@ fn write_fixture(dir: &Path) -> Result<std::path::PathBuf, Box<dyn std::error::E
 /// Spawns `fwe serve` on an ephemeral port, parses the bound address from its stderr
 /// listening line (no port race), and waits for `/health` to answer `200`.
 fn spawn_server(gguf: &Path, cache_dir: &Path) -> Result<Server, Box<dyn std::error::Error>> {
+    spawn_server_with_alias(gguf, cache_dir, "tiny-glm5")
+}
+
+fn spawn_server_with_alias(
+    gguf: &Path,
+    cache_dir: &Path,
+    alias: &str,
+) -> Result<Server, Box<dyn std::error::Error>> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fwe"))
         .arg("serve")
         .arg(gguf)
@@ -77,10 +85,12 @@ fn spawn_server(gguf: &Path, cache_dir: &Path) -> Result<Server, Box<dyn std::er
             "127.0.0.1",
             "--port",
             "0",
+            "--alias",
+            alias,
             "--threads",
             "2",
             "--max-seq-len",
-            "256",
+            "512",
             "--parallel",
             "1",
             "--cache-ram",
@@ -303,9 +313,12 @@ fn sigterm_and_sigint_shut_down_cleanly_and_flush_the_disk_cache() -> TestResult
         "the second conversation restored from its flushed entry"
     );
 
-    // The cold reference: a third server with an empty cache directory.
+    // The cold reference: a third server with an empty cache directory (and a large
+    // alias so an unread SSE stream fills socket + channel buffers well before the
+    // generation cap, keeping an active request mid-drain on any CPU speed).
     let reference_dir = tmp.path().join("reference-cache");
-    let reference = spawn_server(&gguf, &reference_dir)?;
+    let padded_alias = "m".repeat(16_384);
+    let mut reference = spawn_server_with_alias(&gguf, &reference_dir, &padded_alias)?;
     let (cold1, _) = complete(reference.addr, &continuation1, 8)?;
     let (cold2, _) = complete(reference.addr, &continuation2, 8)?;
     assert_eq!(text1, cold1, "the restored continuation is bit-identical");
@@ -320,6 +333,67 @@ fn sigterm_and_sigint_shut_down_cleanly_and_flush_the_disk_cache() -> TestResult
         "SIGINT exits cleanly"
     );
     assert!(started.elapsed() < EXIT_LIMIT);
-    drop(reference);
+
+    // While an active request is draining (held open by a grammar that forbids early EOS
+    // and an unread SSE socket that backpressures the stream well inside the 15 s drain
+    // budget), the first SIGINT enters graceful drain (`/health` -> 503 draining) and a
+    // second SIGINT force-exits immediately with `130` (`128 + SIGINT`).
+    let grammar = format!(
+        "root ::= {}",
+        std::iter::repeat_n("\"a\"", 360)
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let stream_body = serde_json::json!({
+        "prompt": "Hold drain",
+        "max_tokens": 350,
+        "stream": true,
+        "temperature": 0.0,
+        "seed": 1,
+        "grammar": grammar,
+    })
+    .to_string();
+    let mut held_stream = TcpStream::connect(reference.addr)?;
+    held_stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    write!(
+        held_stream,
+        "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Authorization: Bearer {API_KEY}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream_body}",
+        stream_body.len()
+    )?;
+    let mut status_buf = [0_u8; 15];
+    held_stream.read_exact(&mut status_buf)?;
+    assert_eq!(&status_buf, b"HTTP/1.1 200 OK");
+
+    send_shutdown_signal(reference.id(), ShutdownSignalKind::Interrupt)?;
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let resp = get(reference.addr, "/health")?;
+        if status_of(&resp)? == 503 {
+            assert_eq!(body_of(&resp)?, r#"{"status":"draining"}"#);
+            break;
+        }
+        if Instant::now() > drain_deadline {
+            return Err("reference server never entered 503 draining on first SIGINT".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        reference.guard.0.try_wait()?.is_none(),
+        "first SIGINT must drain rather than terminate while the active stream is held"
+    );
+
+    let force_started = Instant::now();
+    send_shutdown_signal(reference.id(), ShutdownSignalKind::Interrupt)?;
+    assert_eq!(
+        reference.wait_exit(Duration::from_secs(3))?,
+        Some(130),
+        "second SIGINT during drain must force-exit immediately with 130"
+    );
+    assert!(
+        force_started.elapsed() < Duration::from_secs(3),
+        "second SIGINT exited promptly instead of waiting out the 15 s drain budget"
+    );
+    drop(held_stream);
     Ok(())
 }

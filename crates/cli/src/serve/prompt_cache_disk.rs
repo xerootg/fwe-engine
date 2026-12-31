@@ -1110,6 +1110,8 @@ struct WriteQueue {
 struct QueueShared {
     queue: Mutex<WriteQueue>,
     cv: Condvar,
+    #[cfg(test)]
+    pre_write_delay_ms: std::sync::atomic::AtomicU64,
 }
 
 fn lock_queue(queue: &QueueShared) -> MutexGuard<'_, WriteQueue> {
@@ -1186,6 +1188,8 @@ impl PromptCacheDisk {
         let queue = Arc::new(QueueShared {
             queue: Mutex::new(WriteQueue::default()),
             cv: Condvar::new(),
+            #[cfg(test)]
+            pre_write_delay_ms: std::sync::atomic::AtomicU64::new(0),
         });
         let writer = if queue_max > 0 {
             Some(
@@ -1514,6 +1518,17 @@ impl PromptCacheDisk {
         lock_core(&self.shared).seq_next = seq;
     }
 
+    /// Delays each background writer write before it reserves its sequence number, so
+    /// tests can deterministically exercise ordering between queued background spills
+    /// and reserved shutdown-flush writes.
+    #[cfg(test)]
+    pub(super) fn set_pre_write_delay_for_test(&self, delay: std::time::Duration) {
+        let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
+        self.queue
+            .pre_write_delay_ms
+            .store(ms, std::sync::atomic::Ordering::Release);
+    }
+
     /// Overrides the free-space source (test hook for deterministic eviction cases; the
     /// cache must be synchronous, `queue_max == 0`, so no writer thread shares it).
     #[cfg(test)]
@@ -1650,6 +1665,15 @@ fn writer_loop(shared: Arc<DiskShared>, queue: Arc<QueueShared>) {
             }
         };
         let in_flight = InFlightWriteGuard::new(&queue);
+        #[cfg(test)]
+        {
+            let ms = queue
+                .pre_write_delay_ms
+                .load(std::sync::atomic::Ordering::Acquire);
+            if ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+        }
         let inserted_seq = shared.stage_and_publish(&payload).map(|meta| {
             let seq = meta.seq;
             shared.insert_entry(meta);

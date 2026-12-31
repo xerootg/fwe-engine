@@ -76,11 +76,15 @@ pub(super) const DEFAULT_CACHE_RAM_MIB: i64 = 8192;
 /// (`--checkpoint-min-step` / `FWE_CHECKPOINT_MIN_STEP`).
 pub(super) const DEFAULT_CHECKPOINT_MIN_STEP: usize = 8192;
 /// Default graceful-shutdown drain budget in milliseconds
-/// (`--shutdown-timeout-ms` / `FWE_SHUTDOWN_TIMEOUT_MS`), sized to sit well inside a
-/// 30 s container stop window.
+/// (`--shutdown-timeout-ms` / `FWE_SHUTDOWN_TIMEOUT_MS`), sized to sit inside
+/// Kubernetes' default 30 s `terminationGracePeriodSeconds` (under plain `docker stop`,
+/// whose default timeout is 10 s, raise `--time` / `stop_grace_period` above the drain
+/// budget plus flush time or pass a smaller `--shutdown-timeout-ms`).
 pub(super) const DEFAULT_SHUTDOWN_TIMEOUT_MS: u64 = 25_000;
 /// Pause between idle shutdown polls while the worker waits for work.
 const IDLE_SHUTDOWN_POLL: Duration = Duration::from_millis(10);
+/// Maximum wait inside the non-blocking acceptor poll before re-checking `accept_stop`.
+const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 const REJECT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -177,8 +181,8 @@ impl DefaultSamplingConfig {
 
 /// The server's graceful-shutdown trigger: an explicit request (tests and worker
 /// callers) and, when installed, the latched OS signal watch (`SIGINT` / `SIGTERM`).
-/// Once fired it stays fired: the handler only latches a count, so a second signal
-/// never aborts an in-progress drain or cache flush.
+/// Once serving begins, the first signal latches this watch for a graceful drain and
+/// prompt-cache flush; a second signal force-exits immediately.
 #[derive(Debug, Clone)]
 pub(super) struct ShutdownSignal {
     requested: Arc<AtomicBool>,
@@ -391,11 +395,9 @@ struct SharedState {
     request_counter: AtomicU64,
     /// Server metrics the slot worker feeds and `/metrics` renders.
     metrics: Mutex<MetricsState>,
-    /// Flipped before the acceptor thread is joined, so `listener.incoming()` stops
-    /// accepting instead of blocking on the next connection forever.
+    /// Flipped before the acceptor thread is joined, so the bounded non-blocking accept
+    /// poll exits promptly without needing a self-connect wake probe.
     accept_stop: AtomicBool,
-    /// The bound listener's address, used to wake the acceptor with a probe connection.
-    listen_addr: Option<std::net::SocketAddr>,
     /// The acceptor thread, taken and joined by [`SharedState::stop_http`].
     accept_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Pairs with `conns_cv` to wake [`SharedState::stop_http`] when the last open
@@ -446,14 +448,12 @@ impl SharedState {
     }
 
     /// Stops the acceptor and waits up to `max_wait` for every open connection to
-    /// finish: flips `accept_stop`, wakes the blocked `listener.incoming()` with a
-    /// short-lived probe connection, joins the acceptor thread, then waits on the
-    /// connection condvar until `active_conns` reaches zero or the wait expires.
+    /// finish: flips `accept_stop`, joins the non-blocking acceptor thread (which wakes
+    /// from its bounded readiness poll within [`ACCEPT_POLL_INTERVAL`] regardless of
+    /// interface reachability), then waits on the connection condvar until
+    /// `active_conns` reaches zero or `max_wait` expires.
     pub(super) fn stop_http(&self, max_wait: Duration) {
         self.accept_stop.store(true, Ordering::Release);
-        if let Some(addr) = self.listen_addr {
-            let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(50));
-        }
         let handle = self
             .accept_thread
             .lock()
@@ -1477,10 +1477,12 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             }
             "--shutdown-timeout-ms" => {
                 i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--shutdown-timeout-ms requires a value")?;
                 shutdown_timeout_ms = Some(
-                    args.get(i)
-                        .ok_or("--shutdown-timeout-ms requires a value")?
-                        .parse()?,
+                    raw.parse::<u64>()
+                        .map_err(|err| format!("invalid --shutdown-timeout-ms `{raw}`: {err}"))?,
                 );
             }
             "--parallel" => {
@@ -1728,9 +1730,6 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let cache_ram = resolve_cache_ram(cache_ram_mib, |k| std::env::var(k).ok())?;
     let shutdown_timeout =
         resolve_shutdown_timeout(shutdown_timeout_ms, |k| std::env::var(k).ok())?;
-    // The latched SIGINT/SIGTERM handlers go in before the model is opened, so a signal
-    // arriving during a long load still ends in a clean exit instead of a default kill.
-    let signal_watch = fwe_formats::signal_os::watch_shutdown_signals()?;
     let disk_settings = resolve_disk_cache(disk_flags, |k| std::env::var(k).ok())?;
     let sched = resolve_sched_policy(sched_flags)?;
     if default_max_tokens == 0 {
@@ -1829,6 +1828,10 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         .checked_mul(1024 * 1024)
         .ok_or("--gpu-vram-mib overflow")?;
 
+    // Arm immediate `128 + sig` termination on SIGINT/SIGTERM while the checkpoint and
+    // expert store load, so Ctrl-C or a container stop during a multi-minute load exits
+    // at once (including when running as PID 1, where default dispositions are ignored).
+    let mut shutdown_guard = fwe_formats::signal_os::arm_process_shutdown()?;
     let t_load = Instant::now();
     let registry = ModelLoaderRegistry::builtin()?;
     let (arch, checkpoint) = ModelCheckpoint::open(gguf_path)?;
@@ -1871,10 +1874,6 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             "--parallel above 1 needs multi-slot conversation state, which this single-conversation GPU backend does not support"
                 .into(),
         );
-    }
-    if signal_watch.is_triggered() {
-        eprintln!("fwe serve: shutdown requested during startup, exiting");
-        return Ok(());
     }
     let order_id = serve_order_id(compute_placement);
     let cache_key = build_engine_disk_cache_key(
@@ -1932,6 +1931,10 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     );
 
     let listener = TcpListener::bind((host.as_str(), port))?;
+    // Switch from immediate startup exit to latched graceful drain before publishing
+    // the listening address or accepting connections: the first signal drains active
+    // requests and flushes the prompt cache, and a second signal force-exits.
+    let signal_watch = shutdown_guard.enter_graceful_drain();
     eprintln!("fwe serve listening on http://{}", listener.local_addr()?);
 
     let tokenizer = Arc::new(tokenizer);
@@ -1996,10 +1999,10 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     {
         slot.set_disk_prompt_cache(disk);
     }
-    run_slot_worker(&mut slot, &shared, &jobs);
-    // The worker is gone: stop the acceptor, give in-flight HTTP responses a moment to
-    // finish their writes, then drop the slot — stopping the disk writer and releasing
-    // the cache directory's lock — before the clean exit.
+    run_slot_worker(&mut slot, &shared, jobs);
+    // The worker has returned and dropped the job receiver: stop the acceptor, give
+    // in-flight HTTP responses up to 250 ms to finish their writes, then drop the slot
+    // — stopping the disk writer and releasing the cache directory's lock — before exit.
     shared.stop_http(Duration::from_millis(250));
     drop(slot);
     Ok(())
@@ -2130,7 +2133,7 @@ fn start_http(
                 .map_err(|err| format!("grammar vocabulary: {err}"))
         })
         .map_err(io::Error::other)?;
-    let listen_addr = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
     let shared = Arc::new(SharedState {
         cfg,
         tokenizer,
@@ -2145,7 +2148,6 @@ fn start_http(
         request_counter: AtomicU64::new(1),
         metrics: Mutex::new(metrics),
         accept_stop: AtomicBool::new(false),
-        listen_addr: Some(listen_addr),
         accept_thread: Mutex::new(None),
         conns_lock: Mutex::new(()),
         conns_cv: Condvar::new(),
@@ -2155,14 +2157,32 @@ fn start_http(
     let accept_handle = std::thread::Builder::new()
         .name("fwe-accept".into())
         .spawn(move || {
-            for incoming in listener.incoming() {
+            loop {
                 if accept_state.accept_stop.load(Ordering::Acquire) {
                     break;
                 }
-                let mut stream = match incoming {
-                    Ok(s) => s,
+                let mut stream = match listener.accept() {
+                    Ok((s, _peer)) => {
+                        if let Err(err) = s.set_nonblocking(false) {
+                            eprintln!("accept configure error: {err}");
+                            continue;
+                        }
+                        s
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        if let Err(poll_err) = fwe_formats::signal_os::poll_listener_readable(
+                            &listener,
+                            ACCEPT_POLL_INTERVAL,
+                        ) {
+                            eprintln!("accept poll error: {poll_err}");
+                            std::thread::sleep(ACCEPT_POLL_INTERVAL);
+                        }
+                        continue;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(err) => {
                         eprintln!("accept error: {err}");
+                        std::thread::sleep(ACCEPT_POLL_INTERVAL);
                         continue;
                     }
                 };
@@ -2560,6 +2580,13 @@ fn refuse_queued_jobs_for_shutdown(jobs: &mpsc::Receiver<InferenceJob>) -> bool 
     open
 }
 
+/// Flushes idle conversations and the RAM prompt cache to the disk tier, then refuses
+/// any job that entered `jobs` while the flush ran before dropping the receiver.
+fn finish_worker_shutdown(engine: &mut dyn SlotEngine, jobs: mpsc::Receiver<InferenceJob>) {
+    engine.shutdown_flush();
+    let _ = refuse_queued_jobs_for_shutdown(&jobs);
+}
+
 /// Runs queued jobs on `engine` until every job sender is gone, or until a graceful
 /// shutdown drains them within `cfg.shutdown_timeout`.
 ///
@@ -2578,13 +2605,13 @@ fn refuse_queued_jobs_for_shutdown(jobs: &mpsc::Receiver<InferenceJob>) -> bool 
 /// On a graceful shutdown ([`SharedState::is_draining`]) the worker stops admitting at once,
 /// refuses every unstarted request (queued or deferred), lets already-admitted requests
 /// finish within the drain budget, then flushes idle conversations and the RAM prompt cache
-/// to the disk tier before exiting. When the budget expires with requests still active, they
-/// are cancelled and retired — their unfinished state is never persisted — and their clients
-/// receive `503`.
+/// to the disk tier and drops `jobs` before exiting. When the budget expires with requests
+/// still active, they are cancelled and retired — their unfinished state is never persisted
+/// — and their clients receive `503`.
 fn run_slot_worker(
     engine: &mut dyn SlotEngine,
     shared: &SharedState,
-    jobs: &mpsc::Receiver<InferenceJob>,
+    jobs: mpsc::Receiver<InferenceJob>,
 ) {
     let _drain = DrainOnExit(&shared.draining);
     let capacity = engine.capacity();
@@ -2604,7 +2631,7 @@ fn run_slot_worker(
         // request so their clients see `503` immediately, and admit nothing further.
         if shared.is_draining() {
             draining_since.get_or_insert_with(Instant::now);
-            open = refuse_queued_jobs_for_shutdown(jobs) && open;
+            open = refuse_queued_jobs_for_shutdown(&jobs) && open;
             for w in waiting.drain(..) {
                 refuse_unstarted_for_shutdown(w.job);
             }
@@ -2629,7 +2656,7 @@ fn run_slot_worker(
                     if shared.is_draining() {
                         draining_since.get_or_insert_with(Instant::now);
                         refuse_unstarted_for_shutdown(job);
-                        open = refuse_queued_jobs_for_shutdown(jobs) && open;
+                        open = refuse_queued_jobs_for_shutdown(&jobs) && open;
                         for w in waiting.drain(..) {
                             refuse_unstarted_for_shutdown(w.job);
                         }
@@ -2723,7 +2750,7 @@ fn run_slot_worker(
 
         if active.is_empty() {
             if draining_since.is_some() || !open {
-                engine.shutdown_flush();
+                finish_worker_shutdown(engine, jobs);
                 return;
             }
             continue;
@@ -2751,7 +2778,7 @@ fn run_slot_worker(
                 ));
             }
             drain_round_metrics(engine, shared, &[]);
-            engine.shutdown_flush();
+            finish_worker_shutdown(engine, jobs);
             return;
         }
         if !ready.iter().copied().any(std::convert::identity) {
