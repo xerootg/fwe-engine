@@ -8,6 +8,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use fwe_core::attention::{AttentionError, KvCacheView, KvPrecision};
+use fwe_core::elastic::{ElasticAllocError, ElasticAllocator, ElasticSlice};
 
 static NEXT_CACHE_ID: AtomicU64 = AtomicU64::new(1);
 use fwe_core::config::{AttentionSpec, LayerIndex, LayerKind, ModelConfig};
@@ -21,15 +22,30 @@ const F16_MAX_FINITE: f32 = 65_504.0;
 /// Maximum finite magnitude representable in a `Q8_0` block without f16 scale overflow.
 const Q8_0_MAX_FINITE: f32 = F16_MAX_FINITE * 127.0;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum KvBacking {
-    F32 { keys: Vec<f32>, values: Vec<f32> },
-    F16 { keys: Vec<u16>, values: Vec<u16> },
-    Q8_0 { keys: Vec<u8>, values: Vec<u8> },
+    F32 {
+        keys: Box<dyn ElasticSlice<f32>>,
+        values: Box<dyn ElasticSlice<f32>>,
+    },
+    F16 {
+        keys: Box<dyn ElasticSlice<u16>>,
+        values: Box<dyn ElasticSlice<u16>>,
+    },
+    Q8_0 {
+        keys: Box<dyn ElasticSlice<u8>>,
+        values: Box<dyn ElasticSlice<u8>>,
+    },
 }
 
 /// Pre-allocated KV cache buffer for one full-attention layer up to `max_seq_len`.
-#[derive(Debug, Clone)]
+///
+/// The backing storage is elastic: an allocator decides whether the whole `max_seq_len`
+/// span is committed up front (the default eager allocator, matching the historical
+/// behavior) or committed per token through [`Self::reserve_tokens`] as the sequence
+/// grows. Newly committed tokens read as zero, and a shrink past them releases their
+/// backing; the visible `[0..seq_len]` window never changes meaning.
+#[derive(Debug)]
 pub struct LayerKvBuffer {
     spec: AttentionSpec,
     precision: KvPrecision,
@@ -45,28 +61,47 @@ impl LayerKvBuffer {
         max_seq_len: usize,
         precision: KvPrecision,
     ) -> Result<Self, CacheError> {
+        Self::new_with_allocator(
+            spec,
+            max_seq_len,
+            precision,
+            &fwe_core::elastic::EagerHeapAllocator,
+        )
+    }
+
+    /// Allocates the KV cache over `allocator`'s backing. The whole `max_seq_len` capacity
+    /// is reserved; the allocator decides how much of it is committed now (the eager
+    /// allocator commits everything, elastic allocators start empty and grow through
+    /// [`Self::reserve_tokens`] and the auto-commit inside [`Self::append_token`]).
+    pub fn new_with_allocator(
+        spec: AttentionSpec,
+        max_seq_len: usize,
+        precision: KvPrecision,
+        allocator: &dyn ElasticAllocator,
+    ) -> Result<Self, CacheError> {
         if max_seq_len == 0 {
             return Err(CacheError::ZeroMaxSeqLen);
         }
+        let kv_heads = spec.num_key_value_heads();
         let backing = match precision {
             KvPrecision::F32 => {
                 let elems = max_seq_len
-                    .checked_mul(spec.num_key_value_heads())
+                    .checked_mul(kv_heads)
                     .and_then(|v| v.checked_mul(spec.head_dim()))
                     .ok_or(CacheError::CapacityOverflow)?;
                 KvBacking::F32 {
-                    keys: vec![0.0_f32; elems],
-                    values: vec![0.0_f32; elems],
+                    keys: allocator.alloc_f32(elems, 0).map_err(CacheError::Elastic)?,
+                    values: allocator.alloc_f32(elems, 0).map_err(CacheError::Elastic)?,
                 }
             }
             KvPrecision::F16 => {
                 let elems = max_seq_len
-                    .checked_mul(spec.num_key_value_heads())
+                    .checked_mul(kv_heads)
                     .and_then(|v| v.checked_mul(spec.head_dim()))
                     .ok_or(CacheError::CapacityOverflow)?;
                 KvBacking::F16 {
-                    keys: vec![0u16; elems],
-                    values: vec![0u16; elems],
+                    keys: allocator.alloc_u16(elems, 0).map_err(CacheError::Elastic)?,
+                    values: allocator.alloc_u16(elems, 0).map_err(CacheError::Elastic)?,
                 }
             }
             KvPrecision::Q8_0 => {
@@ -74,12 +109,16 @@ impl LayerKvBuffer {
                     .head_bytes(spec.head_dim())
                     .map_err(CacheError::Attention)?;
                 let total_bytes = max_seq_len
-                    .checked_mul(spec.num_key_value_heads())
+                    .checked_mul(kv_heads)
                     .and_then(|v| v.checked_mul(head_bytes))
                     .ok_or(CacheError::CapacityOverflow)?;
                 KvBacking::Q8_0 {
-                    keys: vec![0u8; total_bytes],
-                    values: vec![0u8; total_bytes],
+                    keys: allocator
+                        .alloc_u8(total_bytes, 0)
+                        .map_err(CacheError::Elastic)?,
+                    values: allocator
+                        .alloc_u8(total_bytes, 0)
+                        .map_err(CacheError::Elastic)?,
                 }
             }
         };
@@ -112,14 +151,100 @@ impl LayerKvBuffer {
         self.max_seq_len
     }
 
-    /// Total heap bytes backing both key and value buffers.
+    /// Bytes physically backing both key and value buffers right now: the committed
+    /// span, not the reserved capacity (identical for the eager allocator).
     #[must_use]
     pub fn allocated_bytes(&self) -> usize {
+        self.committed_bytes()
+    }
+
+    /// Bytes physically backing the committed key and value windows.
+    #[must_use]
+    pub fn committed_bytes(&self) -> usize {
         match &self.backing {
-            KvBacking::F32 { keys, values } => (keys.len() + values.len()) * 4,
-            KvBacking::F16 { keys, values } => (keys.len() + values.len()) * 2,
-            KvBacking::Q8_0 { keys, values } => keys.len() + values.len(),
+            KvBacking::F32 { keys, values } => keys
+                .committed_bytes()
+                .saturating_add(values.committed_bytes()),
+            KvBacking::F16 { keys, values } => keys
+                .committed_bytes()
+                .saturating_add(values.committed_bytes()),
+            KvBacking::Q8_0 { keys, values } => keys
+                .committed_bytes()
+                .saturating_add(values.committed_bytes()),
         }
+    }
+
+    /// Exact per-token byte cost of both key and value buffers at this buffer's precision.
+    #[must_use]
+    pub fn bytes_per_token(&self) -> usize {
+        let token_stride = self.spec.num_key_value_heads() * self.spec.head_dim();
+        let per_token = match self.precision {
+            KvPrecision::F32 => token_stride * 4,
+            KvPrecision::F16 => token_stride * 2,
+            KvPrecision::Q8_0 => (token_stride / QK8_0) * Q8_0_BLOCK_BYTES,
+        };
+        per_token.saturating_mul(2)
+    }
+
+    /// Committed storage units per token for ONE buffer: elements for the `f32`/`f16`
+    /// slices, bytes for the `Q8_0` byte slices.
+    fn elems_per_token(&self) -> usize {
+        let token_stride = self.spec.num_key_value_heads() * self.spec.head_dim();
+        match self.precision {
+            KvPrecision::F32 | KvPrecision::F16 => token_stride,
+            KvPrecision::Q8_0 => (token_stride / QK8_0) * Q8_0_BLOCK_BYTES,
+        }
+    }
+
+    /// Commits physical backing for at least `target_tokens` tokens of both buffers.
+    /// Idempotent below the committed length; fails when `target_tokens > max_seq_len`.
+    pub fn reserve_tokens(&mut self, target_tokens: usize) -> Result<(), CacheError> {
+        if target_tokens > self.max_seq_len {
+            return Err(CacheError::SequenceFull {
+                max_seq_len: self.max_seq_len,
+            });
+        }
+        let per_token = self.elems_per_token();
+        let elems = target_tokens.saturating_mul(per_token);
+        match &mut self.backing {
+            KvBacking::F32 { keys, values } => {
+                keys.commit_to(elems).map_err(CacheError::Elastic)?;
+                values.commit_to(elems).map_err(CacheError::Elastic)?;
+            }
+            KvBacking::F16 { keys, values } => {
+                keys.commit_to(elems).map_err(CacheError::Elastic)?;
+                values.commit_to(elems).map_err(CacheError::Elastic)?;
+            }
+            KvBacking::Q8_0 { keys, values } => {
+                keys.commit_to(elems).map_err(CacheError::Elastic)?;
+                values.commit_to(elems).map_err(CacheError::Elastic)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Releases backing for tokens past `keep_tokens`, never touching the active
+    /// `[0..seq_len]` window: `keep_tokens` is clamped up to `seq_len` and down to
+    /// `max_seq_len` before shrinking.
+    pub fn shrink_tokens(&mut self, keep_tokens: usize) -> Result<(), CacheError> {
+        let keep = keep_tokens.max(self.seq_len).min(self.max_seq_len);
+        let per_token = self.elems_per_token();
+        let elems = keep.saturating_mul(per_token);
+        match &mut self.backing {
+            KvBacking::F32 { keys, values } => {
+                keys.shrink_to(elems).map_err(CacheError::Elastic)?;
+                values.shrink_to(elems).map_err(CacheError::Elastic)?;
+            }
+            KvBacking::F16 { keys, values } => {
+                keys.shrink_to(elems).map_err(CacheError::Elastic)?;
+                values.shrink_to(elems).map_err(CacheError::Elastic)?;
+            }
+            KvBacking::Q8_0 { keys, values } => {
+                keys.shrink_to(elems).map_err(CacheError::Elastic)?;
+                values.shrink_to(elems).map_err(CacheError::Elastic)?;
+            }
+        }
+        Ok(())
     }
 
     /// Resets the KV cursor to zero without reallocating.
@@ -163,14 +288,20 @@ impl LayerKvBuffer {
         if !key.iter().all(|v| v.is_finite()) || !value.iter().all(|v| v.is_finite()) {
             return Err(CacheError::NonFiniteValue);
         }
+        // Auto-commit: the token's backing exists before any write touches it.
+        self.reserve_tokens(self.seq_len + 1)?;
         match &mut self.backing {
             KvBacking::F32 { keys, values } => {
                 let base = self.seq_len * token_stride;
+                let keys = keys.as_mut_slice();
+                let values = values.as_mut_slice();
                 keys[base..base + token_stride].copy_from_slice(key);
                 values[base..base + token_stride].copy_from_slice(value);
             }
             KvBacking::F16 { keys, values } => {
                 let base = self.seq_len * token_stride;
+                let keys = keys.as_mut_slice();
+                let values = values.as_mut_slice();
                 for (dst, &src) in keys[base..base + token_stride].iter_mut().zip(key.iter()) {
                     *dst = f32_to_f16(src.clamp(-F16_MAX_FINITE, F16_MAX_FINITE));
                 }
@@ -185,6 +316,8 @@ impl LayerKvBuffer {
                 let blocks_per_token = token_stride / QK8_0;
                 let token_bytes = blocks_per_token * Q8_0_BLOCK_BYTES;
                 let base = self.seq_len * token_bytes;
+                let keys = keys.as_mut_slice();
+                let values = values.as_mut_slice();
                 let mut clamped_k = [0.0_f32; QK8_0];
                 let mut clamped_v = [0.0_f32; QK8_0];
                 for b in 0..blocks_per_token {
@@ -229,19 +362,19 @@ impl LayerKvBuffer {
         match &self.backing {
             KvBacking::F32 { keys, values } => {
                 let used = self.seq_len * token_stride;
-                w.f32_slice(&keys[..used])?;
-                w.f32_slice(&values[..used])?;
+                w.f32_slice(&keys.as_slice()[..used])?;
+                w.f32_slice(&values.as_slice()[..used])?;
             }
             KvBacking::F16 { keys, values } => {
                 let used = self.seq_len * token_stride;
-                w.u16_slice(&keys[..used])?;
-                w.u16_slice(&values[..used])?;
+                w.u16_slice(&keys.as_slice()[..used])?;
+                w.u16_slice(&values.as_slice()[..used])?;
             }
             KvBacking::Q8_0 { keys, values } => {
                 let token_bytes = (token_stride / QK8_0) * Q8_0_BLOCK_BYTES;
                 let used = self.seq_len * token_bytes;
-                w.bytes(&keys[..used])?;
-                w.bytes(&values[..used])?;
+                w.bytes(&keys.as_slice()[..used])?;
+                w.bytes(&values.as_slice()[..used])?;
             }
         }
         Ok(())
@@ -263,18 +396,22 @@ impl LayerKvBuffer {
         }
         let token_stride = self.spec.num_key_value_heads() * self.spec.head_dim();
         let f16_finite = |h: u16| (h & 0x7c00) != 0x7c00;
+        // Auto-commit: the restored window's backing exists before any byte lands in it.
+        self.reserve_tokens(seq_len)?;
         match &mut self.backing {
             KvBacking::F32 { keys, values } => {
                 let used = seq_len * token_stride;
-                r.f32_slice_finite(&mut keys[..used])?;
-                r.f32_slice_finite(&mut values[..used])?;
+                r.f32_slice_finite(&mut keys.as_mut_slice()[..used])?;
+                r.f32_slice_finite(&mut values.as_mut_slice()[..used])?;
             }
             KvBacking::F16 { keys, values } => {
                 let used = seq_len * token_stride;
+                let keys = keys.as_mut_slice();
                 r.u16_slice(&mut keys[..used])?;
                 if !keys[..used].iter().all(|&h| f16_finite(h)) {
                     return Err(CacheError::NonFiniteValue);
                 }
+                let values = values.as_mut_slice();
                 r.u16_slice(&mut values[..used])?;
                 if !values[..used].iter().all(|&h| f16_finite(h)) {
                     return Err(CacheError::NonFiniteValue);
@@ -283,7 +420,9 @@ impl LayerKvBuffer {
             KvBacking::Q8_0 { keys, values } => {
                 let token_bytes = (token_stride / QK8_0) * Q8_0_BLOCK_BYTES;
                 let used = seq_len * token_bytes;
+                let keys = keys.as_mut_slice();
                 r.read_into(&mut keys[..used])?;
+                let values = values.as_mut_slice();
                 r.read_into(&mut values[..used])?;
                 for start in (0..used).step_by(Q8_0_BLOCK_BYTES) {
                     let scale_bits = u16::from_le_bytes([keys[start], keys[start + 1]]);
@@ -309,16 +448,31 @@ impl LayerKvBuffer {
         match &self.backing {
             KvBacking::F32 { keys, values } => {
                 let used = self.seq_len * token_stride;
-                KvCacheView::new(self.spec, &keys[..used], &values[..used], self.seq_len)
+                KvCacheView::new(
+                    self.spec,
+                    &keys.as_slice()[..used],
+                    &values.as_slice()[..used],
+                    self.seq_len,
+                )
             }
             KvBacking::F16 { keys, values } => {
                 let used = self.seq_len * token_stride;
-                KvCacheView::new_f16(self.spec, &keys[..used], &values[..used], self.seq_len)
+                KvCacheView::new_f16(
+                    self.spec,
+                    &keys.as_slice()[..used],
+                    &values.as_slice()[..used],
+                    self.seq_len,
+                )
             }
             KvBacking::Q8_0 { keys, values } => {
                 let token_bytes = (token_stride / QK8_0) * Q8_0_BLOCK_BYTES;
                 let used = self.seq_len * token_bytes;
-                KvCacheView::new_q8_0(self.spec, &keys[..used], &values[..used], self.seq_len)
+                KvCacheView::new_q8_0(
+                    self.spec,
+                    &keys.as_slice()[..used],
+                    &values.as_slice()[..used],
+                    self.seq_len,
+                )
             }
         }
         .map_err(CacheError::Attention)
@@ -326,7 +480,7 @@ impl LayerKvBuffer {
 }
 
 /// Per-layer state slot matching `ModelConfig::layer_kinds()`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum LayerStateSlot {
     FullAttention(LayerKvBuffer),
     LinearAttention(Box<GdnLayerState>),
@@ -367,6 +521,23 @@ pub trait LayerCache {
 
     /// Total heap bytes backing all pre-allocated layer and MTP buffers in this cache.
     fn allocated_bytes(&self) -> usize;
+
+    /// Exact per-token byte cost of one sequence across every KV-carrying layer (trunk
+    /// full attention, indexer histories, and the MTP draft layer); recurrent/convolution
+    /// layers hold fixed-size state and contribute nothing.
+    fn kv_bytes_per_cell(&self) -> usize;
+
+    /// Bytes physically backing the KV-carrying layers right now (fixed recurrent and
+    /// convolution state is not counted).
+    fn committed_kv_bytes(&self) -> usize;
+
+    /// Commits physical backing for at least `target_cells` cells of every KV-carrying
+    /// layer. Idempotent below the committed length.
+    fn reserve_kv_cells(&mut self, target_cells: usize) -> Result<(), Self::Error>;
+
+    /// Releases backing past `keep_cells` cells, never discarding the active resident
+    /// tokens of any layer.
+    fn shrink_kv_cells(&mut self, keep_cells: usize) -> Result<(), Self::Error>;
 }
 
 /// One linear-attention layer's saved `(conv_window, recurrent_state)` pair inside a sequence
@@ -585,6 +756,23 @@ impl HybridLayerCache {
         max_seq_len: usize,
         kv_precision: KvPrecision,
     ) -> Result<Box<Self>, CacheError> {
+        Self::new_boxed_with_allocator(
+            model,
+            max_seq_len,
+            kv_precision,
+            &fwe_core::elastic::EagerHeapAllocator,
+        )
+    }
+
+    /// Pre-allocates the layer states over `allocator`'s backing: the eager allocator
+    /// commits every layer's whole `max_seq_len` span up front, elastic allocators start
+    /// empty and grow through [`LayerCache::reserve_kv_cells`].
+    pub fn new_boxed_with_allocator(
+        model: &ModelConfig,
+        max_seq_len: usize,
+        kv_precision: KvPrecision,
+        allocator: &dyn ElasticAllocator,
+    ) -> Result<Box<Self>, CacheError> {
         if max_seq_len == 0 {
             return Err(CacheError::ZeroMaxSeqLen);
         }
@@ -603,11 +791,14 @@ impl HybridLayerCache {
         for &kind in model.layer_kinds() {
             match kind {
                 LayerKind::FullAttention => {
-                    layers.push(LayerStateSlot::FullAttention(LayerKvBuffer::new(
-                        model.attention(),
-                        max_seq_len,
-                        kv_precision,
-                    )?));
+                    layers.push(LayerStateSlot::FullAttention(
+                        LayerKvBuffer::new_with_allocator(
+                            model.attention(),
+                            max_seq_len,
+                            kv_precision,
+                            allocator,
+                        )?,
+                    ));
                 }
                 LayerKind::LinearAttention => {
                     layers.push(LayerStateSlot::LinearAttention(
@@ -618,10 +809,11 @@ impl HybridLayerCache {
             }
         }
         let mtp_kv = if mtp_layers == 1 {
-            Some(LayerKvBuffer::new(
+            Some(LayerKvBuffer::new_with_allocator(
                 model.attention(),
                 max_seq_len,
                 kv_precision,
+                allocator,
             )?)
         } else {
             None
@@ -660,6 +852,22 @@ impl HybridLayerCache {
     #[must_use]
     pub fn num_layers(&self) -> usize {
         self.layers.len()
+    }
+
+    /// Bytes physically backing the KV-carrying layers right now (the fixed recurrent
+    /// and convolution state is not counted).
+    #[must_use]
+    pub fn committed_kv_bytes(&self) -> usize {
+        let mut total = self
+            .mtp_kv
+            .as_ref()
+            .map_or(0, LayerKvBuffer::allocated_bytes);
+        for slot in &self.layers {
+            if let LayerStateSlot::FullAttention(kv) = slot {
+                total = total.saturating_add(kv.allocated_bytes());
+            }
+        }
+        total
     }
 
     /// Read-only view of one trunk layer's state slot.
@@ -1070,6 +1278,49 @@ impl LayerCache for HybridLayerCache {
         }
         total
     }
+
+    fn committed_kv_bytes(&self) -> usize {
+        Self::committed_kv_bytes(self)
+    }
+
+    fn kv_bytes_per_cell(&self) -> usize {
+        let mut per_cell = self
+            .mtp_kv
+            .as_ref()
+            .map_or(0, LayerKvBuffer::bytes_per_token);
+        for slot in &self.layers {
+            if let LayerStateSlot::FullAttention(kv) = slot {
+                per_cell = per_cell.saturating_add(kv.bytes_per_token());
+            }
+        }
+        per_cell
+    }
+
+    fn reserve_kv_cells(&mut self, target_cells: usize) -> Result<(), CacheError> {
+        for slot in &mut self.layers {
+            if let LayerStateSlot::FullAttention(kv) = slot {
+                kv.reserve_tokens(target_cells)?;
+            }
+        }
+        if let Some(mtp) = &mut self.mtp_kv {
+            mtp.reserve_tokens(target_cells)?;
+        }
+        Ok(())
+    }
+
+    fn shrink_kv_cells(&mut self, keep_cells: usize) -> Result<(), CacheError> {
+        // `LayerKvBuffer::shrink_tokens` clamps to each layer's active `seq_len`, so the
+        // resident trunk and MTP windows are never discarded.
+        for slot in &mut self.layers {
+            if let LayerStateSlot::FullAttention(kv) = slot {
+                kv.shrink_tokens(keep_cells)?;
+            }
+        }
+        if let Some(mtp) = &mut self.mtp_kv {
+            mtp.shrink_tokens(keep_cells)?;
+        }
+        Ok(())
+    }
 }
 
 /// Errors returned by hybrid KV/GDN cache allocation and updates.
@@ -1104,6 +1355,8 @@ pub enum CacheError {
     },
     Attention(AttentionError),
     Gdn(GdnError),
+    /// An elastic backing allocator refused an allocation, commit, or shrink.
+    Elastic(ElasticAllocError),
     /// A streamed state read or write failed on the underlying byte transport.
     Stream(String),
 }
@@ -1157,6 +1410,7 @@ impl fmt::Display for CacheError {
             }
             Self::Attention(err) => write!(f, "attention cache view error: {err}"),
             Self::Gdn(err) => write!(f, "GDN state error: {err}"),
+            Self::Elastic(err) => write!(f, "elastic KV backing error: {err}"),
             Self::Stream(err) => write!(f, "streamed state I/O error: {err}"),
         }
     }

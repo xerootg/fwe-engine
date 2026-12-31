@@ -1675,6 +1675,29 @@ pub(super) fn handle_anthropic_messages(
                     content_acc.push_str(&content);
                 }
             }
+            StreamEvent::Unavailable(msg) => {
+                // The elastic KV policy refused the request: `503` before any stream
+                // byte, an in-stream `error` event once the stream has started.
+                if !stream_headers_sent {
+                    write_anthropic_error(
+                        stream,
+                        503,
+                        "Service Unavailable",
+                        "overloaded_error",
+                        &msg,
+                    );
+                } else {
+                    let _ = write_anthropic_sse_event(
+                        stream,
+                        "error",
+                        &json!({
+                            "type": "error",
+                            "error": {"type": "overloaded_error", "message": msg},
+                        }),
+                    );
+                }
+                return;
+            }
             StreamEvent::Refused(c) => {
                 let (message, code, slot) = c.describe();
                 let _ = write_json_response(

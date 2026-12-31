@@ -6,6 +6,47 @@ request pinned to the slot it names (`§Slot pinning`). Version 4 added
 `add_generation_prompt` to the seed record (`§Seed record`), which changes every
 chain hash.
 
+## Elastic KV (`--elastic-kv*`)
+
+By default a slot commits its whole context window's KV storage at load. With
+`--elastic-kv` the slot reserves the address space and commits physical pages only
+as conversations need cells:
+
+- `--elastic-kv` (`FWE_ELASTIC_KV`, fallback `LLAMA_ELASTIC_KV`): reserve on demand
+  instead of committing every slot's context at load. The advertised per-slot
+  context window (`slots[].n_ctx`) is unchanged — it stays the virtual ceiling a
+  request may plan against.
+- `--elastic-kv-refuse` (`FWE_ELASTIC_KV_REFUSE`): growth the host cannot back is
+  refused with HTTP `503 Service Unavailable` — `unavailable_error` on the OpenAI
+  routes, `overloaded_error` on `/v1/messages` — instead of committing and risking
+  the host's memory. A refusal mid-decode fails only that request's stream (an
+  in-stream error event once the stream started); every other conversation in the
+  same decode batch finishes normally.
+- `--elastic-kv-floor-mib` (`FWE_ELASTIC_KV_FLOOR_MIB`, default `2048`): bytes kept
+  free for the rest of the host under `--elastic-kv-refuse`.
+- `--elastic-kv-stream-max` (`FWE_ELASTIC_KV_STREAM_MAX`, default `0` = uncapped):
+  per-slot cell cap for one request's need.
+- `--elastic-kv-floor-cells` (`FWE_ELASTIC_KV_FLOOR_CELLS`, default `0` = off):
+  a per-slot guaranteed floor. Growth to or below the floor is never refused by the
+  host-memory check, and an admission refusal past the floor leaves the slot's
+  resident conversation, its pin `epoch`, and the published `cached_tokens`
+  completely intact — a client retrying a shorter turn reuses the cached prefix. In
+  floor mode a request's declared generation (`max_tokens`, or
+  `--elastic-kv-gen-reserve` when omitted) is reserved up front. Without a floor
+  (`floor-cells == 0`), an admission refusal yields the slot instead: the published
+  state drops to `cached_tokens == 0` and the epoch advances.
+- `--elastic-kv-gen-reserve` (`FWE_ELASTIC_KV_GEN_RESERVE`, default `8192`),
+  `--elastic-kv-margin` (`FWE_ELASTIC_KV_MARGIN`, default `4096`),
+  `--elastic-kv-shrink` (`FWE_ELASTIC_KV_SHRINK`, default `65536`): the up-front
+  generation reserve in floor mode, the headroom added to every reservation target,
+  and the hysteresis a retired conversation's overcommit must exceed before its
+  released backing shrinks.
+
+Configuring `--elastic-kv-refuse`, a non-zero `--elastic-kv-stream-max`, or a
+non-zero `--elastic-kv-floor-cells` without `--elastic-kv` fails at startup, before
+the model loads.
+
+
 `fwe serve` exposes one GET endpoint that reports the scheduling signals an external
 router needs to place requests across a fleet of inference servers: per-slot KV-cache
 prefix identity, per-slot state, queue depth, measured throughput rates, the server's

@@ -213,6 +213,24 @@ impl<C: LayerCache> SeqState<C> {
         &mut self.draft
     }
 
+    /// Bytes physically backing this conversation's KV-carrying layers right now.
+    #[must_use]
+    pub fn committed_kv_bytes(&self) -> usize {
+        self.cache.committed_kv_bytes()
+    }
+
+    /// Commits elastic backing for at least `target_cells` cells of this conversation's
+    /// KV-carrying layers without binding it to a runner.
+    pub fn reserve_kv_cells(&mut self, target_cells: usize) -> Result<(), C::Error> {
+        self.cache.reserve_kv_cells(target_cells)
+    }
+
+    /// Releases elastic backing past `keep_cells` cells of this conversation's
+    /// KV-carrying layers without binding it to a runner.
+    pub fn shrink_kv_cells(&mut self, keep_cells: usize) -> Result<(), C::Error> {
+        self.cache.shrink_kv_cells(keep_cells)
+    }
+
     /// Total heap bytes backing the layer cache plus the trunk and draft hidden buffers.
     #[must_use]
     pub fn allocated_bytes(&self) -> usize {
@@ -276,6 +294,22 @@ mod tests {
 
         fn allocated_bytes(&self) -> usize {
             self.bytes
+        }
+
+        fn committed_kv_bytes(&self) -> usize {
+            0
+        }
+
+        fn kv_bytes_per_cell(&self) -> usize {
+            0
+        }
+
+        fn reserve_kv_cells(&mut self, _target_cells: usize) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn shrink_kv_cells(&mut self, _keep_cells: usize) -> Result<(), Self::Error> {
+            Ok(())
         }
     }
 

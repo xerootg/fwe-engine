@@ -1107,6 +1107,7 @@ mod tests {
                         accel_qsa: true,
                         mmap_release_after_use: false,
                         expert_store: Some(&options),
+                        allocator: None,
                     },
                 ) {
                     Ok(_) => "loaded".to_owned(),
@@ -1170,6 +1171,7 @@ mod tests {
                 accel_qsa: true,
                 mmap_release_after_use: false,
                 expert_store: Some(&options),
+                allocator: None,
             },
         ) {
             Ok(_) => "loaded".to_owned(),

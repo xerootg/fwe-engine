@@ -7,9 +7,20 @@ use crate::config::RopeSpec;
 /// Three-axis position coordinates `[temporal, height, width]` for mRoPE.
 ///
 /// For pure text decoding all three axes hold the same token position.
+///
+/// The representation is pinned (`#[repr(C)]`, three little-endian `u32`s) so an
+/// all-zero byte pattern is exactly [`Self::text(0)`][Self::text]: elastic storage
+/// backed by uncommitted zero pages reads as valid `text(0)` positions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(C)]
 pub struct MropePosition {
     axes: [u32; 3],
+}
+
+impl Default for MropePosition {
+    fn default() -> Self {
+        Self::text(0)
+    }
 }
 
 impl MropePosition {

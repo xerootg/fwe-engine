@@ -15,6 +15,7 @@ use fwe_runtime::grammar::GrammarVocab;
 use fwe_runtime::sampling::SamplingParams;
 use serde_json::{Value, json};
 
+use super::elastic_kv;
 use super::fake::FakeEngine;
 use super::http::AuthPolicy;
 use super::prompt_cache::PromptCacheLimit;
@@ -100,6 +101,16 @@ fn start(engine: FakeEngine) -> Result<SocketAddr, Box<dyn std::error::Error>> {
 /// The server config every loopback test runs with.
 fn test_config(parallel: usize) -> ServerConfig {
     ServerConfig {
+        elastic: elastic_kv::ElasticKvPolicy {
+            enabled: false,
+            refuse: false,
+            floor_bytes: 0,
+            stream_max: 0,
+            floor_cells: 0,
+            gen_reserve: 8192,
+            margin: 4096,
+            shrink: 65536,
+        },
         model_alias: "fake".to_owned(),
         model_path_label: "fake.gguf".to_owned(),
         model_weights: "0123456789abcdef0123456789abcdef".to_owned(),
@@ -155,6 +166,16 @@ fn start_shared_tokenizer(
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let cfg = ServerConfig {
+        elastic: super::elastic_kv::ElasticKvPolicy {
+            enabled: false,
+            refuse: false,
+            floor_bytes: 0,
+            stream_max: 0,
+            floor_cells: 0,
+            gen_reserve: 8192,
+            margin: 4096,
+            shrink: 65536,
+        },
         endpoint_metrics,
         ..test_config(engine.capacity())
     };
@@ -861,6 +882,7 @@ fn qwen4_slot(
             accel_qsa: true,
             mmap_release_after_use: false,
             expert_store: None,
+            allocator: None,
         },
     )?;
     let vocab = engine.vocab_size();
@@ -878,6 +900,7 @@ fn greedy_request(prompt: &[u32], max_tokens: usize) -> GenerationRequest {
     GenerationRequest {
         prompt_tokens: prompt.to_vec(),
         max_tokens,
+        requested_max_tokens: Some(max_tokens),
         sampling: SamplingParams::default(),
         splitter: StreamContentSplitter::stop_only(Vec::new()),
         grammar: None,
@@ -1527,6 +1550,7 @@ fn finished_requests_record_rates() -> TestResult {
     for events in [events_a, events_b] {
         loop {
             match events.recv_timeout(Duration::from_secs(10))? {
+                StreamEvent::Unavailable(_) => {}
                 StreamEvent::Delta(_) => {}
                 StreamEvent::Refused(_) => {}
                 StreamEvent::Finished(outcome) => {
@@ -1573,6 +1597,7 @@ fn overlapping_prefills_count_their_wall_time_once() -> TestResult {
     for events in [events_a, events_b] {
         loop {
             match events.recv_timeout(Duration::from_secs(10))? {
+                StreamEvent::Unavailable(_) => {}
                 StreamEvent::Delta(_) => {}
                 StreamEvent::Refused(_) => {}
                 StreamEvent::Finished(outcome) => {
@@ -1609,6 +1634,7 @@ fn metrics_requests_processing_drops_to_zero_after_a_completion() -> TestResult 
     let (events, _cancel) = queue_job(&shared, 2, 2)?;
     loop {
         match events.recv_timeout(Duration::from_secs(10))? {
+            StreamEvent::Unavailable(_) => {}
             StreamEvent::Delta(_) => {}
             StreamEvent::Refused(_) => {}
             StreamEvent::Finished(outcome) => {
@@ -1645,6 +1671,7 @@ fn worker_metrics_count_cached_prompts_separately_from_processed() -> TestResult
     let (events, _cancel) = queue_job(&shared, 3, 2)?;
     loop {
         match events.recv_timeout(Duration::from_secs(10))? {
+            StreamEvent::Unavailable(_) => {}
             StreamEvent::Delta(_) => {}
             StreamEvent::Refused(_) => {}
             StreamEvent::Finished(outcome) => {
@@ -1663,6 +1690,7 @@ fn worker_metrics_count_cached_prompts_separately_from_processed() -> TestResult
     let (events, _cancel) = queue_job_tokens(&shared, &second_prompt, 2, 2)?;
     loop {
         match events.recv_timeout(Duration::from_secs(10))? {
+            StreamEvent::Unavailable(_) => {}
             StreamEvent::Delta(_) => {}
             StreamEvent::Refused(_) => {}
             StreamEvent::Finished(outcome) => {
@@ -1774,6 +1802,7 @@ fn worker_metrics_average_busy_slots_above_one_while_two_overlap() -> TestResult
     for events in [events_a, events_b] {
         loop {
             match events.recv_timeout(Duration::from_secs(10))? {
+                StreamEvent::Unavailable(_) => {}
                 StreamEvent::Delta(_) => {}
                 StreamEvent::Refused(_) => {}
                 StreamEvent::Finished(outcome) => {
@@ -1831,6 +1860,7 @@ fn a_stalled_client_does_not_hold_back_the_others() -> TestResult {
     let mut deltas = 0usize;
     let finished = loop {
         match reader.recv_timeout(Duration::from_secs(10))? {
+            StreamEvent::Unavailable(_) => {}
             StreamEvent::Delta(_) => deltas += 1,
             StreamEvent::Refused(_) => {}
             StreamEvent::Finished(outcome) => break outcome?,
@@ -1993,6 +2023,16 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
     let cfg = ServerConfig {
+        elastic: super::elastic_kv::ElasticKvPolicy {
+            enabled: false,
+            refuse: false,
+            floor_bytes: 0,
+            stream_max: 0,
+            floor_cells: 0,
+            gen_reserve: 8192,
+            margin: 4096,
+            shrink: 65536,
+        },
         model_alias: "bracket".to_owned(),
         model_path_label: "bracket.gguf".to_owned(),
         model_weights: "0123456789abcdef0123456789abcdef".to_owned(),
@@ -4240,6 +4280,22 @@ impl EngineHandle for FailsDecodeAfter {
     fn arch_label(&self) -> &'static str {
         self.inner.arch_label()
     }
+    fn kv_bytes_per_cell(&self) -> usize {
+        self.inner.kv_bytes_per_cell()
+    }
+    fn conversation_committed_kv_bytes(&self, seq_id: usize) -> Result<usize, String> {
+        self.inner.conversation_committed_kv_bytes(seq_id)
+    }
+    fn reserve_conversation_kv(
+        &mut self,
+        seq_id: usize,
+        target_cells: usize,
+    ) -> Result<(), String> {
+        self.inner.reserve_conversation_kv(seq_id, target_cells)
+    }
+    fn shrink_conversation_kv(&mut self, seq_id: usize, keep_cells: usize) -> Result<(), String> {
+        self.inner.shrink_conversation_kv(seq_id, keep_cells)
+    }
     fn vocab_size(&self) -> usize {
         self.inner.vocab_size()
     }
@@ -4466,6 +4522,7 @@ fn slot_metrics_count_prediction_for_an_errored_request() -> TestResult {
             accel_qsa: true,
             mmap_release_after_use: false,
             expert_store: None,
+            allocator: None,
         },
     )?;
     let vocab = engine.vocab_size();
@@ -5027,6 +5084,7 @@ fn constrained_synthetic_slot(
             accel_qsa: true,
             mmap_release_after_use: false,
             expert_store: None,
+            allocator: None,
         },
     )?;
     let vocab_size = engine.vocab_size();
@@ -5125,6 +5183,7 @@ fn json_schema_constrains_the_synthetic_slot_completion() -> TestResult {
             accel_qsa: true,
             mmap_release_after_use: false,
             expert_store: None,
+            allocator: None,
         },
     )?;
     let vocab_size = engine.vocab_size();
@@ -5774,6 +5833,7 @@ fn synthetic_chat_request(
     Ok(GenerationRequest {
         prompt_tokens: prompt,
         max_tokens,
+        requested_max_tokens: Some(max_tokens),
         sampling: SamplingParams::default(),
         splitter,
         grammar: None,
@@ -5842,6 +5902,7 @@ fn synthetic_qwen4_slot(
             accel_qsa: true,
             mmap_release_after_use: false,
             expert_store: None,
+            allocator: None,
         },
     )?;
     let vocab_size = engine.vocab_size();
@@ -6150,6 +6211,7 @@ fn tool_choice_request(
     Ok(GenerationRequest {
         prompt_tokens: prompt,
         max_tokens,
+        requested_max_tokens: Some(max_tokens),
         sampling: SamplingParams::default(),
         splitter,
         grammar: Some(grammar),
@@ -6648,6 +6710,7 @@ fn slot_speculation_gates_constraints_and_stays_lossless_on_lazy_tool_grammars()
     let banned_req = GenerationRequest {
         prompt_tokens: prompt_tokens.clone(),
         max_tokens: 12,
+        requested_max_tokens: None,
         sampling: SamplingParams::default(),
         splitter: crate::chat::StreamContentSplitter::new(
             false,
@@ -6783,6 +6846,7 @@ fn slot_speculation_gates_constraints_and_stays_lossless_on_lazy_tool_grammars()
         let make_mid_req = || GenerationRequest {
             prompt_tokens: prompt_tokens.clone(),
             max_tokens: cap_tokens,
+            requested_max_tokens: None,
             sampling: SamplingParams::default(),
             splitter: crate::chat::StreamContentSplitter::new(
                 false,
@@ -10115,11 +10179,12 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
             accel_qsa: true,
             mmap_release_after_use: false,
             expert_store: None,
+            allocator: None,
         };
 
         // Reference solo runs in a single `[64]` slot (`stop_token_ids = &[]` so EOS never
         // terminates early before `max_tokens`).
-        let loaded_ref = load_engine(&shard, load_opts)?;
+        let loaded_ref = load_engine(&shard, load_opts.clone())?;
         let vocab = loaded_ref.engine.vocab_size();
         let mut ref_slot = ModelSlot::with_slot_contexts(
             loaded_ref.engine,
@@ -10128,6 +10193,7 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
             vocab,
             Vec::new(),
             &[64],
+            None,
         )?;
         ref_slot.admit_at(0, greedy_request(&prompt, 26), 0, 1)?;
         let mut ref_text = String::new();
@@ -10141,7 +10207,7 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
             .ok_or("missing ref committed")?
             .to_vec();
 
-        let loaded_bystander_ref = load_engine(&shard, load_opts)?;
+        let loaded_bystander_ref = load_engine(&shard, load_opts.clone())?;
         let mut bystander_ref_slot = ModelSlot::with_slot_contexts(
             loaded_bystander_ref.engine,
             settings,
@@ -10149,6 +10215,7 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
             vocab,
             Vec::new(),
             &[64],
+            None,
         )?;
         bystander_ref_slot.admit_at(0, greedy_request(&bystander_prompt, 24), 0, 1)?;
         let mut ref_bystander_text = String::new();
@@ -10171,7 +10238,7 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
             cache_ram: PromptCacheLimit::Unlimited,
             ..settings
         };
-        let loaded_het = load_engine(&shard, load_opts)?;
+        let loaded_het = load_engine(&shard, load_opts.clone())?;
         let mut het_slot = ModelSlot::with_slot_contexts(
             loaded_het.engine,
             het_settings,
@@ -10179,6 +10246,7 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
             vocab,
             Vec::new(),
             &[24, 64, 64],
+            None,
         )?;
         // Seed slot 1 (`64`) with a short finished conversation (`epoch == 1`) first to verify
         // `move_conversation` parks the displaced destination into the RAM prompt cache, bumps
@@ -10300,7 +10368,7 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
         );
 
         // Unmoved `[24]` single slot stops cleanly at `10 + 14 == 24` (`hit_stop_or_eos == false`).
-        let loaded_cap = load_engine(&shard, load_opts)?;
+        let loaded_cap = load_engine(&shard, load_opts.clone())?;
         let mut cap_slot = ModelSlot::with_slot_contexts(
             loaded_cap.engine,
             settings,
@@ -10308,6 +10376,7 @@ fn outgrown_generation_moves_to_larger_free_slot_or_stops_at_slot_ctx_when_block
             vocab,
             Vec::new(),
             &[24],
+            None,
         )?;
         cap_slot.admit_at(0, greedy_request(&prompt, 26), 0, 1)?;
         while cap_slot.step(0, &cancel, &mut |_| {})? != StepStatus::Finished {}
@@ -11219,6 +11288,7 @@ fn isolated_round_worker_enforces_prefill_turns_share_batch_caps_and_backpressur
     let mut fast_pieces = 0usize;
     loop {
         match events_fast.recv_timeout(Duration::from_secs(5))? {
+            StreamEvent::Unavailable(_) => {}
             StreamEvent::Delta(_) => fast_pieces += 1,
             StreamEvent::Refused(_) => return Err("unexpected refusal".into()),
             StreamEvent::Finished(res) => {
@@ -11489,10 +11559,11 @@ fn four_staggered_streams_with_early_exit_match_solo_over_http_on_synthetic_qwen
             accel_qsa: true,
             mmap_release_after_use: false,
             expert_store: None,
+            allocator: None,
         };
 
         // 1. Solo reference server (`--parallel 1`): run each prompt independently over HTTP SSE.
-        let tok_probe = load_engine(&shard, load_opts)?.tokenizer;
+        let tok_probe = load_engine(&shard, load_opts.clone())?.tokenizer;
         let solo_listener = TcpListener::bind("127.0.0.1:0")?;
         let solo_addr = solo_listener.local_addr()?;
         let mut solo_cfg = test_config(1);
@@ -11505,8 +11576,9 @@ fn four_staggered_streams_with_early_exit_match_solo_over_http_on_synthetic_qwen
             Arc::new(crate::chat::ChatMl),
         )?;
         let shard_solo = shard.clone();
+        let solo_opts = load_opts.clone();
         std::thread::spawn(move || {
-            let Ok(loaded) = load_engine(&shard_solo, load_opts) else {
+            let Ok(loaded) = load_engine(&shard_solo, solo_opts) else {
                 return;
             };
             let vocab = loaded.engine.vocab_size();
@@ -11556,7 +11628,7 @@ fn four_staggered_streams_with_early_exit_match_solo_over_http_on_synthetic_qwen
 
         // 2. Concurrent `--parallel 4` server: staggered arrivals (`step_count >= i`) with
         // stream 2 ending early at 3 tokens.
-        let tok_par = load_engine(&shard, load_opts)?.tokenizer;
+        let tok_par = load_engine(&shard, load_opts.clone())?.tokenizer;
         let par_listener = TcpListener::bind("127.0.0.1:0")?;
         let par_addr = par_listener.local_addr()?;
         let mut par_cfg = test_config(4);
@@ -11579,7 +11651,7 @@ fn four_staggered_streams_with_early_exit_match_solo_over_http_on_synthetic_qwen
             let steps_c = Arc::clone(&step_count);
             let worker_shared = Arc::clone(&par_shared);
             std::thread::spawn(move || {
-                let Ok(loaded) = load_engine(&shard_par, load_opts) else {
+                let Ok(loaded) = load_engine(&shard_par, load_opts.clone()) else {
                     return;
                 };
                 let vocab = loaded.engine.vocab_size();
@@ -11741,6 +11813,7 @@ fn engine_forward_decode_batch_restores_slots_on_errors_and_bystander_binding() 
             accel_qsa: true,
             mmap_release_after_use: false,
             expert_store: None,
+            allocator: None,
         },
     )?;
     loaded.engine.set_conversation_capacity(4)?;
@@ -11862,6 +11935,7 @@ fn engine_forward_decode_batch_restores_slots_on_errors_and_bystander_binding() 
             accel_qsa: true,
             mmap_release_after_use: false,
             expert_store: None,
+            allocator: None,
         },
     )?;
     let vocab = loaded_fault.engine.vocab_size();
@@ -11922,6 +11996,7 @@ fn engine_forward_decode_batch_restores_slots_on_errors_and_bystander_binding() 
             accel_qsa: true,
             mmap_release_after_use: false,
             expert_store: None,
+            allocator: None,
         },
     )?;
     let mut edge_slot = ModelSlot::with_slot_contexts(
@@ -11931,6 +12006,7 @@ fn engine_forward_decode_batch_restores_slots_on_errors_and_bystander_binding() 
         vocab,
         Vec::new(),
         &[16, 64],
+        None,
     )?;
     assert!(edge_slot.step_decode_batch(&[], &mut |_, _| {}).is_empty());
     let oversized: Vec<super::slot::DecodeTask<'_>> = (0..=fwe_core::tensor::MAX_DECODE_COLUMNS)
@@ -12712,6 +12788,7 @@ fn slot_checkpoint_ring_enforces_prompt_end_capture_cleanup_strict_identical_pro
             accel_qsa: true,
             mmap_release_after_use: false,
             expert_store: None,
+            allocator: None,
         },
     )?;
     let move_vocab = move_eng.vocab_size();
@@ -12722,6 +12799,7 @@ fn slot_checkpoint_ring_enforces_prompt_end_capture_cleanup_strict_identical_pro
         move_vocab,
         Vec::new(),
         &[32, 64],
+        None,
     )?;
     move_slot.admit_at(1, greedy_request(&short_prefix[..10], 2), 0, 1)?;
     loop {
@@ -12854,6 +12932,7 @@ fn glm5_tiny_gguf_checkpoint_ring_all_four_pool_phases_match_cold_run() -> TestR
             accel_qsa: true,
             mmap_release_after_use: false,
             expert_store: None,
+            allocator: None,
         },
     )?;
     let mut engine = engine;
@@ -13304,6 +13383,7 @@ fn ram_prompt_cache_corrupt_state_falls_back_cold() -> TestResult {
             accel_qsa: true,
             mmap_release_after_use: false,
             expert_store: None,
+            allocator: None,
         },
     )?
     .engine;
@@ -13402,6 +13482,7 @@ fn engine_state_and_checkpoint_streams_round_trip_through_the_handle() -> TestRe
             accel_qsa: true,
             mmap_release_after_use: false,
             expert_store: None,
+            allocator: None,
         },
     )?;
     engine.set_conversation_capacity(1)?;
@@ -14655,6 +14736,7 @@ fn disk_prompt_cache_retries_onto_fallback_and_spills_oversize_across_moves() ->
             accel_qsa: true,
             mmap_release_after_use: false,
             expert_store: None,
+            allocator: None,
         },
     )?;
     let vocab = loaded_het.engine.vocab_size();
@@ -14665,6 +14747,7 @@ fn disk_prompt_cache_retries_onto_fallback_and_spills_oversize_across_moves() ->
         vocab,
         Vec::new(),
         &[24, 64],
+        None,
     )?;
     het_slot.set_disk_prompt_cache(open_disk_cache(move_dir.path(), 0, 0, 0, 0.0)?);
     let cancel = AtomicBool::new(false);
@@ -14958,6 +15041,7 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
                 accel_qsa: true,
                 mmap_release_after_use: false,
                 expert_store: None,
+                allocator: None,
             },
         )?;
         let fpga_cfg = crate::gguf_model::FpgaSplitConfig::simulated(0.5)?;
@@ -14973,6 +15057,7 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
                 accel_qsa: true,
                 mmap_release_after_use: false,
                 expert_store: None,
+                allocator: None,
             },
         )?;
         let base_args = super::EngineDiskCacheKeyArgs {
@@ -15290,6 +15375,7 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
                     accel_qsa: true,
                     mmap_release_after_use: false,
                     expert_store: None,
+                    allocator: None,
                 },
             )?;
             let vocab = loaded.engine.vocab_size();
@@ -15300,6 +15386,7 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
                 vocab,
                 Vec::new(),
                 &[64, 64],
+                None,
             )?;
             if use_disk_only {
                 two_slot.set_disk_prompt_cache(open_disk_cache(cache_dir.path(), 0, 0, 0, 0.0)?);
@@ -15361,6 +15448,7 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
                 accel_qsa: true,
                 mmap_release_after_use: false,
                 expert_store: None,
+                allocator: None,
             },
         )?;
         let vocab = loaded.engine.vocab_size();
@@ -15379,6 +15467,7 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
             vocab,
             Vec::new(),
             &[64, 64],
+            None,
         )?;
         // Seed `A_short` onto disk before attaching the disk tier to `two_slot`:
         let a_short = {
@@ -15571,5 +15660,605 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
         slot.drain_disk_prompt_cache_for_test();
         assert_eq!(slot.disk_entry_count_for_test(), 2);
     }
+    Ok(())
+}
+
+// --- Elastic KV policy, admission, and 503 refusal tests ---
+
+/// A shared MemAvailable probe the elastic tests re-point between phases.
+fn static_probe(value: Option<u64>) -> std::sync::Arc<dyn Fn() -> Option<u64> + Send + Sync> {
+    std::sync::Arc::new(move || value)
+}
+
+/// Runs one greedy request to completion on a slot engine and returns its token count.
+fn fake_run_one<E: SlotEngine + ?Sized>(
+    engine: &mut E,
+    prompt: &[u32],
+    max_tokens: usize,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let seq = engine.admit(greedy_request(prompt, max_tokens), None)?.seq;
+    let cancel = AtomicBool::new(false);
+    loop {
+        let status = SlotEngine::step(engine, seq, &cancel, &mut |_delta| {})?;
+        if status == StepStatus::Finished {
+            let outcome = engine.retire(seq)?;
+            return Ok(outcome.generated_tokens);
+        }
+    }
+}
+
+fn elastic_policy(
+    enabled: bool,
+    refuse: bool,
+    floor_cells: usize,
+    stream_max: usize,
+    margin: usize,
+) -> super::elastic_kv::ElasticKvPolicy {
+    super::elastic_kv::ElasticKvPolicy {
+        enabled,
+        refuse,
+        floor_bytes: 1024 * 1024,
+        stream_max,
+        floor_cells,
+        gen_reserve: 8192,
+        margin,
+        shrink: 0,
+    }
+}
+
+#[test]
+fn elastic_kv_env_resolution_precedence_and_fail_fast() -> Result<(), Box<dyn std::error::Error>> {
+    fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + use<'a> {
+        move |k: &str| {
+            vars.iter()
+                .rev()
+                .find(|(name, _)| *name == k)
+                .map(|(_, value)| value.to_string())
+        }
+    }
+    // CLI wins over both env vars.
+    let flags = super::ElasticKvCliFlags {
+        enabled: Some(false),
+        ..Default::default()
+    };
+    let policy = super::resolve_elastic_kv(
+        flags,
+        &env(&[("FWE_ELASTIC_KV", "1"), ("LLAMA_ELASTIC_KV", "true")]),
+    )
+    .map_err(|_| "CLI wins")?;
+    assert!(!policy.enabled);
+    // FWE_* overrides LLAMA_*.
+    let policy = super::resolve_elastic_kv(
+        super::ElasticKvCliFlags::default(),
+        &env(&[("FWE_ELASTIC_KV", "0"), ("LLAMA_ELASTIC_KV", "true")]),
+    )
+    .map_err(|_| "FWE overrides LLAMA")?;
+    assert!(!policy.enabled);
+    let policy = super::resolve_elastic_kv(
+        super::ElasticKvCliFlags::default(),
+        &env(&[("LLAMA_ELASTIC_KV", "1")]),
+    )
+    .map_err(|_| "LLAMA fallback")?;
+    assert!(policy.enabled);
+    // Defaults without any configuration.
+    let policy = super::resolve_elastic_kv(super::ElasticKvCliFlags::default(), &env(&[]))
+        .map_err(|_| "defaults")?;
+    assert!(!policy.enabled);
+    assert_eq!(policy.floor_bytes, 2048 * 1024 * 1024);
+    assert_eq!(policy.gen_reserve, 8192);
+    assert_eq!(policy.margin, 4096);
+    assert_eq!(policy.shrink, 65536);
+    // Malformed values fail.
+    assert!(
+        super::resolve_elastic_kv(
+            super::ElasticKvCliFlags::default(),
+            &env(&[("FWE_ELASTIC_KV", "yes-please")]),
+        )
+        .is_err()
+    );
+    assert!(
+        super::resolve_elastic_kv(
+            super::ElasticKvCliFlags::default(),
+            &env(&[("FWE_ELASTIC_KV_MARGIN", "-4")]),
+        )
+        .is_err()
+    );
+    // Refuse/stream-max/floor-cells without --elastic-kv fail before the model load.
+    for flags in [
+        super::ElasticKvCliFlags {
+            refuse: Some(true),
+            ..Default::default()
+        },
+        super::ElasticKvCliFlags {
+            stream_max: Some(1),
+            ..Default::default()
+        },
+        super::ElasticKvCliFlags {
+            floor_cells: Some(1),
+            ..Default::default()
+        },
+    ] {
+        assert!(
+            super::resolve_elastic_kv(flags, &env(&[])).is_err(),
+            "elastic sub-flags need --elastic-kv"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn elastic_stream_max_refusal_answers_503_while_sibling_serves()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tok = tokenizer()?;
+    let short_prompt = "hello world again";
+    let long_prompt = "a b c d e f g h i j k l m n o p q r s t u v w x y z";
+    let n_short = tok.encode(short_prompt, true).len();
+    let n_long = tok.encode(long_prompt, true).len();
+    assert!(n_long > n_short + 1);
+
+    let (mut engine, _log) = super::fake::FakeEngine::with_slot_contexts(
+        vec!["short answer"; 1],
+        Duration::from_millis(1),
+        &[4096, 4096],
+    )?;
+    engine.set_elastic_kv(
+        elastic_policy(true, true, 0, n_short + 1, 0),
+        std::sync::Arc::new(|| Some(u64::MAX)),
+    );
+    let mut cfg = test_config(2);
+    cfg.elastic = elastic_policy(true, true, 0, n_short + 1, 0);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let (shared, jobs) = super::start_http(
+        listener,
+        cfg,
+        Arc::new(tok.clone()),
+        Arc::new(crate::chat::ChatMl),
+    )?;
+    let worker_state = Arc::clone(&shared);
+    std::thread::spawn(move || {
+        run_slot_worker(&mut engine, &worker_state, &jobs);
+    });
+
+    // The over-cap request is refused with `503 unavailable_error` (non-streaming).
+    let body = json!({
+        "model": "fake",
+        "prompt": long_prompt,
+        "max_tokens": 4,
+    });
+    let raw = exchange(
+        addr,
+        &post_text("/v1/completions", &body.to_string(), Some(API_KEY)),
+    )?;
+    assert!(
+        raw.starts_with("HTTP/1.1 503"),
+        "long request must answer 503, got: {raw:.40}"
+    );
+    assert!(raw.contains("unavailable_error"), "{raw}");
+
+    // The sibling short request keeps serving with exact tokens.
+    let body = json!({
+        "model": "fake",
+        "prompt": short_prompt,
+        "max_tokens": 2,
+    });
+    let raw = exchange(
+        addr,
+        &post_text("/v1/completions", &body.to_string(), Some(API_KEY)),
+    )?;
+    assert!(raw.starts_with("HTTP/1.1 200"), "{raw:.60}");
+
+    // Anthropic route: `overloaded_error`.
+    let body = json!({
+        "model": "fake",
+        "max_tokens": 4,
+        "messages": [{"role": "user", "content": long_prompt}],
+    });
+    let raw = exchange(
+        addr,
+        &post_text("/v1/messages", &body.to_string(), Some(API_KEY)),
+    )?;
+    assert!(raw.starts_with("HTTP/1.1 503"), "{raw:.60}");
+    assert!(raw.contains("overloaded_error"), "{raw}");
+    Ok(())
+}
+
+#[test]
+fn elastic_floor_preserves_resident_conversation_and_non_floor_clears_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Floor mode: a burst refusal past the floor leaves the slot's resident conversation
+    // and epoch intact, so a retry within budget reuses the cached prefix.
+    let (mut engine, log) = super::fake::FakeEngine::with_slot_contexts(
+        vec!["piece one", "piece two", "piece three"],
+        Duration::from_millis(0),
+        &[4096, 4096],
+    )?;
+    engine.set_elastic_kv(
+        elastic_policy(true, true, 512, 0, 0),
+        std::sync::Arc::new(|| Some(0)),
+    );
+    let prompt: Vec<u32> = (10..20).collect();
+    assert_eq!(fake_run_one(&mut engine, &prompt, 2)?, 2);
+    let resident_before = engine.resident_len(0);
+    assert!(resident_before >= prompt.len());
+    let epoch_before = engine.slot_infos()[0].epoch;
+
+    // A burst past the floor on the OTHER slot is refused; slot 0 stays untouched.
+    let burst: Vec<u32> = (0..3500).collect();
+    let err = engine
+        .admit(greedy_request(&burst, 2), None)
+        .err()
+        .ok_or("burst must be refused")?;
+    assert!(
+        super::elastic_kv::unavailable_message(&err.to_string()).is_some(),
+        "expected an elastic refusal: {err}"
+    );
+    assert_eq!(engine.resident_len(0), resident_before);
+    assert_eq!(engine.slot_infos()[0].epoch, epoch_before);
+
+    // A retry whose prompt CONTINUES the resident state reuses the whole resident
+    // prefix (pinned to the resident slot so the tie-break cannot move it).
+    let resident: Vec<u32> = engine.slot_infos()[0].prompt_tokens.to_vec();
+    assert_eq!(resident.len(), resident_before);
+    let mut retry_prompt = resident.clone();
+    retry_prompt.push(900);
+    retry_prompt.push(901);
+    let pin = SlotPin {
+        seq: 0,
+        epoch: engine.slot_infos()[0].epoch,
+    };
+    let retry = engine.admit(greedy_request(&retry_prompt, 2), Some(pin))?;
+    assert_eq!(retry.seq, 0);
+    let reused = *log.reused().last().ok_or("the retry logged its reuse")?;
+    assert_eq!(
+        reused, resident_before,
+        "floor mode keeps the resident prefix cache for the retry"
+    );
+
+    // Non-floor mode: an admission refusal clears the slot and bumps its epoch.
+    let (mut engine, _log) = super::fake::FakeEngine::with_slot_contexts(
+        vec!["piece one", "piece two"],
+        Duration::from_millis(0),
+        &[4096],
+    )?;
+    engine.set_elastic_kv(
+        elastic_policy(true, true, 0, 0, 0),
+        std::sync::Arc::new(|| Some(0)),
+    );
+    let admitted = engine.admit(greedy_request(&prompt, 2), None);
+    assert!(
+        admitted.is_err(),
+        "non-floor mode refuses every admission at zero MemAvailable"
+    );
+    assert_eq!(engine.resident_len(0), 0, "the slot yielded its memory");
+    Ok(())
+}
+
+#[test]
+fn elastic_move_reserves_dst_headroom_and_swaps_cell_bookkeeping()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (mut engine, log) = super::fake::FakeEngine::with_slot_contexts(
+        vec!["piece one", "piece two", "piece three"],
+        Duration::from_millis(0),
+        &[64, 128, 128],
+    )?;
+    engine.set_elastic_kv(
+        elastic_policy(true, false, 0, 0, 0),
+        std::sync::Arc::new(|| Some(u64::MAX)),
+    );
+    let prompt: Vec<u32> = (10..30).collect();
+    engine.admit(greedy_request(&prompt, 3), None)?;
+
+    // The move reserves the headroom in `dst` and swaps the cell bookkeeping with the
+    // conversation: the moved conversation keeps serving without a spurious refusal.
+    let moved = engine.move_conversation(0, 1)?;
+    assert_eq!(moved.seq, 1);
+    let cancel = AtomicBool::new(false);
+    loop {
+        if SlotEngine::step(&mut engine, 1, &cancel, &mut |_delta| {})? == StepStatus::Finished {
+            break;
+        }
+    }
+    engine.retire(1)?;
+    assert!(
+        engine.resident_len(1) >= prompt.len(),
+        "the resident conversation moved whole"
+    );
+    assert_eq!(log.moves().last(), Some(&(0, 1)), "the move was recorded");
+
+    // A move whose `dst` headroom is refused leaves both slots untouched.
+    let (mut engine, _log) = super::fake::FakeEngine::with_slot_contexts(
+        vec!["piece one", "piece two", "piece three"],
+        Duration::from_millis(0),
+        &[64, 128, 128],
+    )?;
+    engine.set_elastic_kv(
+        elastic_policy(true, true, 0, 0, 0),
+        std::sync::Arc::new(|| Some(0)),
+    );
+    let refused = engine.move_conversation(0, 1);
+    assert!(refused.is_err(), "zero MemAvailable refuses the move");
+    assert_eq!(engine.resident_len(0), 0);
+    assert_eq!(engine.resident_len(1), 0);
+    Ok(())
+}
+
+/// A shared MemAvailable probe the elastic tests re-point between phases.
+type ProbeHandle = std::sync::Arc<std::sync::Mutex<Option<u64>>>;
+type MemProbe = std::sync::Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+
+fn shared_probe(value: Option<u64>) -> (ProbeHandle, MemProbe) {
+    let handle = std::sync::Arc::new(std::sync::Mutex::new(value));
+    let probe_handle = std::sync::Arc::clone(&handle);
+    let probe = std::sync::Arc::new(move || {
+        *probe_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }) as std::sync::Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+    (handle, probe)
+}
+
+#[test]
+fn elastic_mid_decode_refusal_fails_only_that_stream_and_sibling_finishes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4_with_geometry(
+        dir.path(),
+        false,
+        16,
+        8,
+        16,
+        1024,
+    )?;
+    let settings = SlotSettings {
+        max_seq_len: 1024,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
+    };
+    let build = |probe: std::sync::Arc<dyn Fn() -> Option<u64> + Send + Sync>,
+                 slots: &[usize]|
+     -> Result<ModelSlot, Box<dyn std::error::Error>> {
+        let speculative = false;
+        let crate::engine::LoadedEngine {
+            tokenizer, engine, ..
+        } = load_engine(
+            &shard,
+            EngineLoadOptions {
+                threads: 2,
+                max_seq_len: settings.max_seq_len,
+                kv_precision: Some(KvPrecision::F32),
+                gpu_vram_bytes: 0,
+                fpga_cfg: None,
+                use_speculative: speculative,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+                allocator: Some(std::sync::Arc::new(
+                    fwe_expert_store::elastic_vm::VirtualElasticAllocator,
+                )),
+            },
+        )?;
+        let vocab = engine.vocab_size();
+        let bytes_per_cell = engine.kv_bytes_per_cell();
+        let capacity = slots.len();
+        Ok(ModelSlot::with_slot_contexts(
+            engine,
+            settings,
+            Arc::new(tokenizer),
+            vocab,
+            Vec::new(),
+            slots,
+            Some(super::elastic_kv::ElasticKvState::new(
+                elastic_policy(true, true, 0, 0, 0),
+                probe,
+                bytes_per_cell,
+                capacity,
+            )),
+        )?)
+    };
+
+    let (probe_handle, probe) = shared_probe(Some(u64::MAX));
+    let mut slot = build(Arc::clone(&probe), &[1024, 1024])?;
+    // The virtual allocator starts every slot at zero committed KV bytes.
+    for seq in 0..2 {
+        assert_eq!(
+            slot.committed_kv_bytes_for_test(seq)?,
+            0,
+            "slot {seq} starts uncommitted"
+        );
+    }
+
+    let prompt_a: Vec<u32> = (10..18).collect();
+    let prompt_b: Vec<u32> = (50..54).collect();
+    let a = slot.admit(greedy_request(&prompt_a, 700), None)?.seq;
+    let b = slot.admit(greedy_request(&prompt_b, 4), None)?.seq;
+    assert_eq!((a, b), (0, 1));
+    // The admission committed the active slot's cells on real (virtual) pages.
+    assert!(slot.committed_kv_bytes_for_test(0)? > 0);
+
+    // Memory "runs out" mid-generation: stream A must fail alone with an elastic
+    // refusal while stream B in the same decode batches finishes bit-identically.
+    *probe_handle
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(0);
+    let cancel = AtomicBool::new(false);
+    let mut b_text = String::new();
+    let mut a_refused = false;
+    // Drain both prefills first (admission reserved the cells; prefill never grows
+    // past them). One prefill chunk covers these short prompts; B may finish outright.
+    for seq in [a, b] {
+        while slot.request_phase(seq) == Some(super::slot::RequestPhase::Prefill) {
+            let (status, _) = slot.step_prefill(seq, &cancel, &mut |delta| {
+                if seq == b {
+                    b_text.push_str(&delta.content);
+                }
+            })?;
+            if status == StepStatus::Finished {
+                break;
+            }
+        }
+    }
+    // If B finished during prefill (single-token prompt edge), retire and rebuild B's
+    // expectations: B's answer text is collected in the decode loop below.
+    loop {
+        let tasks: Vec<super::slot::DecodeTask<'_>> = if a_refused {
+            vec![super::slot::DecodeTask {
+                seq: b,
+                cancel: &cancel,
+            }]
+        } else {
+            vec![
+                super::slot::DecodeTask {
+                    seq: a,
+                    cancel: &cancel,
+                },
+                super::slot::DecodeTask {
+                    seq: b,
+                    cancel: &cancel,
+                },
+            ]
+        };
+        let results = slot.step_decode_batch(&tasks, &mut |_seq, delta| {
+            if _seq == b {
+                b_text.push_str(&delta.content);
+            }
+        });
+        let mut b_finished = false;
+        for (seq, res) in results {
+            match res {
+                Ok(StepStatus::Finished) => {
+                    if seq == b {
+                        b_finished = true;
+                    }
+                }
+                Ok(StepStatus::Running) => {}
+                Err(err) => {
+                    assert_eq!(seq, a, "only the starved stream may fail: {err}");
+                    assert!(
+                        super::elastic_kv::unavailable_message(&err).is_some(),
+                        "expected an elastic refusal: {err}"
+                    );
+                    a_refused = true;
+                }
+            }
+        }
+        let _ = b_finished;
+        if a_refused {
+            break;
+        }
+        if slot.request_phase(a).is_none() {
+            return Err("stream A finished instead of being refused".into());
+        }
+    }
+    assert!(a_refused, "stream A must hit the mid-decode refusal");
+    assert!(!b_text.is_empty(), "stream B produced its answer");
+    slot.retire(b)?;
+    // The refused slot yielded its memory and published empty.
+    assert_eq!(slot.resident_len(a), 0);
+
+    // Stream B's tokens are bit-identical to a solo run of the same prompt.
+    let solo_probe = static_probe(Some(u64::MAX));
+    let mut solo = build(solo_probe, &[1024])?;
+    let solo_seq = solo.admit(greedy_request(&prompt_b, 4), None)?.seq;
+    let mut solo_text = String::new();
+    let cancel = AtomicBool::new(false);
+    loop {
+        let status = SlotEngine::step(&mut solo, solo_seq, &cancel, &mut |delta| {
+            solo_text.push_str(&delta.content);
+        })?;
+        if status == StepStatus::Finished {
+            solo.retire(solo_seq)?;
+            break;
+        }
+    }
+    assert_eq!(b_text, solo_text, "the sibling stream is bit-exact");
+    Ok(())
+}
+
+/// The RSS gate: with the virtual elastic allocator a large-context multi-slot server
+/// commits no KV pages at startup, commits only the active slot's cells as it runs, and
+/// releases them again on reset + shrink.
+#[test]
+fn elastic_virtual_allocator_slots_start_uncommitted_and_release_on_reset()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4_with_geometry(
+        dir.path(),
+        false,
+        16,
+        8,
+        16,
+        8192,
+    )?;
+    let settings = SlotSettings {
+        max_seq_len: 8192,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
+    };
+    let speculative = false;
+    let crate::engine::LoadedEngine {
+        tokenizer, engine, ..
+    } = load_engine(
+        &shard,
+        EngineLoadOptions {
+            threads: 2,
+            max_seq_len: settings.max_seq_len,
+            kv_precision: Some(KvPrecision::F32),
+            gpu_vram_bytes: 0,
+            fpga_cfg: None,
+            use_speculative: speculative,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+            allocator: Some(std::sync::Arc::new(
+                fwe_expert_store::elastic_vm::VirtualElasticAllocator,
+            )),
+        },
+    )?;
+    let vocab = engine.vocab_size();
+    let bytes_per_cell = engine.kv_bytes_per_cell();
+    let slots_n_ctx = [8192_usize; 4];
+    let mut slot = ModelSlot::with_slot_contexts(
+        engine,
+        settings,
+        Arc::new(tokenizer),
+        vocab,
+        Vec::new(),
+        &slots_n_ctx,
+        Some(super::elastic_kv::ElasticKvState::new(
+            elastic_policy(true, false, 0, 0, 0),
+            static_probe(Some(u64::MAX)),
+            bytes_per_cell,
+            slots_n_ctx.len(),
+        )),
+    )?;
+    for seq in 0..4 {
+        assert_eq!(
+            slot.committed_kv_bytes_for_test(seq)?,
+            0,
+            "slot {seq} commits no KV pages at startup"
+        );
+    }
+    let prompt: Vec<u32> = (10..20).collect();
+    assert_eq!(fake_run_one(&mut slot, &prompt, 4)?, 4);
+    assert!(
+        slot.committed_kv_bytes_for_test(0)? > 0,
+        "the active slot committed its cells"
+    );
+    slot.reset_and_dirty_bound_engine_for_test(0, &[])?;
+    slot.shrink_conversation_kv_for_test(0)?;
+    assert_eq!(
+        slot.committed_kv_bytes_for_test(0)?,
+        0,
+        "reset + shrink releases the slot's pages"
+    );
     Ok(())
 }

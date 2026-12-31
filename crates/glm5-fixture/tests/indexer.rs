@@ -128,7 +128,7 @@ fn check(prompt: usize) -> Result<usize, Box<dyn Error>> {
     let (hidden, q_rank) = (shape::N_EMBD as usize, shape::Q_LORA_RANK as usize);
     let component = format!("indexer/tokens-{prompt}");
     let dumps = Dumps::open(&component)?;
-    let mut cache = KpoolIndexerCache::new(&spec);
+    let mut cache = KpoolIndexerCache::new(&spec)?;
     let mut sparse = 0;
     let mut pos = 0;
     for (step, tokens) in [(0, prompt), (1, 1), (2, 1)] {

@@ -384,6 +384,7 @@ pub struct Qwen35Runner {
     max_seq_len: usize,
     kv_precision: KvPrecision,
     family: SeqFamily,
+    allocator: std::sync::Arc<dyn fwe_core::elastic::ElasticAllocator>,
     /// The bound conversation: layer caches plus the hidden columns the next step reads.
     seq: Box<SeqState<HybridLayerCache>>,
     scratch: Box<ForwardScratch>,
@@ -405,6 +406,22 @@ impl Qwen35Runner {
         max_seq_len: usize,
         kv_precision: KvPrecision,
     ) -> Result<Box<Self>, ModelError> {
+        Self::new_boxed_with_allocator(
+            config,
+            max_seq_len,
+            kv_precision,
+            std::sync::Arc::new(fwe_core::elastic::EagerHeapAllocator),
+        )
+    }
+
+    /// Allocates the runner over `allocator`'s backing: the bound sequence and every
+    /// sequence created for later conversations ([`ModelRunner::new_sequence`]) use it.
+    pub fn new_boxed_with_allocator(
+        config: ModelConfig,
+        max_seq_len: usize,
+        kv_precision: KvPrecision,
+        allocator: std::sync::Arc<dyn fwe_core::elastic::ElasticAllocator>,
+    ) -> Result<Box<Self>, ModelError> {
         if config.mtp().num_hidden_layers() > 1 || config.mtp().dedicated_embeddings() {
             return Err(ModelError::UnsupportedMtpConfig);
         }
@@ -415,7 +432,13 @@ impl Qwen35Runner {
             .ok_or(ModelError::CapacityOverflow)?;
         let rope = RopeTable::from_spec(config.rope());
         let family = SeqFamily::unique();
-        let seq = Self::allocate_sequence(&config, max_seq_len, kv_precision, family)?;
+        let seq = Self::allocate_sequence_with_allocator(
+            &config,
+            max_seq_len,
+            kv_precision,
+            family,
+            &*allocator,
+        )?;
         let scratch = ForwardScratch::new_boxed(&config, max_seq_len)?;
         Ok(Box::new(Self {
             config,
@@ -423,6 +446,7 @@ impl Qwen35Runner {
             max_seq_len,
             kv_precision,
             family,
+            allocator,
             seq,
             scratch,
             projected_logit_cols: 0,
@@ -434,13 +458,19 @@ impl Qwen35Runner {
         }))
     }
 
-    fn allocate_sequence(
+    fn allocate_sequence_with_allocator(
         config: &ModelConfig,
         max_seq_len: usize,
         kv_precision: KvPrecision,
         family: SeqFamily,
+        allocator: &dyn fwe_core::elastic::ElasticAllocator,
     ) -> Result<Box<SeqState<HybridLayerCache>>, ModelError> {
-        let cache = HybridLayerCache::new_boxed(config, max_seq_len, kv_precision)?;
+        let cache = HybridLayerCache::new_boxed_with_allocator(
+            config,
+            max_seq_len,
+            kv_precision,
+            allocator,
+        )?;
         let hidden = config.hidden_size();
         SeqState::new(family, cache, hidden, MAX_BATCH_COLUMNS, hidden)
             .ok_or(ModelError::CapacityOverflow)
@@ -1730,12 +1760,35 @@ impl ModelRunner for Qwen35Runner {
     type Error = ModelError;
 
     fn new_sequence(&self) -> Result<Box<SeqState<Self::Cache>>, Self::Error> {
-        Self::allocate_sequence(
+        Self::allocate_sequence_with_allocator(
             &self.config,
             self.max_seq_len,
             self.kv_precision,
             self.family,
+            &*self.allocator,
         )
+    }
+
+    fn kv_bytes_per_cell(&self) -> usize {
+        self.seq.cache().kv_bytes_per_cell()
+    }
+
+    fn committed_kv_bytes(&self) -> usize {
+        self.seq.cache().committed_kv_bytes()
+    }
+
+    fn reserve_kv_cells(&mut self, target_cells: usize) -> Result<(), Self::Error> {
+        self.seq
+            .cache_mut()
+            .reserve_kv_cells(target_cells)
+            .map_err(ModelError::Cache)
+    }
+
+    fn shrink_kv_cells(&mut self, keep_cells: usize) -> Result<(), Self::Error> {
+        self.seq
+            .cache_mut()
+            .shrink_kv_cells(keep_cells)
+            .map_err(ModelError::Cache)
     }
 
     fn swap_sequence(&mut self, seq: &mut Box<SeqState<Self::Cache>>) -> Result<(), Self::Error> {
@@ -5017,6 +5070,74 @@ mod state_stream_tests {
         let digests = runner.stage_digests().to_vec();
         runner.set_stage_digests_enabled(false);
         Ok((tokens, digests))
+    }
+
+    #[test]
+    fn elastic_backing_matches_eager_bit_for_bit_across_the_sequence_lifecycle() -> TestResult {
+        let cfg = hybrid_config(1)?;
+        let vocab = cfg.vocab_size();
+        let prompt = [3_u32, 7, 19, 5, 11];
+
+        let mut eager = Qwen35Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut eager_w = SyntheticWeights::new(&cfg);
+        let mut elastic = Qwen35Runner::new_boxed_with_allocator(
+            cfg.clone(),
+            64,
+            KvPrecision::F16,
+            std::sync::Arc::new(fwe_core::elastic::ElasticHeapAllocator),
+        )?;
+        let mut elastic_w = SyntheticWeights::new(&cfg);
+        // An elastic runner starts with nothing committed and a positive per-cell cost.
+        assert_eq!(elastic.committed_kv_bytes(), 0);
+        assert!(elastic.kv_bytes_per_cell() > 0);
+
+        // Prefill: bit-identical logits, and the committed span grows with the sequence.
+        let eager_logits = eager.forward_columns(&mut eager_w, &prompt)?.to_vec();
+        let elastic_logits = elastic.forward_columns(&mut elastic_w, &prompt)?.to_vec();
+        assert_eq!(eager_logits, elastic_logits);
+        assert!(elastic.committed_kv_bytes() > 0);
+
+        // Reserve past the sequence and shrink back to the resident length cleanly.
+        let before = elastic.committed_kv_bytes();
+        elastic.reserve_kv_cells(64)?;
+        assert!(elastic.committed_kv_bytes() >= before);
+        elastic.shrink_kv_cells(prompt.len())?;
+
+        // Greedy decode stays bit-identical after the reserve/shrink cycle.
+        let (eager_tokens, _) = greedy_run(&mut eager, &mut eager_w, &eager_logits, 6, vocab)?;
+        let (elastic_tokens, _) =
+            greedy_run(&mut elastic, &mut elastic_w, &elastic_logits, 6, vocab)?;
+        assert_eq!(eager_tokens, elastic_tokens);
+
+        // Speculative verify + rollback matches bit-for-bit and lands both runners at the
+        // same position.
+        let mut eager_snap = eager.allocate_trunk_snapshot()?;
+        eager.forward_verify_batch(
+            &mut eager_w,
+            &[eager_tokens[1], eager_tokens[0]],
+            &mut eager_snap,
+        )?;
+        let mut elastic_snap = elastic.allocate_trunk_snapshot()?;
+        elastic.forward_verify_batch(
+            &mut elastic_w,
+            &[elastic_tokens[1], elastic_tokens[0]],
+            &mut elastic_snap,
+        )?;
+        eager.restore_trunk(&mut eager_w, &eager_snap)?;
+        elastic.restore_trunk(&mut elastic_w, &elastic_snap)?;
+        assert_eq!(
+            eager.trunk_position(),
+            elastic.trunk_position(),
+            "verify+restore lands both runners at the same position"
+        );
+        assert_eq!(eager.trunk_hidden_col(0), elastic.trunk_hidden_col(0));
+
+        // A reset plus a full shrink releases everything back to zero committed cells.
+        eager.reset(&mut eager_w)?;
+        elastic.reset(&mut elastic_w)?;
+        elastic.shrink_kv_cells(0)?;
+        assert_eq!(elastic.committed_kv_bytes(), 0);
+        Ok(())
     }
 
     fn round_trip(mtp: usize, precision: KvPrecision) -> TestResult {
