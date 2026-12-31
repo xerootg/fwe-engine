@@ -85,6 +85,8 @@ fn spawn_server(gguf: &Path, cache_dir: &Path) -> Result<Server, Box<dyn std::er
             "1",
             "--cache-ram",
             "64",
+            "--shutdown-timeout-ms",
+            "15000",
             "--cache-disk",
         ])
         .arg(cache_dir)
@@ -248,10 +250,14 @@ fn sigterm_and_sigint_shut_down_cleanly_and_flush_the_disk_cache() -> TestResult
 
     // First server: two distinct prompts on --parallel 1, so the first conversation is
     // displaced into the RAM cache and the second sits idle in slot 0 — neither on disk.
+    // Prompt 1 generates 1 token (so zero generated tokens are fed back and its resident
+    // sequence equals `prompt1`'s tokens, exercising whole-state `FWES` restore on an
+    // extending prompt after restart), while Prompt 2 generates 4 tokens (exercising
+    // checkpoint-prefix `FWEC` restore on restart).
     let mut server = spawn_server(&gguf, &cache_dir)?;
     let prompt1 = "Write a haiku about mountains.";
     let prompt2 = "Name three primary colors.";
-    let (answer1, timings1) = complete(server.addr, prompt1, 4)?;
+    let (_answer1, timings1) = complete(server.addr, prompt1, 1)?;
     let (answer2, timings2) = complete(server.addr, prompt2, 4)?;
     assert_eq!(flushed_entries(&cache_dir)?, 0, "nothing flushed yet");
 
@@ -274,26 +280,21 @@ fn sigterm_and_sigint_shut_down_cleanly_and_flush_the_disk_cache() -> TestResult
         "both conversations flushed to the disk tier"
     );
 
-    // The fixture's greedy outputs are raw byte tokens that do not survive the text
-    // round-trip, so the continuations cannot re-tokenize the generated tail; they do
-    // re-tokenize each prompt identically, and each flushed conversation carries the
-    // turn-end checkpoint at its prompt's end. The restore therefore reuses exactly the
-    // first turn's prompt length from the flushed entry — the full claim, state restore,
-    // and checkpoint-prefix restore path across the restart.
     let reused1 = timings1["prompt_n"].as_u64().ok_or("prompt_n")?;
     let reused2 = timings2["prompt_n"].as_u64().ok_or("prompt_n")?;
     assert!(reused1 > 0 && reused2 > 0);
-    let continuation1 = format!("{prompt1}{answer1}");
+    let continuation1 = format!("{prompt1} Now add a second verse.");
     let continuation2 = format!("{prompt2}{answer2}");
 
-    // Second server on the same cache directory: both continuations restore their
-    // flushed conversation and generate the same text as a cold single-server run.
+    // Second server on the same cache directory: `continuation1` restores the whole
+    // flushed `FWES` state of Prompt 1, `continuation2` restores Prompt 2's turn-end
+    // `FWEC` checkpoint, and both generate the exact same text as a cold single-server run.
     let mut server = spawn_server(&gguf, &cache_dir)?;
     let (text1, timings) = complete(server.addr, &continuation1, 8)?;
     assert_eq!(
         timings["cache_n"].as_u64().ok_or("cache_n")?,
         reused1,
-        "the first conversation restored from its flushed entry"
+        "the first conversation restored its whole flushed state"
     );
     let (text2, timings) = complete(server.addr, &continuation2, 8)?;
     assert_eq!(

@@ -1426,3 +1426,49 @@ fn write_reserved_seq_keeps_newer_entries_under_the_free_space_floor()
     drop(claimed);
     Ok(())
 }
+
+/// When an older small entry X already fits alongside an already-flushed newer entry C,
+/// a middle entry B that cannot fit alongside C is refused outright without pointlessly
+/// evicting X; and an entry whose tokens are already a prefix of an already-flushed
+/// newer entry is skipped without writing a redundant duplicate.
+#[test]
+fn write_reserved_seq_preserves_older_entries_when_new_entry_cannot_fit_and_skips_covered_prefixes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let small_size = expected_file_size("model-key", &[9], 64, &[]).ok_or("small size")?;
+    let big_size = expected_file_size("model-key", &[3, 4], 4096, &[]).ok_or("big size")?;
+    let cap = small_size + big_size;
+
+    let disk = PromptCacheDisk::open(DiskCacheConfig {
+        settings: settings(dir.path(), cap, 0),
+        key: "model-key".to_owned(),
+    })?
+    .ok_or("locked")?;
+    disk.spill(payload(&[9], 64, &[]));
+    disk.drain();
+    assert_eq!(disk.len(), 1, "small entry X sits at sequence 1");
+
+    let seqs = disk.reserve_seqs(3);
+    assert_eq!(seqs, vec![2, 3, 4]);
+    let c = payload(&[3, 4], 4096, &[]);
+    let b = payload(&[2, 5], 4096, &[]);
+    let a_prefix = payload(&[3], 64, &[]);
+    assert!(
+        disk.write_reserved_seq(&c, 4),
+        "newest entry C fits alongside small entry X"
+    );
+    assert!(
+        !disk.write_reserved_seq(&b, 3),
+        "B plus C exceeds cap, so B is refused before evicting X"
+    );
+    assert!(
+        entry_name(dir.path(), 1, ".bin").is_file(),
+        "small older entry X was preserved when B could not fit alongside C anyway"
+    );
+    assert!(
+        !disk.write_reserved_seq(&a_prefix, 2),
+        "prefix already covered by C is skipped without writing"
+    );
+    assert_eq!(disk.len(), 2, "X and C remain indexed");
+    Ok(())
+}

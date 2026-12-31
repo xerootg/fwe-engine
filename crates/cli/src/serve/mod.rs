@@ -427,6 +427,24 @@ impl SharedState {
         false
     }
 
+    /// Whether a graceful shutdown was explicitly requested (or signaled), as opposed to
+    /// an unexpected worker-thread exit.
+    pub(super) fn is_shutting_down(&self) -> bool {
+        self.cfg.shutdown.is_requested()
+    }
+
+    /// Decrements `active_conns` and wakes [`Self::stop_http`] when the last open
+    /// connection closes.
+    fn decrement_active_conns(&self) {
+        if self.active_conns.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _guard = self
+                .conns_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.conns_cv.notify_all();
+        }
+    }
+
     /// Stops the acceptor and waits up to `max_wait` for every open connection to
     /// finish: flips `accept_stop`, wakes the blocked `listener.incoming()` with a
     /// short-lived probe connection, joins the acceptor thread, then waits on the
@@ -469,15 +487,7 @@ struct ConnGuard<'a> {
 
 impl Drop for ConnGuard<'_> {
     fn drop(&mut self) {
-        if self.state.active_conns.fetch_sub(1, Ordering::AcqRel) == 1 {
-            // The last open connection just closed: wake `stop_http`'s drain wait.
-            let _guard = self
-                .state
-                .conns_lock
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.state.conns_cv.notify_all();
-        }
+        self.state.decrement_active_conns();
     }
 }
 
@@ -2144,7 +2154,7 @@ fn start_http(
                 };
                 let prev = accept_state.active_conns.fetch_add(1, Ordering::AcqRel);
                 if prev >= MAX_CONCURRENT_CONNS {
-                    accept_state.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    accept_state.decrement_active_conns();
                     let _ = stream.set_write_timeout(Some(REJECT_WRITE_TIMEOUT));
                     let _ = write_json_response(
                         &mut stream,
@@ -2162,7 +2172,7 @@ fn start_http(
                         handle_connection(&state, stream);
                     })
                 {
-                    accept_state.active_conns.fetch_sub(1, Ordering::AcqRel);
+                    accept_state.decrement_active_conns();
                     eprintln!("failed to spawn HTTP worker thread: {err}");
                 }
             }
@@ -2586,7 +2596,7 @@ fn run_slot_worker(
             }
         }
 
-        while open {
+        while open && draining_since.is_none() {
             let next = if active.is_empty() && waiting.is_empty() {
                 // Idle: poll on a short timeout so a shutdown request is noticed even
                 // with no work and no sender movement.

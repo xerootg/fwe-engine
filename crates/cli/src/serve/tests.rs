@@ -17345,3 +17345,97 @@ fn shutdown_flush_orders_entries_by_age_and_restores_bit_identically() -> TestRe
     );
     Ok(())
 }
+
+/// CLI flag validation for `--shutdown-timeout-ms` fails before opening the checkpoint
+/// when the value is missing or malformed, and the usage string advertises the flag;
+/// Anthropic `/v1/messages` streaming requests also receive an in-stream `overloaded_error`
+/// event when the shutdown drain budget expires mid-stream.
+#[test]
+fn cmd_serve_validates_shutdown_timeout_flag_and_anthropic_mid_stream_deadline() -> TestResult {
+    let usage_err = match super::cmd_serve(&[]) {
+        Ok(()) => return Err("empty args must fail with usage".into()),
+        Err(err) => err.to_string(),
+    };
+    assert!(
+        usage_err.contains("--shutdown-timeout-ms"),
+        "usage string advertises --shutdown-timeout-ms: {usage_err}"
+    );
+
+    let missing_val = match super::cmd_serve(&[
+        "/nonexistent/checkpoint.gguf".to_owned(),
+        "--shutdown-timeout-ms".to_owned(),
+    ]) {
+        Ok(()) => return Err("missing --shutdown-timeout-ms value must fail".into()),
+        Err(err) => err.to_string(),
+    };
+    assert!(
+        missing_val.contains("--shutdown-timeout-ms requires a value"),
+        "unexpected missing-value error: {missing_val}"
+    );
+
+    for bad in ["-1", "abc"] {
+        let bad_err = match super::cmd_serve(&[
+            "/nonexistent/checkpoint.gguf".to_owned(),
+            "--shutdown-timeout-ms".to_owned(),
+            bad.to_owned(),
+        ]) {
+            Ok(()) => return Err(format!("bad value `{bad}` must fail").into()),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            !bad_err.contains("No such file"),
+            "CLI flag `{bad}` must fail before opening the checkpoint: {bad_err}"
+        );
+    }
+
+    // Anthropic `/v1/messages` mid-stream shutdown deadline emits `overloaded_error`.
+    let script: Vec<&'static str> = vec![
+        "one ", "two ", "three ", "four ", "five ", "six ", "seven ", "eight ", "nine ", "ten ",
+    ];
+    let (engine, _log) = FakeEngine::new(script, Duration::from_millis(30), 1)?;
+    let cfg = ServerConfig {
+        shutdown_timeout: Duration::from_millis(55),
+        ..test_config(1)
+    };
+    let (addr, shared) = start_shared_with_config(engine, tokenizer()?, cfg)?;
+    let anth_body = json!({
+        "model": "fake",
+        "max_tokens": 10,
+        "stream": true,
+        "messages": [{"role": "user", "content": "hi"}],
+    });
+    let client = std::thread::spawn(move || -> Result<String, String> {
+        exchange(addr, &post("/v1/messages", &anth_body, Some(API_KEY)))
+            .map_err(|err| err.to_string())
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !shared.slots[0]
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .state
+        .is_busy()
+    {
+        if Instant::now() > deadline {
+            return Err("Anthropic stream never entered slot 0".into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let started = Instant::now();
+    shared.request_shutdown();
+    let resp = client
+        .join()
+        .map_err(|_| "Anthropic client thread panicked")??;
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "Anthropic stream cancelled near deadline: {:?}",
+        started.elapsed()
+    );
+    let (status, body) = split_response(&resp)?;
+    assert_eq!(status, 200, "SSE headers were sent: {resp}");
+    assert!(
+        body.contains("overloaded_error") && body.contains("inference worker is shutting down"),
+        "Anthropic SSE carries overloaded_error shutdown notice: {resp}"
+    );
+    shared.stop_http(Duration::from_millis(100));
+    Ok(())
+}

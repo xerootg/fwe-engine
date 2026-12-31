@@ -1743,7 +1743,29 @@ pub(super) fn handle_anthropic_messages(
             return;
         }
         None => {
-            if !stream_headers_sent {
+            if state.is_shutting_down() {
+                if !stream_headers_sent {
+                    write_anthropic_error(
+                        stream,
+                        503,
+                        "Service Unavailable",
+                        "overloaded_error",
+                        "inference worker is shutting down",
+                    );
+                } else {
+                    let _ = write_anthropic_sse_event(
+                        stream,
+                        "error",
+                        &json!({
+                            "type": "error",
+                            "error": {
+                                "type": "overloaded_error",
+                                "message": "inference worker is shutting down",
+                            },
+                        }),
+                    );
+                }
+            } else if !stream_headers_sent {
                 write_anthropic_error(
                     stream,
                     500,

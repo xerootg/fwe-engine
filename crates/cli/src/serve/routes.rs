@@ -1692,7 +1692,21 @@ fn execute_completion_http(
             return;
         }
         None => {
-            if !stream_headers_sent {
+            if state.is_shutting_down() {
+                if !stream_headers_sent {
+                    let _ = write_json_response(
+                        stream,
+                        503,
+                        "Service Unavailable",
+                        &json!({"error": {"code": 503, "message": "inference worker is shutting down", "type": "unavailable_error"}}),
+                    );
+                } else {
+                    let _ = write_sse_json(
+                        stream,
+                        &json!({"error": {"code": 503, "message": "inference worker is shutting down", "type": "unavailable_error"}}),
+                    );
+                }
+            } else if !stream_headers_sent {
                 let _ = write_json_response(
                     stream,
                     500,
