@@ -287,6 +287,9 @@ pub(super) struct FakeEngine {
     /// Elastic KV scheduling state (`None` by default; a test installs it to drive the
     /// shared admission and growth policy).
     elastic: Option<ElasticKvState>,
+    /// The expert bank's memory valve (`None` by default; a test installs one to drive the
+    /// shared growth decisions the way a loaded GLM-5.3-Flash bank would).
+    expert_valve: Option<Arc<dyn crate::engine::ElasticMemoryValve>>,
 }
 
 /// One conversation: its context limit, resident tokens, and the request in flight, if any.
@@ -424,6 +427,7 @@ impl FakeEngine {
                 disk_cache: None,
                 pending: MetricsState::default(),
                 elastic: None,
+                expert_valve: None,
             },
             log,
         ))
@@ -453,6 +457,7 @@ impl FakeEngine {
         let check = GrowthCheck {
             policy: &state.policy,
             mem_probe: state.mem_probe.as_ref(),
+            valve: self.expert_valve.as_deref(),
             bytes_per_cell: state.bytes_per_cell,
             slot_n_ctx,
             cur_cells: state.committed_cells[seq],
@@ -483,6 +488,7 @@ impl FakeEngine {
         let check = GrowthCheck {
             policy: &state.policy,
             mem_probe: state.mem_probe.as_ref(),
+            valve: self.expert_valve.as_deref(),
             bytes_per_cell: state.bytes_per_cell,
             slot_n_ctx: dst_n_ctx,
             cur_cells: state.committed_cells[src],
@@ -515,6 +521,15 @@ impl FakeEngine {
     /// the rate recorder (`§Rate semantics`) through the full worker.
     pub(super) fn set_timings(&mut self, tok_per_s: f64) {
         self.timings_per_second = tok_per_s;
+    }
+
+    /// Installs the expert bank's memory valve, mirroring the valve a loaded
+    /// GLM-5.3-Flash with `--expert-reserve-mib` exposes to the growth decisions.
+    pub(super) fn set_expert_memory_valve(
+        &mut self,
+        valve: Option<Arc<dyn crate::engine::ElasticMemoryValve>>,
+    ) {
+        self.expert_valve = valve;
     }
 
     /// Gives every admitted request `steps` prefill steps of `delay` before its first

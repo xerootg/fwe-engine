@@ -1507,6 +1507,9 @@ impl Qwen3NextGgufModel {
             resident_records: b.bank.resident_records(),
             snapshot_restored_records: 0,
             snapshot_saves: 0,
+            bank_parked_slots: b.bank.parked_slots(),
+            valve_releases: 0,
+            valve_rearms: 0,
         })
     }
 }

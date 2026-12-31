@@ -62,6 +62,8 @@ pub enum Error {
     SizeOverflow,
     /// The bank refused to take a snapshot's state.
     SnapshotRestore(SnapshotRestoreError),
+    /// A valve floor above every slot of a group is not a floor.
+    ValveFloorOutOfRange { floor_pct: u8 },
 }
 
 impl fmt::Display for Error {
@@ -132,6 +134,10 @@ impl fmt::Display for Error {
             } => write!(f, "layer {layer} expert {expert}: {source}"),
             Self::SizeOverflow => f.write_str("expert store size overflow"),
             Self::SnapshotRestore(err) => write!(f, "the bank refused the snapshot: {err}"),
+            Self::ValveFloorOutOfRange { floor_pct } => write!(
+                f,
+                "the valve floor of {floor_pct} percent of a group's slots is out of range"
+            ),
         }
     }
 }

@@ -1093,7 +1093,7 @@ pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Er
 /// text. `print_usage` prints it as the tail of the `generate` line (whose positional part
 /// also advertises model bundles), and `generate_usage` prints it in the errors that refuse
 /// the subcommand's arguments (where the checkpoint has not been opened yet).
-const GENERATE_ARGS: &str = "(--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru] [--expert-snapshot <bank.k3sn> [--expert-snapshot-every SECS]]]";
+const GENERATE_ARGS: &str = "(--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru] [--expert-lfu-half-life N] [--expert-second-chance N] [--expert-snapshot <bank.k3sn> [--expert-snapshot-every SECS]] [--expert-reserve-mib N [--expert-valve-floor 0..=100] [--expert-valve-interval-ms MS] [--expert-valve-regrow-secs S]]]";
 
 /// How `fwe generate` is called, for the errors that refuse its arguments.
 fn generate_usage() -> String {
@@ -1139,6 +1139,9 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let mut expert_bank_mib: Option<NonZeroU64> = None;
     let mut expert_bank_records: Option<NonZeroU32> = None;
     let mut expert_bank_lru = false;
+    let mut valve_flags = crate::glm5_expert_store::ExpertValveCliFlags::default();
+    let mut lfu_half_life: Option<u32> = None;
+    let mut second_chance: Option<u8> = None;
     let mut call_trace: Option<String> = None;
 
     let mut i = 1usize;
@@ -1337,6 +1340,68 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
                         })?,
                 );
             }
+            "--expert-reserve-mib" | "--expert-store-reserve-mib" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--expert-reserve-mib requires a value")?
+                    .clone();
+                valve_flags.reserve_mib = Some(raw.parse().map_err(|_| {
+                    format!("`--expert-reserve-mib` takes a number of MiB, not `{raw}`")
+                })?);
+            }
+            "--expert-valve-floor" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--expert-valve-floor requires a value")?
+                    .clone();
+                valve_flags.floor = Some(raw.parse().map_err(|_| {
+                    format!("`--expert-valve-floor` takes a floor of 0..=100, not `{raw}`")
+                })?);
+            }
+            "--expert-valve-interval-ms" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--expert-valve-interval-ms requires a value")?
+                    .clone();
+                valve_flags.interval_ms = Some(raw.parse().map_err(|_| {
+                    format!(
+                        "`--expert-valve-interval-ms` takes a number of milliseconds, not `{raw}`"
+                    )
+                })?);
+            }
+            "--expert-valve-regrow-secs" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--expert-valve-regrow-secs requires a value")?
+                    .clone();
+                valve_flags.regrow_secs = Some(raw.parse().map_err(|_| {
+                    format!("`--expert-valve-regrow-secs` takes a number of seconds, not `{raw}`")
+                })?);
+            }
+            "--expert-lfu-half-life" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--expert-lfu-half-life requires a value")?
+                    .clone();
+                lfu_half_life = Some(raw.parse().map_err(|_| {
+                    format!("`--expert-lfu-half-life` takes a half-life of at least 1, not `{raw}`")
+                })?);
+            }
+            "--expert-second-chance" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--expert-second-chance requires a value")?
+                    .clone();
+                second_chance = Some(raw.parse().map_err(|_| {
+                    format!("`--expert-second-chance` takes a reprieve of 0..=255, not `{raw}`")
+                })?);
+            }
             "--call-trace" => {
                 i += 1;
                 call_trace = Some(
@@ -1412,6 +1477,19 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         expert_store.is_some(),
         |name| std::env::var(name).ok(),
     )?;
+    let valve_config = crate::glm5_expert_store::resolve_expert_valve_args(
+        valve_flags,
+        expert_store.is_some(),
+        |name| std::env::var(name).ok(),
+    )
+    .map_err(|why| format!("{why}\n{}", generate_usage()))?;
+    let (half_life, second_chance) = crate::glm5_expert_store::resolve_expert_bank_policy_args(
+        lfu_half_life,
+        second_chance,
+        expert_bank_lru,
+        expert_store.is_some(),
+        |name| std::env::var(name).ok(),
+    )?;
     // The size of the bank is never implied: an expert store comes with it or is refused here,
     // before any loader runs.
     let mut expert_store_options = match (&expert_store, &nvme_p2p) {
@@ -1443,6 +1521,12 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             .clone()
             .with_snapshot(Some(path), every)
             .map_err(|why| format!("{why}\n{}", generate_usage()))?;
+    }
+    if let Some(options) = expert_store_options.as_mut() {
+        *options = options
+            .clone()
+            .with_bank_policy(half_life, second_chance)
+            .with_valve(valve_config, None);
     }
     if prompt.is_some() && prompt_ids_raw.is_some() {
         return Err("specify either `--prompt <text>` or `--prompt-ids <id,...>`, not both".into());

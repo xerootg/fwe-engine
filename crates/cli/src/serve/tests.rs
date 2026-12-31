@@ -18333,3 +18333,510 @@ fn cmd_serve_validates_expert_snapshot_cli_flags_before_opening_checkpoint() -> 
     );
     Ok(())
 }
+
+/// The scripted memory valve the fake-engine burst test drives: a bank of `total_slots`
+/// slots of `slot_bytes`, parked slots counted like the real valve's, a reserve with its
+/// hysteresis band, and a sampler step the test advances by hand.
+struct ScriptedValve {
+    inner: Mutex<ScriptedValveInner>,
+}
+
+struct ScriptedValveInner {
+    /// The shared simulated `MemAvailable` the probe answers and the valve moves.
+    avail: Arc<Mutex<Option<u64>>>,
+    reserve: u64,
+    total_slots: u64,
+    slot_bytes: u64,
+    floor_pct: u8,
+    parked: u64,
+    /// When the host last entered the calm band with slots parked.
+    calm_since: Option<Instant>,
+    regrow_calm: Duration,
+    released_batches: u64,
+}
+
+impl ScriptedValve {
+    fn parked_slots(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .parked
+    }
+
+    fn released_batches(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .released_batches
+    }
+
+    /// One sampler step by hand: the calm hysteresis re-arms the parked slots once the host
+    /// has stayed above the reserve plus two bands.
+    fn sample_once(&self, now: Instant) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let band = inner.reserve / 4;
+        let reading = inner
+            .avail
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or(0);
+        if reading < inner.reserve {
+            inner.calm_since = None;
+        } else if reading >= inner.reserve + 2 * band && inner.parked > 0 {
+            let calm = *inner.calm_since.get_or_insert(now);
+            if now.duration_since(calm) >= inner.regrow_calm {
+                // One chunk of eight slots per calm sample.
+                inner.parked -= inner.parked.min(8);
+            }
+        } else {
+            inner.calm_since = None;
+        }
+    }
+}
+
+impl crate::engine::ElasticMemoryValve for ScriptedValve {
+    fn releasable_bytes(&self) -> u64 {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let keep_min = inner.total_slots * u64::from(inner.floor_pct) / 100;
+        inner
+            .total_slots
+            .saturating_sub(inner.parked)
+            .saturating_sub(keep_min)
+            .saturating_mul(inner.slot_bytes)
+    }
+
+    fn valve_reserve_bytes(&self) -> u64 {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .reserve;
+        inner + inner / 4
+    }
+
+    fn make_room(&self, bytes: u64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let want = inner.reserve + inner.reserve / 4 + bytes;
+        let keep_min = inner.total_slots * u64::from(inner.floor_pct) / 100;
+        let releasable_slots = inner.total_slots.saturating_sub(inner.parked) - keep_min;
+        let slot_bytes = inner.slot_bytes;
+        let avail_slot = Arc::clone(&inner.avail);
+        let mut guard = avail_slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(avail) = guard.as_mut()
+            && *avail < want
+        {
+            let deficit = want - *avail;
+            let slots = deficit.div_ceil(slot_bytes).min(releasable_slots);
+            inner.parked += slots;
+            *avail += slots.saturating_mul(slot_bytes);
+            if slots > 0 {
+                inner.released_batches += 1;
+            }
+        }
+    }
+}
+
+/// A multi-slot burst past the floor succeeds on the raw probe plus the bank's releasable
+/// bytes, refuses once the bank hits its floor and the probe is exhausted while the other
+/// slots keep serving, and the released slots come back after the conversations finish and
+/// the host stays calm above the reserve plus two bands.
+#[test]
+fn the_memory_valve_admits_a_burst_on_releasable_bytes_and_rearms_when_calm()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::engine::ElasticMemoryValve as _;
+
+    let (mut engine, _log) = FakeEngine::with_slot_contexts(
+        vec!["piece one", "piece two", "piece three"],
+        Duration::from_millis(0),
+        &[4096, 4096, 4096],
+    )?;
+    // The fake's cells are resident tokens at one byte each: a burst prompt of 700 tokens
+    // reserves 768 + 256 = 1024 cells, past the floor target of 768.
+    let avail = Arc::new(Mutex::new(Some(1000_u64)));
+    let valve = Arc::new(ScriptedValve {
+        inner: Mutex::new(ScriptedValveInner {
+            avail: Arc::clone(&avail),
+            reserve: 4000,
+            total_slots: 13,
+            slot_bytes: 1000,
+            floor_pct: 50,
+            parked: 0,
+            calm_since: None,
+            regrow_calm: Duration::from_secs(10),
+            released_batches: 0,
+        }),
+    });
+    engine.set_elastic_kv(
+        super::elastic_kv::ElasticKvPolicy {
+            enabled: true,
+            refuse: true,
+            // No floor bytes and no margin: a burst to 1024 cells requires 1024 bytes of
+            // growth plus the valve's keep of 5000.
+            floor_bytes: 0,
+            stream_max: 0,
+            floor_cells: 512,
+            gen_reserve: 0,
+            margin: 0,
+            shrink: 0,
+        },
+        {
+            let avail = Arc::clone(&avail);
+            Arc::new(move || {
+                *avail
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            })
+        },
+    );
+    engine.set_expert_memory_valve(Some(
+        std::sync::Arc::clone(&valve) as Arc<dyn crate::engine::ElasticMemoryValve>
+    ));
+    // The test policy keeps no floor bytes and no margin: the requirement of a burst to
+    // 1024 cells is 1024 bytes of growth plus the valve's keep of 5000.
+    assert_eq!(valve.valve_reserve_bytes(), 5000);
+
+    let burst: Vec<u32> = (0..700).collect();
+    // First burst: the raw probe (1000 B) cannot cover the 6240 B requirement, but the
+    // bank's 6000 releasable bytes do. The valve releases down to its reserve on the way
+    // in, and the probe shows the freed bytes.
+    assert_eq!(
+        fake_run_one(&mut engine, &burst, 2)
+            .map_err(|err| format!("the releasable covers the burst: {err}"))?,
+        2
+    );
+    let parked = valve.parked_slots();
+    assert_eq!(parked, 6, "the release parked six slots");
+    assert_eq!(valve.released_batches(), 1);
+    let reading = *avail
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    assert_eq!(reading, Some(7000), "the probe saw the freed bytes");
+
+    // The second slot bursts too: the raised reading covers it without another release.
+    assert_eq!(fake_run_one(&mut engine, &burst, 2)?, 2);
+    assert_eq!(valve.parked_slots(), parked);
+    assert_eq!(valve.released_batches(), 1);
+
+    // The bank is at its floor now and the reading is exhausted: a burst to the full
+    // context refuses with the 503-grade message while the other slots keep serving.
+    let bigger: Vec<u32> = (0..4090).collect();
+    let err = engine
+        .admit(greedy_request(&bigger, 2), None)
+        .err()
+        .ok_or("the burst past the exhausted bank refuses")?;
+    assert!(matches!(err, AdmitError::Unavailable(_)), "{err:?}");
+    let small: Vec<u32> = (10..20).collect();
+    assert_eq!(fake_run_one(&mut engine, &small, 2)?, 2, "the others serve");
+
+    // The conversations finished and the host stays above the reserve plus two bands: the
+    // calm hysteresis re-arms the released slots, and the bank can cover a burst again.
+    *avail
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(20_000_u64);
+    let t0 = Instant::now();
+    valve.sample_once(t0);
+    valve.sample_once(t0 + Duration::from_secs(11));
+    assert_eq!(
+        valve.parked_slots(),
+        0,
+        "the calm re-arms every parked slot"
+    );
+    let tokens = fake_run_one(&mut engine, &bigger, 2)
+        .map_err(|err| format!("the re-armed bank covers the burst again: {err}"))?;
+    assert!(tokens >= 1, "the burst generated: {tokens}");
+    Ok(())
+}
+
+/// A tiny GLM-5.3-Flash served with `--expert-store` and the memory valve on: a burst of
+/// conversations runs through valve release, miss refill and re-arm, the generated tokens
+/// match the cold non-valve run bit for bit, and `/metrics` reports releases and an empty
+/// parked set after the re-arm.
+#[test]
+fn glm5_expert_valve_releases_refills_and_rearms_with_the_golden_tokens()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let gguf_path = dir.path().join("tiny_glm5.gguf");
+    std::fs::write(&gguf_path, fwe_glm5_fixture::tiny_glm5_gguf()?)?;
+    let open = fwe_formats::gguf::ShardedGgufFile::open(&gguf_path)?;
+    let store_path = dir.path().join("tiny.k3xs");
+    fwe_formats::expert_store::write_store_file(
+        &open,
+        &fwe_formats::expert_store::StoreLayout::plan(&open)?,
+        &store_path,
+    )?;
+
+    let golden_root: serde_json::Value = serde_json::from_str(fwe_glm5_fixture::GOLDEN_JSON)?;
+    let prompt: Vec<u32> = golden_root["prompts"][2]["prompt"]
+        .as_array()
+        .ok_or("missing prompts[2].prompt")?
+        .iter()
+        .map(|v| u32::try_from(v.as_u64().ok_or("token id")?).map_err(|_| "token id"))
+        .collect::<Result<Vec<u32>, &'static str>>()?;
+
+    // The elastic policy: every growth consults the probe, with the valve releasing before
+    // it is read. No floor, no margin: the requirement is the growth itself.
+    let elastic_policy = super::elastic_kv::ElasticKvPolicy {
+        enabled: true,
+        refuse: true,
+        floor_bytes: 0,
+        stream_max: 0,
+        floor_cells: 0,
+        gen_reserve: 0,
+        margin: 0,
+        shrink: 0,
+    };
+
+    // The cold reference: no expert store, no valve.
+    let plain_load = load_engine(
+        &gguf_path,
+        EngineLoadOptions {
+            threads: 2,
+            max_seq_len: 256,
+            kv_precision: None,
+            gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
+            fpga_cfg: None,
+            use_speculative: false,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+            allocator: None,
+        },
+    )?;
+    let plain_settings = SlotSettings {
+        max_seq_len: 256,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
+    };
+    let plain_vocab = plain_load.engine.vocab_size();
+    let plain_eos = plain_load.engine.eos_token_id();
+    let plain_bpc = plain_load.engine.kv_bytes_per_cell();
+    let mut plain_slot = ModelSlot::new(
+        plain_load.engine,
+        plain_settings,
+        Arc::new(plain_load.tokenizer),
+        plain_vocab,
+        vec![plain_eos],
+        1,
+    )
+    .map_err(|err| err.to_string())?;
+    let cold_tokens: Vec<u32> = {
+        let seq = plain_slot
+            .admit(greedy_request(&prompt, 16), None)
+            .map_err(|err| format!("plain admit: {err}"))?
+            .seq;
+        let cancel = AtomicBool::new(false);
+        loop {
+            if SlotEngine::step(&mut plain_slot, seq, &cancel, &mut |_| {})
+                .map_err(|err| format!("plain step: {err}"))?
+                == StepStatus::Finished
+            {
+                plain_slot.retire(seq)?;
+                break plain_slot
+                    .reusable_prefix(seq)
+                    .ok_or("the cold run keeps its tokens")?
+                    .to_vec();
+            }
+        }
+    };
+    assert!(
+        cold_tokens.len() >= prompt.len() + 8,
+        "the cold run kept its prompt and some generation: {}",
+        cold_tokens.len()
+    );
+
+    // The valved run: the bank holds nine records a group, the valve keeps a reserve of
+    // twice the simulated reading with its band, so every growth releases experts first.
+    let avail = Arc::new(Mutex::new(None::<u64>));
+    // The growth one admission needs, in bytes: one padded reservation of cells.
+    let reading = u64::try_from(plain_bpc * 512 * 4)?;
+    *avail
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reading);
+    let probe = {
+        let avail = Arc::clone(&avail);
+        Arc::new(move || {
+            *avail
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }) as Arc<dyn Fn() -> Option<u64> + Send + Sync>
+    };
+    let valve_config = fwe_expert_store::valve::ValveConfig {
+        // Twice the reading: the reserve plus its band stays above it, so every growth
+        // asks the bank to release.
+        reserve_bytes: reading * 2,
+        // The fork's floor: half of every group's slots stay active, so a released record
+        // set never outgrows the slots left to refill it into.
+        floor_pct: 50,
+        interval: Duration::from_millis(50),
+        regrow_calm: Duration::from_secs(1),
+        regrow_chunk: 256,
+    };
+    let options = crate::glm5_expert_store::ExpertStoreOptions::new(
+        store_path,
+        None,
+        Some(std::num::NonZeroU32::new(9).ok_or("nine records")?),
+        false,
+    )?
+    .with_bank_policy(std::num::NonZeroU32::new(262_144).ok_or("half-life")?, 0)
+    .with_valve(Some(valve_config), Some(probe));
+    let valved_load = load_engine(
+        &gguf_path,
+        EngineLoadOptions {
+            threads: 2,
+            max_seq_len: 256,
+            kv_precision: None,
+            gpu_vram_bytes: 0,
+            gpu_backend: None,
+            glm_prefill_policy: fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy::default(),
+            initial_slots: 1,
+            fpga_cfg: None,
+            use_speculative: false,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: Some(&options),
+            allocator: None,
+        },
+    )?;
+    assert!(
+        valved_load.engine.expert_memory_valve().is_some(),
+        "the loaded bank runs its valve"
+    );
+    let valved_bpc = valved_load.engine.kv_bytes_per_cell();
+    let valved_vocab = valved_load.engine.vocab_size();
+    let valved_eos = valved_load.engine.eos_token_id();
+    let elastic_state = super::elastic_kv::ElasticKvState::new(
+        elastic_policy,
+        {
+            let avail = Arc::clone(&avail);
+            Arc::new(move || {
+                *avail
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            })
+        },
+        valved_bpc,
+        1,
+    );
+    let mut valved_slot = ModelSlot::with_slot_contexts(
+        valved_load.engine,
+        plain_settings,
+        Arc::new(valved_load.tokenizer),
+        valved_vocab,
+        vec![valved_eos],
+        &[256],
+        Some(elastic_state),
+    )
+    .map_err(|err| err.to_string())?;
+
+    // The first conversation runs with memory to spare: the bank warms up with nothing
+    // released, and every token matches the cold run.
+    *avail
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reading * 100);
+    let run = |slot: &mut ModelSlot, round: &str| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+        let seq = slot
+            .admit(greedy_request(&prompt, 16), None)
+            .map_err(|err| format!("round {round}: {err}"))?
+            .seq;
+        let cancel = AtomicBool::new(false);
+        loop {
+            if SlotEngine::step(slot, seq, &cancel, &mut |_| {})? == StepStatus::Finished {
+                slot.retire(seq)?;
+                break;
+            }
+        }
+        Ok(slot
+            .reusable_prefix(seq)
+            .ok_or("the run keeps its tokens")?
+            .to_vec())
+    };
+    assert_eq!(
+        run(&mut valved_slot, "warm-up")?,
+        cold_tokens,
+        "the warm-up matches the cold run bit for bit"
+    );
+
+    // Two conversations under the reserve: the admissions release experts past the floor,
+    // the lookups refill the released records as misses, and every token still matches
+    // the cold run bit for bit.
+    *avail
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reading);
+    for round in ["release", "refill"] {
+        assert_eq!(
+            run(&mut valved_slot, round)?,
+            cold_tokens,
+            "round {round}: the valved run matches the cold run bit for bit"
+        );
+    }
+
+    // The valve released along the way.
+    let metrics_text = valved_slot.take_metrics().render_and_reset_bucket(0, 0);
+    let series = |name: &str| -> Result<u64, Box<dyn std::error::Error>> {
+        let prefix = format!("{name} ");
+        metrics_text
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .ok_or_else(|| format!("{name} missing from:\n{metrics_text}"))?
+            .parse::<u64>()
+            .map_err(|err| err.into())
+    };
+    assert!(
+        series("fwe_expert_store_valve_releases_total")? >= 1,
+        "the valve released: {metrics_text}"
+    );
+    let parked_series = "fwe_expert_store_bank_parked_slots";
+    assert!(
+        series(parked_series)? >= 1,
+        "slots stay parked until the host calms down: {metrics_text}"
+    );
+
+    // The conversations finished and the host has memory to spare: the sampler re-arms
+    // the released slots after the calm, and the metrics say the bank is whole again.
+    *avail
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(reading * 100);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (rearms, parked) = loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let text = valved_slot.take_metrics().render_and_reset_bucket(0, 0);
+        let series = |name: &str| -> Option<u64> {
+            let prefix = format!("{name} ");
+            text.lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .and_then(|value| value.parse::<u64>().ok())
+        };
+        if let (Some(rearms), Some(parked)) = (
+            series("fwe_expert_store_valve_rearms_total"),
+            series(parked_series),
+        ) && rearms >= 1
+            && parked == 0
+        {
+            break (rearms, parked);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the re-arm never completed:\n{text}"
+        );
+    };
+    assert!(rearms >= 1 && parked == 0);
+    Ok(())
+}

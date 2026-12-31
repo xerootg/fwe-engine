@@ -647,10 +647,12 @@ impl ModelSlot {
         };
         let slot_n_ctx = self.conversations[seq].n_ctx;
         let n_ctxs: Vec<usize> = self.conversations.iter().map(|c| c.n_ctx).collect();
+        let valve = self.engine.expert_memory_valve();
         let engine = &mut *self.engine;
         let check = GrowthCheck {
             policy: &state.policy,
             mem_probe: state.mem_probe.as_ref(),
+            valve: valve.as_deref(),
             bytes_per_cell: state.bytes_per_cell,
             slot_n_ctx,
             cur_cells: state.committed_cells[seq],
@@ -681,10 +683,12 @@ impl ModelSlot {
         };
         let dst_n_ctx = self.conversations[dst].n_ctx;
         let n_ctxs: Vec<usize> = self.conversations.iter().map(|c| c.n_ctx).collect();
+        let valve = self.engine.expert_memory_valve();
         let engine = &mut *self.engine;
         let check = GrowthCheck {
             policy: &state.policy,
             mem_probe: state.mem_probe.as_ref(),
+            valve: valve.as_deref(),
             bytes_per_cell: state.bytes_per_cell,
             slot_n_ctx: dst_n_ctx,
             cur_cells: state.committed_cells[src],

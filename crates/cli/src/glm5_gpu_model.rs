@@ -937,6 +937,12 @@ impl<B: GpuDeviceBackend + 'static> LoadedModel<dyn Glm5WeightProvider> for Glm5
     fn expert_store_stats(&self) -> Option<ExpertStoreStats> {
         self.host.bank_stats()
     }
+
+    fn expert_memory_valve(&self) -> Option<std::sync::Arc<dyn crate::engine::ElasticMemoryValve>> {
+        let valve: std::sync::Arc<dyn crate::engine::ElasticMemoryValve> =
+            self.host.bank_valve()?;
+        Some(valve)
+    }
 }
 
 #[cfg(any(feature = "cuda", feature = "hip"))]
