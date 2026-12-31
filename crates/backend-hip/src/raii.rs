@@ -3,7 +3,7 @@
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
 use std::ffi::CStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use fwe_core::backend::{BackendError, CompiledModule, DevicePtr, HostKind, SharedHostRegion};
 
@@ -928,6 +928,75 @@ impl Drop for HipCoarseWeightArena {
     }
 }
 
+/// Process-wide registry of host virtual address ranges currently pinned via `hipHostRegister`.
+///
+/// ROCm 7.1+ refcounts overlapping `hipHostRegister` calls across distinct handles in the same
+/// process instead of rejecting them; tracking active `(host_addr, byte_len)` ranges here enforces
+/// deterministic non-overlapping registration across all `HipBackend` instances in the process.
+static PROCESS_REGISTERED_RANGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+fn reserve_process_registered_range(
+    ranges: &mut Vec<(usize, usize)>,
+    host_addr: usize,
+    byte_len: usize,
+) -> Result<(), BackendError> {
+    crate::memory_plan::validate_non_overlapping_host_range(
+        host_addr,
+        byte_len,
+        ranges.iter().copied(),
+    )?;
+    ranges.push((host_addr, byte_len));
+    Ok(())
+}
+
+fn release_process_registered_range(
+    ranges: &mut Vec<(usize, usize)>,
+    host_addr: usize,
+    byte_len: usize,
+) {
+    if let Some(pos) = ranges
+        .iter()
+        .position(|&(addr, len)| addr == host_addr && len == byte_len)
+    {
+        ranges.swap_remove(pos);
+    }
+}
+
+struct ProcessRangeReservation {
+    host_addr: usize,
+    byte_len: usize,
+    armed: bool,
+}
+
+impl ProcessRangeReservation {
+    fn acquire(host_addr: usize, byte_len: usize) -> Result<Self, BackendError> {
+        let mut guard = PROCESS_REGISTERED_RANGES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reserve_process_registered_range(&mut guard, host_addr, byte_len)?;
+        Ok(Self {
+            host_addr,
+            byte_len,
+            armed: true,
+        })
+    }
+
+    fn commit(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProcessRangeReservation {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = PROCESS_REGISTERED_RANGES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            release_process_registered_range(&mut guard, self.host_addr, self.byte_len);
+        }
+    }
+}
+
 /// RAII read-only registered host byte range (`hipHostRegister` / `hipHostUnregister`) keeping its
 /// backing [`SharedHostRegion`] alive until unregistered.
 pub struct HipRegisteredRegion {
@@ -969,6 +1038,7 @@ impl HipRegisteredRegion {
                 "HIP device does not support hipHostRegister",
             ));
         }
+        let reservation = ProcessRangeReservation::acquire(host_addr, byte_len)?;
         let raw_ptr = host_addr as *mut c_void;
         ctx.make_current()?;
         // SAFETY: `[host_addr, host_addr + byte_len)` is backed by `region`, which is mapped
@@ -991,7 +1061,7 @@ impl HipRegisteredRegion {
         // SAFETY: `raw_ptr` was registered with `HIP_HOST_REGISTER_MAPPED`.
         let rc = unsafe { (ctx.api().hip_host_get_device_pointer)(&mut dptr, raw_ptr, 0) };
         if rc != HIP_SUCCESS || dptr.is_null() {
-            // SAFETY: unregister `raw_ptr` before dropping `region`.
+            // SAFETY: unregister `raw_ptr` before `reservation` drops and before dropping `region`.
             unsafe {
                 let _ = (ctx.api().hip_host_unregister)(raw_ptr);
             }
@@ -1002,13 +1072,14 @@ impl HipRegisteredRegion {
         let dev_ptr = match DevicePtr::new_read_only(dptr as usize as u64, byte_len) {
             Ok(dp) => dp,
             Err(err) => {
-                // SAFETY: unregister `raw_ptr` before propagating error.
+                // SAFETY: unregister `raw_ptr` before `reservation` drops and propagates error.
                 unsafe {
                     let _ = (ctx.api().hip_host_unregister)(raw_ptr);
                 }
                 return Err(err);
             }
         };
+        reservation.commit();
         Ok(Self {
             ctx,
             host_addr,
@@ -1037,10 +1108,15 @@ impl HipRegisteredRegion {
 impl Drop for HipRegisteredRegion {
     fn drop(&mut self) {
         let _ = self.ctx.make_current();
-        // SAFETY: unregisters `host_addr` once BEFORE `self._owner` drops in struct drop order.
+        // SAFETY: unregisters `host_addr` once BEFORE releasing the process-wide tracking entry
+        // and BEFORE `self._owner` drops in struct drop order.
         unsafe {
             let _ = (self.ctx.api().hip_host_unregister)(self.host_addr as *mut c_void);
         }
+        let mut guard = PROCESS_REGISTERED_RANGES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        release_process_registered_range(&mut guard, self.host_addr, self.byte_len);
     }
 }
 
@@ -1154,5 +1230,62 @@ impl Drop for HipModule {
         unsafe {
             let _ = (self.ctx.api().hip_module_unload)(self.raw);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_registered_ranges_reject_overlaps_and_roll_back_cleanly() -> Result<(), BackendError>
+    {
+        let mut ranges = Vec::new();
+        // Reject null, empty, and overflowing host ranges.
+        assert!(reserve_process_registered_range(&mut ranges, 0, 4096).is_err());
+        assert!(reserve_process_registered_range(&mut ranges, 0x1000, 0).is_err());
+        assert!(reserve_process_registered_range(&mut ranges, usize::MAX - 8, 16).is_err());
+        assert!(ranges.is_empty());
+
+        // Reserve two adjacent non-overlapping ranges.
+        reserve_process_registered_range(&mut ranges, 0x10_0000, 0x1000)?;
+        reserve_process_registered_range(&mut ranges, 0x10_1000, 0x1000)?;
+        assert_eq!(ranges.len(), 2);
+
+        // Identical, partial, contained, and enclosing overlaps must all be rejected.
+        assert!(reserve_process_registered_range(&mut ranges, 0x10_0000, 0x1000).is_err());
+        assert!(reserve_process_registered_range(&mut ranges, 0x10_0800, 0x1000).is_err());
+        assert!(reserve_process_registered_range(&mut ranges, 0x10_0200, 0x0200).is_err());
+        assert!(reserve_process_registered_range(&mut ranges, 0x0f_f000, 0x4000).is_err());
+        assert_eq!(ranges.len(), 2);
+
+        // Release first range and verify it can be re-registered without affecting the second.
+        release_process_registered_range(&mut ranges, 0x10_0000, 0x1000);
+        assert_eq!(ranges.len(), 1);
+        assert!(reserve_process_registered_range(&mut ranges, 0x10_1000, 0x1000).is_err());
+        reserve_process_registered_range(&mut ranges, 0x10_0000, 0x1000)?;
+        assert_eq!(ranges.len(), 2);
+
+        // Verify RAII rollback hygiene on the process-wide mutex: dropping an uncommitted
+        // reservation removes the range, while committing keeps it active until explicit release.
+        let synthetic_addr = 0x7000_0000_1000usize;
+        let synthetic_len = 0x2000usize;
+        {
+            let _uncommitted = ProcessRangeReservation::acquire(synthetic_addr, synthetic_len)?;
+            assert!(ProcessRangeReservation::acquire(synthetic_addr, synthetic_len).is_err());
+        }
+        // Uncommitted reservation rolled back on drop; re-acquiring must succeed.
+        let committed = ProcessRangeReservation::acquire(synthetic_addr, synthetic_len)?;
+        committed.commit();
+        assert!(ProcessRangeReservation::acquire(synthetic_addr, synthetic_len).is_err());
+        {
+            let mut guard = PROCESS_REGISTERED_RANGES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            release_process_registered_range(&mut guard, synthetic_addr, synthetic_len);
+        }
+        // After explicit release, acquiring again succeeds and drops cleanly.
+        let _reacquired = ProcessRangeReservation::acquire(synthetic_addr, synthetic_len)?;
+        Ok(())
     }
 }

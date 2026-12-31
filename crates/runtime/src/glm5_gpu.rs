@@ -37,9 +37,66 @@ use crate::stage_digest::{StageId, fork_fnv1a64_f32, fork_fnv1a64_update_f32};
 const WARPS_PER_BLOCK: u32 = 4;
 const ELEM_BLOCK_THREADS: u32 = 256;
 const HC_COEFF_BLOCK_THREADS: u32 = 64;
+const HC_PRE_NORM_MAX_HIDDEN: usize = 8192;
+const MOE_BUCKET_GPU_MAX_EXPERTS: usize = 512;
+const MULTI_GEMV_MAX_MATS: usize = 6;
 
 const fn ceil_div_u32(n: u32, d: u32) -> u32 {
     n.saturating_add(d - 1) / d
+}
+
+const fn ceil_div_usize(n: usize, d: usize) -> usize {
+    n.saturating_add(d - 1) / d
+}
+
+/// Groups `slot_indices[0..n_pairs]` by slot on the host into `<= 32`-pair tiles and packs
+/// `[bucket_pairs | tile_expert | tile_start | tile_count | total_tiles]` as contiguous LE u32s.
+/// Used for `BankMapped` runs whose bank group exceeds `MOE_BUCKET_GPU_MAX_EXPERTS` slots.
+fn pack_host_moe_tile_buckets(slot_indices: &[u32], out_bytes: &mut Vec<u8>) -> usize {
+    let n_pairs = slot_indices.len();
+    let mut pairs: Vec<(u32, u32)> = slot_indices
+        .iter()
+        .enumerate()
+        .map(|(pair, &slot)| (slot, pair as u32))
+        .collect();
+    pairs.sort_unstable();
+    let mut tile_expert = Vec::with_capacity(n_pairs);
+    let mut tile_start = Vec::with_capacity(n_pairs);
+    let mut tile_count = Vec::with_capacity(n_pairs);
+    let mut i = 0usize;
+    while i < n_pairs {
+        let exp = pairs[i].0;
+        let mut j = i + 1;
+        while j < n_pairs && pairs[j].0 == exp {
+            j += 1;
+        }
+        let mut off = i;
+        while off < j {
+            let cnt = (j - off).min(32);
+            tile_expert.push(exp);
+            tile_start.push(off as u32);
+            tile_count.push(cnt as u32);
+            off += cnt;
+        }
+        i = j;
+    }
+    let total_tiles = tile_expert.len();
+    out_bytes.clear();
+    out_bytes.reserve((n_pairs + 3 * total_tiles + 1) * 4);
+    for &(_, pair) in &pairs {
+        out_bytes.extend_from_slice(&pair.to_le_bytes());
+    }
+    for &v in &tile_expert {
+        out_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for &v in &tile_start {
+        out_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    for &v in &tile_count {
+        out_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    out_bytes.extend_from_slice(&(total_tiles as u32).to_le_bytes());
+    total_tiles
 }
 
 fn to_u32(v: usize) -> Result<u32, Glm5RunnerError> {
@@ -275,27 +332,32 @@ pub struct Glm5GpuWeights {
 pub struct Glm5GpuKernels {
     quantize_q8_1: FnHandle,
     gemv: [FnHandle; 9],
+    multi_gemv: [FnHandle; 9],
     int8_tile: [FnHandle; 9],
     moe_gemv: [FnHandle; 9],
+    moe_gemv_gate_up: [FnHandle; 9],
+    head_gemv: [FnHandle; 9],
+    head_int8_tile: [FnHandle; 9],
+    moe_build_tile_buckets: FnHandle,
+    moe_int8_tile: [FnHandle; 9],
     gemv_f32_scaled: FnHandle,
-    rms_norm: FnHandle,
     rms_norm_weighted: FnHandle,
-    swiglu_clamp: FnHandle,
+    rms_norm_q8_1: FnHandle,
     hc_embed: FnHandle,
     hc_coefficients: FnHandle,
     hc_collapse: FnHandle,
+    hc_pre_norm_q8_1: FnHandle,
     hc_combine: FnHandle,
     hc_mean: FnHandle,
+    swiglu_clamp_q8_1: FnHandle,
     router_top_k: FnHandle,
     moe_accumulate_with_shared: FnHandle,
     kda_step_batch: FnHandle,
     kda_prefill_seq: FnHandle,
-    mla_rms_norm_mul: FnHandle,
-    indexer_k_norm: FnHandle,
-    mla_latent_append_f16: FnHandle,
+    dsa_norms_q8_1: FnHandle,
     indexer_cache_push_and_fold: FnHandle,
     indexer_score_pools: FnHandle,
-    indexer_topk_select: FnHandle,
+    indexer_topk_select_accum: FnHandle,
     mla_attend: FnHandle,
 }
 
@@ -363,6 +425,21 @@ impl Glm5GpuKernels {
                 c"fwe_glm_gemv_iq4_xs_k_col",
             ],
         )?;
+        let multi_gemv = resolve_9(
+            dev,
+            mmvq_mod,
+            [
+                c"fwe_glm_multi_gemv_q8_0_k_col",
+                c"fwe_glm_multi_gemv_q2_k_k_col",
+                c"fwe_glm_multi_gemv_q3_k_k_col",
+                c"fwe_glm_multi_gemv_q4_k_k_col",
+                c"fwe_glm_multi_gemv_q5_k_k_col",
+                c"fwe_glm_multi_gemv_q6_k_k_col",
+                c"fwe_glm_multi_gemv_iq2_xs_k_col",
+                c"fwe_glm_multi_gemv_iq3_xxs_k_col",
+                c"fwe_glm_multi_gemv_iq4_xs_k_col",
+            ],
+        )?;
         let int8_tile = resolve_9(
             dev,
             moe_mod,
@@ -393,33 +470,99 @@ impl Glm5GpuKernels {
                 c"fwe_glm_moe_gemv_iq4_xs",
             ],
         )?;
+        let moe_gemv_gate_up = resolve_9(
+            dev,
+            moe_mod,
+            [
+                c"fwe_glm_moe_gemv_gate_up_q8_0",
+                c"fwe_glm_moe_gemv_gate_up_q2_k",
+                c"fwe_glm_moe_gemv_gate_up_q3_k",
+                c"fwe_glm_moe_gemv_gate_up_q4_k",
+                c"fwe_glm_moe_gemv_gate_up_q5_k",
+                c"fwe_glm_moe_gemv_gate_up_q6_k",
+                c"fwe_glm_moe_gemv_gate_up_iq2_xs",
+                c"fwe_glm_moe_gemv_gate_up_iq3_xxs",
+                c"fwe_glm_moe_gemv_gate_up_iq4_xs",
+            ],
+        )?;
+        let head_gemv = resolve_9(
+            dev,
+            moe_mod,
+            [
+                c"fwe_glm_head_gemv_q8_0",
+                c"fwe_glm_head_gemv_q2_k",
+                c"fwe_glm_head_gemv_q3_k",
+                c"fwe_glm_head_gemv_q4_k",
+                c"fwe_glm_head_gemv_q5_k",
+                c"fwe_glm_head_gemv_q6_k",
+                c"fwe_glm_head_gemv_iq2_xs",
+                c"fwe_glm_head_gemv_iq3_xxs",
+                c"fwe_glm_head_gemv_iq4_xs",
+            ],
+        )?;
+        let head_int8_tile = resolve_9(
+            dev,
+            moe_mod,
+            [
+                c"fwe_glm_head_int8_tile_q8_0",
+                c"fwe_glm_head_int8_tile_q2_k",
+                c"fwe_glm_head_int8_tile_q3_k",
+                c"fwe_glm_head_int8_tile_q4_k",
+                c"fwe_glm_head_int8_tile_q5_k",
+                c"fwe_glm_head_int8_tile_q6_k",
+                c"fwe_glm_head_int8_tile_iq2_xs",
+                c"fwe_glm_head_int8_tile_iq3_xxs",
+                c"fwe_glm_head_int8_tile_iq4_xs",
+            ],
+        )?;
+        let moe_int8_tile = resolve_9(
+            dev,
+            moe_mod,
+            [
+                c"fwe_glm_moe_int8_tile_q8_0",
+                c"fwe_glm_moe_int8_tile_q2_k",
+                c"fwe_glm_moe_int8_tile_q3_k",
+                c"fwe_glm_moe_int8_tile_q4_k",
+                c"fwe_glm_moe_int8_tile_q5_k",
+                c"fwe_glm_moe_int8_tile_q6_k",
+                c"fwe_glm_moe_int8_tile_iq2_xs",
+                c"fwe_glm_moe_int8_tile_iq3_xxs",
+                c"fwe_glm_moe_int8_tile_iq4_xs",
+            ],
+        )?;
 
         Ok(Self {
             quantize_q8_1: dev.function(mmvq_mod, c"fwe_glm_quantize_q8_1")?,
             gemv,
+            multi_gemv,
             int8_tile,
             moe_gemv,
+            moe_gemv_gate_up,
+            head_gemv,
+            head_int8_tile,
+            moe_build_tile_buckets: dev.function(moe_mod, c"fwe_glm_moe_build_tile_buckets")?,
+            moe_int8_tile,
             gemv_f32_scaled: dev.function(small_mod, c"fwe_glm_gemv_f32_scaled")?,
-            rms_norm: dev.function(small_mod, c"fwe_glm_rms_norm_f32")?,
             rms_norm_weighted: dev.function(small_mod, c"fwe_glm_rms_norm_weighted_f32")?,
-            swiglu_clamp: dev.function(small_mod, c"fwe_glm_swiglu_clamp_f32")?,
+            rms_norm_q8_1: dev.function(small_mod, c"fwe_glm_rms_norm_q8_1")?,
             hc_embed: dev.function(small_mod, c"fwe_glm_hc_embed_f32")?,
             hc_coefficients: dev.function(small_mod, c"fwe_glm_hc_coefficients_f32")?,
             hc_collapse: dev.function(small_mod, c"fwe_glm_hc_collapse_f32")?,
+            hc_pre_norm_q8_1: dev.function(small_mod, c"fwe_glm_hc_pre_norm_q8_1")?,
             hc_combine: dev.function(small_mod, c"fwe_glm_hc_combine_f32")?,
             hc_mean: dev.function(small_mod, c"fwe_glm_hc_mean_f32")?,
+            swiglu_clamp_q8_1: dev.function(small_mod, c"fwe_glm_swiglu_clamp_q8_1")?,
             router_top_k: dev.function(small_mod, c"fwe_glm_router_top_k_f32")?,
             moe_accumulate_with_shared: dev
                 .function(small_mod, c"fwe_glm_moe_accumulate_with_shared_f32")?,
             kda_step_batch: dev.function(kda_mod, c"fwe_glm_kda_step_batch")?,
             kda_prefill_seq: dev.function(kda_mod, c"fwe_glm_kda_prefill_seq")?,
-            mla_rms_norm_mul: dev.function(mla_mod, c"fwe_glm_mla_rms_norm_mul")?,
-            indexer_k_norm: dev.function(mla_mod, c"fwe_glm_indexer_k_norm")?,
-            mla_latent_append_f16: dev.function(mla_mod, c"fwe_glm_mla_latent_append_f16")?,
+            dsa_norms_q8_1: dev.function(mla_mod, c"fwe_glm_dsa_norms_q8_1")?,
             indexer_cache_push_and_fold: dev
                 .function(mla_mod, c"fwe_glm_indexer_cache_push_and_fold")?,
             indexer_score_pools: dev.function(mla_mod, c"fwe_glm_indexer_score_pools")?,
-            indexer_topk_select: dev.function(mla_mod, c"fwe_glm_indexer_topk_select")?,
+            indexer_topk_select_accum: dev
+                .function(mla_mod, c"fwe_glm_indexer_topk_select_accum")?,
             mla_attend: dev.function(mla_mod, c"fwe_glm_mla_attend")?,
         })
     }
@@ -708,8 +851,10 @@ struct Glm5GpuScratch {
     max_sel_stride: usize,
     iq2_grid: DevicePtr,
     iq3_grid: DevicePtr,
-    mla_head_indices: DevicePtr,
-    embed_in: DevicePtr,
+    // Packed H2D step input staging: [embed_in | slot_ids | positions]
+    d_step_in: DevicePtr,
+    // Packed D2H step output staging: [dsa_status (16B-aligned) | trunk_out | hc_mean | logits]
+    d_step_out: DevicePtr,
     streams_a: DevicePtr,
     streams_b: DevicePtr,
     hc_normed: DevicePtr,
@@ -746,32 +891,24 @@ struct Glm5GpuScratch {
     pool_scores: DevicePtr,
     selected_tokens: DevicePtr,
     selected_counts: DevicePtr,
-    cut_tied_out: DevicePtr,
-    error_out: DevicePtr,
     mla_attn: DevicePtr,
     mla_values: DevicePtr,
     // Dense FFN / MoE
     ffn_gate: DevicePtr,
     ffn_up: DevicePtr,
-    ffn_act: DevicePtr,
     router_logits: DevicePtr,
     router_experts: DevicePtr,
     bank_slot_indices: DevicePtr,
     router_weights: DevicePtr,
+    // Contiguous bucket arrays for `fwe_glm_moe_int8_tile_*`:
+    // [bucket_pairs | tile_expert | tile_start | tile_count | total_tiles]
+    moe_tile_meta: DevicePtr,
     moe_gate: DevicePtr,
     moe_up: DevicePtr,
-    moe_act: DevicePtr,
     moe_expert_outs: DevicePtr,
     shared_gate: DevicePtr,
     shared_up: DevicePtr,
-    shared_act: DevicePtr,
     shared_out: DevicePtr,
-    // Metadata & exit
-    d_slot_ids: DevicePtr,
-    d_positions: DevicePtr,
-    d_hc_mean: DevicePtr,
-    d_trunk_out: DevicePtr,
-    d_logits: DevicePtr,
     // Reusable host byte staging (zero hot-path allocations after init)
     host_stage: Vec<u8>,
     host_u32_stage: Vec<u32>,
@@ -818,14 +955,6 @@ impl Glm5GpuScratch {
         }
         let iq3_grid = dev.upload_readonly_weight(&iq3_bytes)?;
 
-        let mut mla_head_bytes = Vec::with_capacity(max_cols * mla.heads() * 4);
-        for _ in 0..max_cols {
-            for h in 0..mla.heads() {
-                mla_head_bytes.extend_from_slice(&(h as u32).to_le_bytes());
-            }
-        }
-        let mla_head_indices = dev.upload_readonly_weight(&mla_head_bytes)?;
-
         let alloc_f32 = |dev: &mut B, elems: usize| -> Result<DevicePtr, Glm5RunnerError> {
             let bytes = elems
                 .max(1)
@@ -851,9 +980,37 @@ impl Glm5GpuScratch {
         .max()
         .unwrap_or(36);
 
-        let host_stage_cap = (max_cols * hidden * 4)
-            .max(MAX_DECODE_COLUMNS * vocab * 4)
-            .max(max_cols * top_k * 4);
+        let step_in_bytes = max_cols
+            .checked_mul(hidden)
+            .and_then(|v| v.checked_add(2 * max_cols))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or(CacheError::CapacityOverflow)?;
+        let status_max_bytes = (2 * max_cols * 4).next_multiple_of(16);
+        let hidden_out_bytes = 2usize
+            .checked_mul(max_cols)
+            .and_then(|v| v.checked_mul(hidden))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or(CacheError::CapacityOverflow)?;
+        let logits_max_bytes = MAX_DECODE_COLUMNS
+            .checked_mul(vocab)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or(CacheError::CapacityOverflow)?;
+        let step_out_bytes = status_max_bytes
+            .checked_add(hidden_out_bytes)
+            .and_then(|v| v.checked_add(logits_max_bytes))
+            .ok_or(CacheError::CapacityOverflow)?;
+        let max_pairs = max_cols
+            .checked_mul(top_k)
+            .ok_or(CacheError::CapacityOverflow)?;
+        let moe_tile_meta_words = 4usize
+            .checked_mul(max_pairs)
+            .and_then(|v| v.checked_add(1))
+            .ok_or(CacheError::CapacityOverflow)?;
+        let moe_tile_meta_bytes = moe_tile_meta_words
+            .checked_mul(4)
+            .ok_or(CacheError::CapacityOverflow)?;
+
+        let host_stage_cap = step_out_bytes.max(step_in_bytes).max(moe_tile_meta_bytes);
 
         Ok(Self {
             max_cols,
@@ -861,8 +1018,8 @@ impl Glm5GpuScratch {
             max_sel_stride,
             iq2_grid,
             iq3_grid,
-            mla_head_indices,
-            embed_in: alloc_f32(dev, max_cols * hidden)?,
+            d_step_in: dev.alloc_device(step_in_bytes.max(16))?,
+            d_step_out: dev.alloc_device(step_out_bytes.max(16))?,
             streams_a: alloc_f32(dev, max_cols * hc_dim)?,
             streams_b: alloc_f32(dev, max_cols * hc_dim)?,
             hc_normed: alloc_f32(dev, max_cols * hc_dim)?,
@@ -897,30 +1054,21 @@ impl Glm5GpuScratch {
             pool_scores: alloc_f32(dev, max_cols * max_pools_stride)?,
             selected_tokens: alloc_f32(dev, max_cols * max_sel_stride)?,
             selected_counts: alloc_f32(dev, max_cols)?,
-            cut_tied_out: alloc_f32(dev, max_cols)?,
-            error_out: alloc_f32(dev, max_cols)?,
             mla_attn: alloc_f32(dev, max_cols * mla.heads() * mla.latent())?,
             mla_values: alloc_f32(dev, max_cols * mla.heads() * mla.value_dim())?,
             ffn_gate: alloc_f32(dev, max_cols * dense_inter)?,
             ffn_up: alloc_f32(dev, max_cols * dense_inter)?,
-            ffn_act: alloc_f32(dev, max_cols * dense_inter)?,
             router_logits: alloc_f32(dev, max_cols * n_exp)?,
             router_experts: alloc_f32(dev, max_cols * top_k)?,
             bank_slot_indices: alloc_f32(dev, max_cols * top_k)?,
             router_weights: alloc_f32(dev, max_cols * top_k)?,
+            moe_tile_meta: dev.alloc_device(moe_tile_meta_bytes.max(16))?,
             moe_gate: alloc_f32(dev, max_cols * top_k * exp_inter)?,
             moe_up: alloc_f32(dev, max_cols * top_k * exp_inter)?,
-            moe_act: alloc_f32(dev, max_cols * top_k * exp_inter)?,
             moe_expert_outs: alloc_f32(dev, max_cols * top_k * hidden)?,
             shared_gate: alloc_f32(dev, max_cols * sh_inter)?,
             shared_up: alloc_f32(dev, max_cols * sh_inter)?,
-            shared_act: alloc_f32(dev, max_cols * sh_inter)?,
             shared_out: alloc_f32(dev, max_cols * hidden)?,
-            d_slot_ids: alloc_f32(dev, max_cols)?,
-            d_positions: alloc_f32(dev, max_cols)?,
-            d_hc_mean: alloc_f32(dev, max_cols * hidden)?,
-            d_trunk_out: alloc_f32(dev, max_cols * hidden)?,
-            d_logits: alloc_f32(dev, MAX_DECODE_COLUMNS * vocab)?,
             host_stage: Vec::with_capacity(host_stage_cap),
             host_u32_stage: vec![0_u32; max_cols * top_k.max(2)],
             host_slots_stage: vec![0_u32; max_cols * top_k.max(1)],
@@ -931,6 +1079,22 @@ impl Glm5GpuScratch {
             prefill_positions_host: vec![0_u32; max_cols].into_boxed_slice(),
         })
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MoeTileBuckets {
+    bucket_pairs: DevicePtr,
+    tile_expert: DevicePtr,
+    tile_start: DevicePtr,
+    tile_count: DevicePtr,
+    total_tiles: DevicePtr,
+    max_tiles: usize,
+}
+
+enum InPassLmHead<'a> {
+    None,
+    LastColumn { logits_out: &'a mut [f32] },
+    AllColumns { logits_out: &'a mut [f32] },
 }
 
 /// Single vendor-neutral GPU executor for GLM-5.3-Flash shared across CUDA and HIP.
@@ -1229,6 +1393,687 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn launch_multi_dense_matmul(
+        dev: &mut B,
+        kernels: &Glm5GpuKernels,
+        iq2_grid: DevicePtr,
+        iq3_grid: DevicePtr,
+        mats: &[(GpuQuantMatrix, DevicePtr)],
+        y_q8_1: DevicePtr,
+        n_cols: usize,
+        policy: Glm5GpuPrefillPolicy,
+    ) -> Result<(), Glm5RunnerError> {
+        if mats.is_empty() {
+            return Ok(());
+        }
+        if policy.use_int8_tile(n_cols) {
+            for &(mat, out) in mats {
+                Self::launch_dense_matmul(
+                    dev, kernels, iq2_grid, iq3_grid, mat, y_q8_1, out, n_cols, policy,
+                )?;
+            }
+            return Ok(());
+        }
+
+        // Group same-quant matrices (up to 6 per launch) while preserving bit-exact results.
+        let mut visited = [false; MULTI_GEMV_MAX_MATS];
+        debug_assert!(mats.len() <= MULTI_GEMV_MAX_MATS);
+        for start in 0..mats.len() {
+            if visited[start] {
+                continue;
+            }
+            let (first_mat, _) = mats[start];
+            let weight = first_mat.weight;
+            let in_dim = first_mat.in_dim;
+            let mut group = [(first_mat, mats[start].1); MULTI_GEMV_MAX_MATS];
+            let mut g_len = 0usize;
+            for (idx, &(mat, out)) in mats.iter().enumerate().skip(start) {
+                if !visited[idx]
+                    && mat.weight == weight
+                    && mat.in_dim == in_dim
+                    && g_len < MULTI_GEMV_MAX_MATS
+                {
+                    visited[idx] = true;
+                    group[g_len] = (mat, out);
+                    g_len += 1;
+                }
+            }
+            if g_len == 1 {
+                let (mat, out) = group[0];
+                Self::launch_dense_matmul(
+                    dev, kernels, iq2_grid, iq3_grid, mat, y_q8_1, out, n_cols, policy,
+                )?;
+                continue;
+            }
+
+            let fn_h = kernels.multi_gemv[weight_index(weight)];
+            let y_row_bytes = q8_1_row_bytes(in_dim)?;
+            let in_u32 = to_u32(in_dim)?;
+            let mut ends = [0_u32; MULTI_GEMV_MAX_MATS];
+            let mut acc_rows = 0usize;
+            for i in 0..g_len {
+                acc_rows = acc_rows
+                    .checked_add(group[i].0.out_dim)
+                    .ok_or(CacheError::CapacityOverflow)?;
+                ends[i] = to_u32(acc_rows)?;
+            }
+            let end_last = ends[g_len - 1];
+            for e in &mut ends[g_len..] {
+                *e = end_last;
+            }
+            let grid_x = ceil_div_u32(end_last, WARPS_PER_BLOCK);
+            let n_mats_u32 = to_u32(g_len)?;
+
+            let mut col_off = 0usize;
+            while col_off < n_cols {
+                let strip = (n_cols - col_off).min(MAX_DECODE_COLUMNS);
+                let y_slice = y_q8_1.slice(col_off * y_row_bytes, strip * y_row_bytes)?;
+                let mut o_slices = [group[0].1; MULTI_GEMV_MAX_MATS];
+                for i in 0..g_len {
+                    let out_col_bytes = group[i]
+                        .0
+                        .out_dim
+                        .checked_mul(4)
+                        .ok_or(CacheError::CapacityOverflow)?;
+                    o_slices[i] = group[i]
+                        .1
+                        .slice(col_off * out_col_bytes, strip * out_col_bytes)?;
+                }
+                let mut w_ptrs = [group[0].0.ptr; MULTI_GEMV_MAX_MATS];
+                for i in 0..g_len {
+                    w_ptrs[i] = group[i].0.ptr;
+                }
+                for i in g_len..MULTI_GEMV_MAX_MATS {
+                    w_ptrs[i] = w_ptrs[0];
+                    o_slices[i] = o_slices[0];
+                }
+                let strip_u32 = to_u32(strip)?;
+                let args_plain = [
+                    KernelArg::DevPtr(w_ptrs[0]),
+                    KernelArg::DevPtr(o_slices[0]),
+                    KernelArg::U32(ends[0]),
+                    KernelArg::DevPtr(w_ptrs[1]),
+                    KernelArg::DevPtr(o_slices[1]),
+                    KernelArg::U32(ends[1]),
+                    KernelArg::DevPtr(w_ptrs[2]),
+                    KernelArg::DevPtr(o_slices[2]),
+                    KernelArg::U32(ends[2]),
+                    KernelArg::DevPtr(w_ptrs[3]),
+                    KernelArg::DevPtr(o_slices[3]),
+                    KernelArg::U32(ends[3]),
+                    KernelArg::DevPtr(w_ptrs[4]),
+                    KernelArg::DevPtr(o_slices[4]),
+                    KernelArg::U32(ends[4]),
+                    KernelArg::DevPtr(w_ptrs[5]),
+                    KernelArg::DevPtr(o_slices[5]),
+                    KernelArg::U32(ends[5]),
+                    KernelArg::DevPtr(y_slice),
+                    KernelArg::U32(n_mats_u32),
+                    KernelArg::U32(in_u32),
+                    KernelArg::U32(strip_u32),
+                ];
+                let args_iq2 = [
+                    KernelArg::DevPtr(w_ptrs[0]),
+                    KernelArg::DevPtr(o_slices[0]),
+                    KernelArg::U32(ends[0]),
+                    KernelArg::DevPtr(w_ptrs[1]),
+                    KernelArg::DevPtr(o_slices[1]),
+                    KernelArg::U32(ends[1]),
+                    KernelArg::DevPtr(w_ptrs[2]),
+                    KernelArg::DevPtr(o_slices[2]),
+                    KernelArg::U32(ends[2]),
+                    KernelArg::DevPtr(w_ptrs[3]),
+                    KernelArg::DevPtr(o_slices[3]),
+                    KernelArg::U32(ends[3]),
+                    KernelArg::DevPtr(w_ptrs[4]),
+                    KernelArg::DevPtr(o_slices[4]),
+                    KernelArg::U32(ends[4]),
+                    KernelArg::DevPtr(w_ptrs[5]),
+                    KernelArg::DevPtr(o_slices[5]),
+                    KernelArg::U32(ends[5]),
+                    KernelArg::DevPtr(iq2_grid),
+                    KernelArg::DevPtr(y_slice),
+                    KernelArg::U32(n_mats_u32),
+                    KernelArg::U32(in_u32),
+                    KernelArg::U32(strip_u32),
+                ];
+                let args_iq3 = [
+                    KernelArg::DevPtr(w_ptrs[0]),
+                    KernelArg::DevPtr(o_slices[0]),
+                    KernelArg::U32(ends[0]),
+                    KernelArg::DevPtr(w_ptrs[1]),
+                    KernelArg::DevPtr(o_slices[1]),
+                    KernelArg::U32(ends[1]),
+                    KernelArg::DevPtr(w_ptrs[2]),
+                    KernelArg::DevPtr(o_slices[2]),
+                    KernelArg::U32(ends[2]),
+                    KernelArg::DevPtr(w_ptrs[3]),
+                    KernelArg::DevPtr(o_slices[3]),
+                    KernelArg::U32(ends[3]),
+                    KernelArg::DevPtr(w_ptrs[4]),
+                    KernelArg::DevPtr(o_slices[4]),
+                    KernelArg::U32(ends[4]),
+                    KernelArg::DevPtr(w_ptrs[5]),
+                    KernelArg::DevPtr(o_slices[5]),
+                    KernelArg::U32(ends[5]),
+                    KernelArg::DevPtr(iq3_grid),
+                    KernelArg::DevPtr(y_slice),
+                    KernelArg::U32(n_mats_u32),
+                    KernelArg::U32(in_u32),
+                    KernelArg::U32(strip_u32),
+                ];
+                let args: &[KernelArg] = match weight {
+                    IeeeDotWeight::Iq2Xs => &args_iq2,
+                    IeeeDotWeight::Iq3Xxs => &args_iq3,
+                    _ => &args_plain,
+                };
+                dev.launch(
+                    fn_h,
+                    [grid_x, 1, 1],
+                    [32, WARPS_PER_BLOCK, 1],
+                    0,
+                    args,
+                    StreamHandle::DEFAULT,
+                )?;
+                col_off += strip;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_head_matmul(
+        dev: &mut B,
+        kernels: &Glm5GpuKernels,
+        iq2_grid: DevicePtr,
+        iq3_grid: DevicePtr,
+        weight: IeeeDotWeight,
+        weights_ptr: DevicePtr,
+        y_q8_1: DevicePtr,
+        out: DevicePtr,
+        head_stride_bytes: u64,
+        in_dim: usize,
+        out_dim: usize,
+        n_cols: usize,
+        n_heads: usize,
+        policy: Glm5GpuPrefillPolicy,
+    ) -> Result<(), Glm5RunnerError> {
+        let w_idx = weight_index(weight);
+        let in_u32 = to_u32(in_dim)?;
+        let out_u32 = to_u32(out_dim)?;
+        let n_heads_u32 = to_u32(n_heads)?;
+        if policy.use_int8_tile(n_cols) {
+            let fn_h = kernels.head_int8_tile[w_idx];
+            let n_cols_u32 = to_u32(n_cols)?;
+            let grid = [
+                ceil_div_u32(out_u32, 32),
+                ceil_div_u32(n_cols_u32, 32),
+                n_heads_u32,
+            ];
+            let args_plain = [
+                KernelArg::DevPtr(weights_ptr),
+                KernelArg::DevPtr(y_q8_1),
+                KernelArg::DevPtr(out),
+                KernelArg::U64(head_stride_bytes),
+                KernelArg::U32(in_u32),
+                KernelArg::U32(out_u32),
+                KernelArg::U32(n_cols_u32),
+                KernelArg::U32(n_heads_u32),
+            ];
+            let args_iq2 = [
+                KernelArg::DevPtr(weights_ptr),
+                KernelArg::DevPtr(iq2_grid),
+                KernelArg::DevPtr(y_q8_1),
+                KernelArg::DevPtr(out),
+                KernelArg::U64(head_stride_bytes),
+                KernelArg::U32(in_u32),
+                KernelArg::U32(out_u32),
+                KernelArg::U32(n_cols_u32),
+                KernelArg::U32(n_heads_u32),
+            ];
+            let args_iq3 = [
+                KernelArg::DevPtr(weights_ptr),
+                KernelArg::DevPtr(iq3_grid),
+                KernelArg::DevPtr(y_q8_1),
+                KernelArg::DevPtr(out),
+                KernelArg::U64(head_stride_bytes),
+                KernelArg::U32(in_u32),
+                KernelArg::U32(out_u32),
+                KernelArg::U32(n_cols_u32),
+                KernelArg::U32(n_heads_u32),
+            ];
+            let args: &[KernelArg] = match weight {
+                IeeeDotWeight::Iq2Xs => &args_iq2,
+                IeeeDotWeight::Iq3Xxs => &args_iq3,
+                _ => &args_plain,
+            };
+            dev.launch(fn_h, grid, [32, 4, 1], 0, args, StreamHandle::DEFAULT)?;
+            return Ok(());
+        }
+
+        let fn_h = kernels.head_gemv[w_idx];
+        let y_col_bytes = n_heads
+            .checked_mul(q8_1_row_bytes(in_dim)?)
+            .ok_or(CacheError::CapacityOverflow)?;
+        let out_col_bytes = n_heads
+            .checked_mul(out_dim)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or(CacheError::CapacityOverflow)?;
+        let grid = [ceil_div_u32(out_u32, WARPS_PER_BLOCK), n_heads_u32, 1];
+        let mut col_off = 0usize;
+        while col_off < n_cols {
+            let strip = (n_cols - col_off).min(MAX_DECODE_COLUMNS);
+            let y_slice = y_q8_1.slice(col_off * y_col_bytes, strip * y_col_bytes)?;
+            let o_slice = out.slice(col_off * out_col_bytes, strip * out_col_bytes)?;
+            let strip_u32 = to_u32(strip)?;
+            let args_plain = [
+                KernelArg::DevPtr(weights_ptr),
+                KernelArg::DevPtr(y_slice),
+                KernelArg::DevPtr(o_slice),
+                KernelArg::U64(head_stride_bytes),
+                KernelArg::U32(in_u32),
+                KernelArg::U32(out_u32),
+                KernelArg::U32(strip_u32),
+                KernelArg::U32(n_heads_u32),
+            ];
+            let args_iq2 = [
+                KernelArg::DevPtr(weights_ptr),
+                KernelArg::DevPtr(iq2_grid),
+                KernelArg::DevPtr(y_slice),
+                KernelArg::DevPtr(o_slice),
+                KernelArg::U64(head_stride_bytes),
+                KernelArg::U32(in_u32),
+                KernelArg::U32(out_u32),
+                KernelArg::U32(strip_u32),
+                KernelArg::U32(n_heads_u32),
+            ];
+            let args_iq3 = [
+                KernelArg::DevPtr(weights_ptr),
+                KernelArg::DevPtr(iq3_grid),
+                KernelArg::DevPtr(y_slice),
+                KernelArg::DevPtr(o_slice),
+                KernelArg::U64(head_stride_bytes),
+                KernelArg::U32(in_u32),
+                KernelArg::U32(out_u32),
+                KernelArg::U32(strip_u32),
+                KernelArg::U32(n_heads_u32),
+            ];
+            let args: &[KernelArg] = match weight {
+                IeeeDotWeight::Iq2Xs => &args_iq2,
+                IeeeDotWeight::Iq3Xxs => &args_iq3,
+                _ => &args_plain,
+            };
+            dev.launch(
+                fn_h,
+                grid,
+                [32, WARPS_PER_BLOCK, 1],
+                0,
+                args,
+                StreamHandle::DEFAULT,
+            )?;
+            col_off += strip;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_moe_gemv_gate_up(
+        dev: &mut B,
+        kernels: &Glm5GpuKernels,
+        iq2_grid: DevicePtr,
+        iq3_grid: DevicePtr,
+        weight: IeeeDotWeight,
+        gate_ptr: DevicePtr,
+        up_ptr: DevicePtr,
+        slot_indices: DevicePtr,
+        y_q8_1: DevicePtr,
+        gate_out: DevicePtr,
+        up_out: DevicePtr,
+        gate_stride_bytes: u64,
+        up_stride_bytes: u64,
+        in_dim: usize,
+        out_dim: usize,
+        n_cols: usize,
+        top_k: usize,
+    ) -> Result<(), Glm5RunnerError> {
+        let fn_h = kernels.moe_gemv_gate_up[weight_index(weight)];
+        let in_u32 = to_u32(in_dim)?;
+        let out_u32 = to_u32(out_dim)?;
+        let n_cols_u32 = to_u32(n_cols)?;
+        let top_k_u32 = to_u32(top_k)?;
+        let pairs = n_cols
+            .checked_mul(top_k)
+            .ok_or(CacheError::CapacityOverflow)?;
+        let grid = [ceil_div_u32(out_u32, WARPS_PER_BLOCK), to_u32(pairs)?, 2];
+        let args_plain = [
+            KernelArg::DevPtr(gate_ptr),
+            KernelArg::DevPtr(up_ptr),
+            KernelArg::DevPtr(slot_indices),
+            KernelArg::DevPtr(y_q8_1),
+            KernelArg::DevPtr(gate_out),
+            KernelArg::DevPtr(up_out),
+            KernelArg::U64(gate_stride_bytes),
+            KernelArg::U64(up_stride_bytes),
+            KernelArg::U32(in_u32),
+            KernelArg::U32(out_u32),
+            KernelArg::U32(n_cols_u32),
+            KernelArg::U32(top_k_u32),
+        ];
+        let args_iq2 = [
+            KernelArg::DevPtr(gate_ptr),
+            KernelArg::DevPtr(up_ptr),
+            KernelArg::DevPtr(iq2_grid),
+            KernelArg::DevPtr(slot_indices),
+            KernelArg::DevPtr(y_q8_1),
+            KernelArg::DevPtr(gate_out),
+            KernelArg::DevPtr(up_out),
+            KernelArg::U64(gate_stride_bytes),
+            KernelArg::U64(up_stride_bytes),
+            KernelArg::U32(in_u32),
+            KernelArg::U32(out_u32),
+            KernelArg::U32(n_cols_u32),
+            KernelArg::U32(top_k_u32),
+        ];
+        let args_iq3 = [
+            KernelArg::DevPtr(gate_ptr),
+            KernelArg::DevPtr(up_ptr),
+            KernelArg::DevPtr(iq3_grid),
+            KernelArg::DevPtr(slot_indices),
+            KernelArg::DevPtr(y_q8_1),
+            KernelArg::DevPtr(gate_out),
+            KernelArg::DevPtr(up_out),
+            KernelArg::U64(gate_stride_bytes),
+            KernelArg::U64(up_stride_bytes),
+            KernelArg::U32(in_u32),
+            KernelArg::U32(out_u32),
+            KernelArg::U32(n_cols_u32),
+            KernelArg::U32(top_k_u32),
+        ];
+        let args: &[KernelArg] = match weight {
+            IeeeDotWeight::Iq2Xs => &args_iq2,
+            IeeeDotWeight::Iq3Xxs => &args_iq3,
+            _ => &args_plain,
+        };
+        dev.launch(
+            fn_h,
+            grid,
+            [32, WARPS_PER_BLOCK, 1],
+            0,
+            args,
+            StreamHandle::DEFAULT,
+        )?;
+        Ok(())
+    }
+
+    fn slice_moe_tile_buckets(
+        tile_meta: DevicePtr,
+        n_pairs: usize,
+        max_tiles: usize,
+    ) -> Result<MoeTileBuckets, Glm5RunnerError> {
+        let pairs_bytes = n_pairs.checked_mul(4).ok_or(CacheError::CapacityOverflow)?;
+        let tiles_bytes = max_tiles
+            .checked_mul(4)
+            .ok_or(CacheError::CapacityOverflow)?;
+        let bucket_pairs = tile_meta.slice(0, pairs_bytes)?;
+        let tile_expert = tile_meta.slice(pairs_bytes, tiles_bytes)?;
+        let tile_start = tile_meta.slice(pairs_bytes + tiles_bytes, tiles_bytes)?;
+        let tile_count = tile_meta.slice(pairs_bytes + 2 * tiles_bytes, tiles_bytes)?;
+        let total_tiles = tile_meta.slice(pairs_bytes + 3 * tiles_bytes, 4)?;
+        Ok(MoeTileBuckets {
+            bucket_pairs,
+            tile_expert,
+            tile_start,
+            tile_count,
+            total_tiles,
+            max_tiles,
+        })
+    }
+
+    fn launch_moe_build_tile_buckets(
+        dev: &mut B,
+        kernels: &Glm5GpuKernels,
+        slot_indices: DevicePtr,
+        tile_meta: DevicePtr,
+        n_pairs: usize,
+        n_experts: usize,
+    ) -> Result<MoeTileBuckets, Glm5RunnerError> {
+        let max_tiles = n_pairs.min(n_experts.saturating_add(ceil_div_usize(n_pairs, 32)));
+        let buckets = Self::slice_moe_tile_buckets(tile_meta, n_pairs, max_tiles)?;
+        dev.launch(
+            kernels.moe_build_tile_buckets,
+            [1, 1, 1],
+            [256, 1, 1],
+            0,
+            &[
+                KernelArg::DevPtr(slot_indices),
+                KernelArg::DevPtr(buckets.bucket_pairs),
+                KernelArg::DevPtr(buckets.tile_expert),
+                KernelArg::DevPtr(buckets.tile_start),
+                KernelArg::DevPtr(buckets.tile_count),
+                KernelArg::DevPtr(buckets.total_tiles),
+                KernelArg::U32(to_u32(n_pairs)?),
+                KernelArg::U32(to_u32(n_experts)?),
+                KernelArg::U32(to_u32(max_tiles)?),
+            ],
+            StreamHandle::DEFAULT,
+        )?;
+        Ok(buckets)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_moe_int8_tile(
+        dev: &mut B,
+        kernels: &Glm5GpuKernels,
+        iq2_grid: DevicePtr,
+        iq3_grid: DevicePtr,
+        weight: IeeeDotWeight,
+        weights_ptr: DevicePtr,
+        y_q8_1: DevicePtr,
+        buckets: MoeTileBuckets,
+        out: DevicePtr,
+        slot_stride_bytes: u64,
+        in_dim: usize,
+        out_dim: usize,
+        top_k: usize,
+        act_per_slot: bool,
+    ) -> Result<(), Glm5RunnerError> {
+        let fn_h = kernels.moe_int8_tile[weight_index(weight)];
+        let in_u32 = to_u32(in_dim)?;
+        let out_u32 = to_u32(out_dim)?;
+        let top_k_u32 = to_u32(top_k)?;
+        let act_u32 = u32::from(act_per_slot);
+        let grid = [ceil_div_u32(out_u32, 32), to_u32(buckets.max_tiles)?, 1];
+        let args_plain = [
+            KernelArg::DevPtr(weights_ptr),
+            KernelArg::DevPtr(y_q8_1),
+            KernelArg::DevPtr(buckets.bucket_pairs),
+            KernelArg::DevPtr(buckets.tile_expert),
+            KernelArg::DevPtr(buckets.tile_start),
+            KernelArg::DevPtr(buckets.tile_count),
+            KernelArg::DevPtr(buckets.total_tiles),
+            KernelArg::DevPtr(out),
+            KernelArg::U64(slot_stride_bytes),
+            KernelArg::U32(in_u32),
+            KernelArg::U32(out_u32),
+            KernelArg::U32(top_k_u32),
+            KernelArg::U32(act_u32),
+        ];
+        let args_iq2 = [
+            KernelArg::DevPtr(weights_ptr),
+            KernelArg::DevPtr(iq2_grid),
+            KernelArg::DevPtr(y_q8_1),
+            KernelArg::DevPtr(buckets.bucket_pairs),
+            KernelArg::DevPtr(buckets.tile_expert),
+            KernelArg::DevPtr(buckets.tile_start),
+            KernelArg::DevPtr(buckets.tile_count),
+            KernelArg::DevPtr(buckets.total_tiles),
+            KernelArg::DevPtr(out),
+            KernelArg::U64(slot_stride_bytes),
+            KernelArg::U32(in_u32),
+            KernelArg::U32(out_u32),
+            KernelArg::U32(top_k_u32),
+            KernelArg::U32(act_u32),
+        ];
+        let args_iq3 = [
+            KernelArg::DevPtr(weights_ptr),
+            KernelArg::DevPtr(iq3_grid),
+            KernelArg::DevPtr(y_q8_1),
+            KernelArg::DevPtr(buckets.bucket_pairs),
+            KernelArg::DevPtr(buckets.tile_expert),
+            KernelArg::DevPtr(buckets.tile_start),
+            KernelArg::DevPtr(buckets.tile_count),
+            KernelArg::DevPtr(buckets.total_tiles),
+            KernelArg::DevPtr(out),
+            KernelArg::U64(slot_stride_bytes),
+            KernelArg::U32(in_u32),
+            KernelArg::U32(out_u32),
+            KernelArg::U32(top_k_u32),
+            KernelArg::U32(act_u32),
+        ];
+        let args: &[KernelArg] = match weight {
+            IeeeDotWeight::Iq2Xs => &args_iq2,
+            IeeeDotWeight::Iq3Xxs => &args_iq3,
+            _ => &args_plain,
+        };
+        dev.launch(fn_h, grid, [32, 4, 1], 0, args, StreamHandle::DEFAULT)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_swiglu_clamp_q8_1(
+        dev: &mut B,
+        kernels: &Glm5GpuKernels,
+        gate: DevicePtr,
+        up: DevicePtr,
+        y_q8_1: DevicePtr,
+        inter: usize,
+        cols: usize,
+        limit: f32,
+    ) -> Result<(), Glm5RunnerError> {
+        let total_blocks = (inter / 32)
+            .checked_mul(cols)
+            .ok_or(CacheError::CapacityOverflow)?;
+        let grid_x = ceil_div_u32(to_u32(total_blocks)?, 4);
+        dev.launch(
+            kernels.swiglu_clamp_q8_1,
+            [grid_x, 1, 1],
+            [32, 4, 1],
+            0,
+            &[
+                KernelArg::DevPtr(gate),
+                KernelArg::DevPtr(up),
+                KernelArg::DevPtr(y_q8_1),
+                KernelArg::U32(to_u32(inter)?),
+                KernelArg::U32(to_u32(cols)?),
+                KernelArg::F32(limit),
+            ],
+            StreamHandle::DEFAULT,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_hc_pre_norm_q8_1(
+        dev: &mut B,
+        kernels: &Glm5GpuKernels,
+        streams_cur: DevicePtr,
+        hc_mixes: DevicePtr,
+        hc_scale: DevicePtr,
+        hc_base: DevicePtr,
+        norm_weight: DevicePtr,
+        hc_pre: DevicePtr,
+        hc_post: DevicePtr,
+        hc_comb: DevicePtr,
+        collapsed: DevicePtr,
+        normed_cols: DevicePtr,
+        y_q8_1: DevicePtr,
+        hidden: usize,
+        cols: usize,
+        hc_eps: f32,
+        sinkhorn_iters: u32,
+        rms_eps: f32,
+    ) -> Result<(), Glm5RunnerError> {
+        if hidden <= HC_PRE_NORM_MAX_HIDDEN {
+            dev.launch(
+                kernels.hc_pre_norm_q8_1,
+                [to_u32(cols)?, 1, 1],
+                [32, 8, 1],
+                to_u32(hidden.checked_mul(4).ok_or(CacheError::CapacityOverflow)?)?,
+                &[
+                    KernelArg::DevPtr(streams_cur),
+                    KernelArg::DevPtr(hc_mixes),
+                    KernelArg::DevPtr(hc_scale),
+                    KernelArg::DevPtr(hc_base),
+                    KernelArg::DevPtr(norm_weight),
+                    KernelArg::DevPtr(hc_post),
+                    KernelArg::DevPtr(hc_comb),
+                    KernelArg::DevPtr(normed_cols),
+                    KernelArg::DevPtr(y_q8_1),
+                    KernelArg::U32(to_u32(hidden)?),
+                    KernelArg::U32(to_u32(cols)?),
+                    KernelArg::F32(hc_eps),
+                    KernelArg::U32(sinkhorn_iters),
+                    KernelArg::F32(rms_eps),
+                ],
+                StreamHandle::DEFAULT,
+            )?;
+            return Ok(());
+        }
+        dev.launch(
+            kernels.hc_coefficients,
+            [ceil_div_u32(to_u32(cols)?, HC_COEFF_BLOCK_THREADS), 1, 1],
+            [HC_COEFF_BLOCK_THREADS, 1, 1],
+            0,
+            &[
+                KernelArg::DevPtr(hc_mixes),
+                KernelArg::DevPtr(hc_scale),
+                KernelArg::DevPtr(hc_base),
+                KernelArg::DevPtr(hc_pre),
+                KernelArg::DevPtr(hc_post),
+                KernelArg::DevPtr(hc_comb),
+                KernelArg::U32(to_u32(cols)?),
+                KernelArg::F32(hc_eps),
+                KernelArg::U32(sinkhorn_iters),
+            ],
+            StreamHandle::DEFAULT,
+        )?;
+        dev.launch(
+            kernels.hc_collapse,
+            [
+                ceil_div_u32(to_u32(cols * hidden)?, ELEM_BLOCK_THREADS),
+                1,
+                1,
+            ],
+            [ELEM_BLOCK_THREADS, 1, 1],
+            0,
+            &[
+                KernelArg::DevPtr(streams_cur),
+                KernelArg::DevPtr(hc_pre),
+                KernelArg::DevPtr(collapsed),
+                KernelArg::U32(to_u32(hidden)?),
+                KernelArg::U32(to_u32(cols)?),
+            ],
+            StreamHandle::DEFAULT,
+        )?;
+        dev.launch(
+            kernels.rms_norm_weighted,
+            [ceil_div_u32(to_u32(cols)?, WARPS_PER_BLOCK), 1, 1],
+            [32, WARPS_PER_BLOCK, 1],
+            0,
+            &[
+                KernelArg::DevPtr(collapsed),
+                KernelArg::DevPtr(norm_weight),
+                KernelArg::DevPtr(normed_cols),
+                KernelArg::U32(to_u32(hidden)?),
+                KernelArg::U32(to_u32(cols)?),
+                KernelArg::F32(rms_eps),
+            ],
+            StreamHandle::DEFAULT,
+        )?;
+        Self::quantize_q8_1(dev, kernels, normed_cols, y_q8_1, hidden, cols)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn launch_f32_gemv_scaled(
         dev: &mut B,
         kernels: &Glm5GpuKernels,
@@ -1286,7 +2131,8 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
         Ok(())
     }
 
-    /// Executes one chunk (`1..=self.scratch.max_cols`) through all trunk layers.
+    /// Executes one chunk (`1..=self.scratch.max_cols`) through all trunk layers, optionally
+    /// projecting `lm_head` on-device before a single packed D2H readback.
     #[allow(clippy::too_many_arguments)]
     fn run_trunk_chunk(
         &mut self,
@@ -1297,6 +2143,7 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
         trunk_out: &mut [f32],
         hc_means_out: &mut [f32],
         indexer_ties_out: &mut [u64],
+        lm_head: InPassLmHead<'_>,
         mut stage_out: Option<&mut Vec<(StageId, u64)>>,
     ) -> Result<(), Glm5RunnerError> {
         let k = slot_ids.len();
@@ -1312,23 +2159,50 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
         let idx_spec = self.config.indexer();
         let policy = self.policy;
 
-        // Upload embeddings, slot_ids, and positions.
-        f32_slice_to_le_bytes(embeddings, &mut self.scratch.host_stage);
+        // Pack embeddings, slot_ids, and positions into one contiguous H2D transfer.
         let embed_bytes = k * hidden * 4;
+        let meta_bytes = k * 4;
+        let step_in_bytes = embed_bytes + 2 * meta_bytes;
+        self.scratch.host_stage.clear();
+        self.scratch.host_stage.reserve(step_in_bytes);
+        for &v in embeddings {
+            self.scratch.host_stage.extend_from_slice(&v.to_le_bytes());
+        }
+        for &s in slot_ids {
+            self.scratch.host_stage.extend_from_slice(&s.to_le_bytes());
+        }
+        for &p in positions {
+            self.scratch.host_stage.extend_from_slice(&p.to_le_bytes());
+        }
         self.dev.copy_host_to_device(
-            self.scratch.embed_in.slice(0, embed_bytes)?,
+            self.scratch.d_step_in.slice(0, step_in_bytes)?,
             &self.scratch.host_stage,
         )?;
-        u32_slice_to_le_bytes(slot_ids, &mut self.scratch.host_stage);
-        self.dev.copy_host_to_device(
-            self.scratch.d_slot_ids.slice(0, k * 4)?,
-            &self.scratch.host_stage,
-        )?;
-        u32_slice_to_le_bytes(positions, &mut self.scratch.host_stage);
-        self.dev.copy_host_to_device(
-            self.scratch.d_positions.slice(0, k * 4)?,
-            &self.scratch.host_stage,
-        )?;
+        let d_embed_in = self.scratch.d_step_in.slice(0, embed_bytes)?;
+        let d_slot_ids = self.scratch.d_step_in.slice(embed_bytes, meta_bytes)?;
+        let d_positions = self
+            .scratch
+            .d_step_in
+            .slice(embed_bytes + meta_bytes, meta_bytes)?;
+
+        // Slice contiguous D2H step output staging and zero DSA status accumulator asynchronously.
+        let status_words = 2 * k;
+        let status_raw_bytes = status_words * 4;
+        let status_bytes = status_raw_bytes.next_multiple_of(16);
+        let out_bytes = k * hidden * 4;
+        let vocab = self.config.vocab_size();
+        let logits_bytes = match &lm_head {
+            InPassLmHead::None => 0,
+            InPassLmHead::LastColumn { .. } => vocab * 4,
+            InPassLmHead::AllColumns { .. } => k * vocab * 4,
+        };
+        let d_dsa_status = self.scratch.d_step_out.slice(0, status_raw_bytes)?;
+        let d_trunk_out = self.scratch.d_step_out.slice(status_bytes, out_bytes)?;
+        let d_hc_mean = self
+            .scratch
+            .d_step_out
+            .slice(status_bytes + out_bytes, out_bytes)?;
+        self.dev.zero_device(d_dsa_status, StreamHandle::DEFAULT)?;
 
         let mut streams_cur = self.scratch.streams_a;
         let mut streams_nxt = self.scratch.streams_b;
@@ -1341,7 +2215,7 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
             [ELEM_BLOCK_THREADS, 1, 1],
             0,
             &[
-                KernelArg::DevPtr(self.scratch.embed_in),
+                KernelArg::DevPtr(d_embed_in),
                 KernelArg::DevPtr(streams_cur),
                 KernelArg::U32(to_u32(hidden)?),
                 KernelArg::U32(to_u32(k)?),
@@ -1372,28 +2246,24 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
             let lw = self.weights.layers[il];
             let layer_u16 = u16::try_from(il).map_err(|_| CacheError::CapacityOverflow)?;
 
-            // 2a. hc_attn pre-collapse + attn_norm
+            // 2a. hc_attn pre-collapse + attn_norm + Q8_1
             self.dev.launch(
-                self.kernels.rms_norm,
-                [ceil_div_u32(to_u32(k)?, WARPS_PER_BLOCK), 1, 1],
-                [32, WARPS_PER_BLOCK, 1],
+                self.kernels.rms_norm_q8_1,
+                [to_u32(k)?, 1, 1],
+                [32, 8, 1],
                 0,
                 &[
                     KernelArg::DevPtr(streams_cur),
+                    KernelArg::DevPtr(streams_cur),
                     KernelArg::DevPtr(self.scratch.hc_normed),
+                    KernelArg::DevPtr(self.scratch.y_q8_1),
                     KernelArg::U32(to_u32(hc_dim)?),
                     KernelArg::U32(to_u32(k)?),
                     KernelArg::F32(rms_eps),
+                    KernelArg::U32(0),
+                    KernelArg::U32(0),
                 ],
                 StreamHandle::DEFAULT,
-            )?;
-            Self::quantize_q8_1(
-                &mut self.dev,
-                &self.kernels,
-                self.scratch.hc_normed,
-                self.scratch.y_q8_1,
-                hc_dim,
-                k,
             )?;
             Self::launch_dense_matmul(
                 &mut self.dev,
@@ -1406,131 +2276,47 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                 k,
                 policy,
             )?;
-            self.dev.launch(
-                self.kernels.hc_coefficients,
-                [ceil_div_u32(to_u32(k)?, HC_COEFF_BLOCK_THREADS), 1, 1],
-                [HC_COEFF_BLOCK_THREADS, 1, 1],
-                0,
-                &[
-                    KernelArg::DevPtr(self.scratch.hc_mixes),
-                    KernelArg::DevPtr(lw.hc_attn_scale.ptr),
-                    KernelArg::DevPtr(lw.hc_attn_base.ptr),
-                    KernelArg::DevPtr(self.scratch.hc_pre),
-                    KernelArg::DevPtr(self.scratch.hc_post),
-                    KernelArg::DevPtr(self.scratch.hc_comb),
-                    KernelArg::U32(to_u32(k)?),
-                    KernelArg::F32(hc_eps),
-                    KernelArg::U32(sinkhorn_iters),
-                ],
-                StreamHandle::DEFAULT,
-            )?;
-            self.dev.launch(
-                self.kernels.hc_collapse,
-                [ceil_div_u32(to_u32(k * hidden)?, ELEM_BLOCK_THREADS), 1, 1],
-                [ELEM_BLOCK_THREADS, 1, 1],
-                0,
-                &[
-                    KernelArg::DevPtr(streams_cur),
-                    KernelArg::DevPtr(self.scratch.hc_pre),
-                    KernelArg::DevPtr(self.scratch.collapsed),
-                    KernelArg::U32(to_u32(hidden)?),
-                    KernelArg::U32(to_u32(k)?),
-                ],
-                StreamHandle::DEFAULT,
-            )?;
-            self.dev.launch(
-                self.kernels.rms_norm_weighted,
-                [ceil_div_u32(to_u32(k)?, WARPS_PER_BLOCK), 1, 1],
-                [32, WARPS_PER_BLOCK, 1],
-                0,
-                &[
-                    KernelArg::DevPtr(self.scratch.collapsed),
-                    KernelArg::DevPtr(lw.attn_norm.ptr),
-                    KernelArg::DevPtr(self.scratch.normed_cols),
-                    KernelArg::U32(to_u32(hidden)?),
-                    KernelArg::U32(to_u32(k)?),
-                    KernelArg::F32(rms_eps),
-                ],
-                StreamHandle::DEFAULT,
+            Self::launch_hc_pre_norm_q8_1(
+                &mut self.dev,
+                &self.kernels,
+                streams_cur,
+                self.scratch.hc_mixes,
+                lw.hc_attn_scale.ptr,
+                lw.hc_attn_base.ptr,
+                lw.attn_norm.ptr,
+                self.scratch.hc_pre,
+                self.scratch.hc_post,
+                self.scratch.hc_comb,
+                self.scratch.collapsed,
+                self.scratch.normed_cols,
+                self.scratch.y_q8_1,
+                hidden,
+                k,
+                hc_eps,
+                sinkhorn_iters,
+                rms_eps,
             )?;
 
-            // 2b. Mixer (KDA or DSA)
+            // 2b. Mixer (KDA or DSA) — `y_q8_1` already holds quantized `normed_cols`.
             match lw.mixer {
                 Glm5GpuMixerWeights::Kda(kda_w) => {
                     let inner = kda_cfg.inner();
                     let heads = kda_cfg.heads();
                     let head_dim = kda_cfg.head_dim();
-                    Self::quantize_q8_1(
-                        &mut self.dev,
-                        &self.kernels,
-                        self.scratch.normed_cols,
-                        self.scratch.y_q8_1,
-                        hidden,
-                        k,
-                    )?;
-                    Self::launch_dense_matmul(
+                    Self::launch_multi_dense_matmul(
                         &mut self.dev,
                         &self.kernels,
                         self.scratch.iq2_grid,
                         self.scratch.iq3_grid,
-                        kda_w.q,
+                        &[
+                            (kda_w.q, self.scratch.q_proj),
+                            (kda_w.k, self.scratch.k_proj),
+                            (kda_w.v, self.scratch.v_proj),
+                            (kda_w.f_a, self.scratch.f_low),
+                            (kda_w.beta, self.scratch.beta_proj),
+                            (kda_w.g_a, self.scratch.g_low),
+                        ],
                         self.scratch.y_q8_1,
-                        self.scratch.q_proj,
-                        k,
-                        policy,
-                    )?;
-                    Self::launch_dense_matmul(
-                        &mut self.dev,
-                        &self.kernels,
-                        self.scratch.iq2_grid,
-                        self.scratch.iq3_grid,
-                        kda_w.k,
-                        self.scratch.y_q8_1,
-                        self.scratch.k_proj,
-                        k,
-                        policy,
-                    )?;
-                    Self::launch_dense_matmul(
-                        &mut self.dev,
-                        &self.kernels,
-                        self.scratch.iq2_grid,
-                        self.scratch.iq3_grid,
-                        kda_w.v,
-                        self.scratch.y_q8_1,
-                        self.scratch.v_proj,
-                        k,
-                        policy,
-                    )?;
-                    Self::launch_dense_matmul(
-                        &mut self.dev,
-                        &self.kernels,
-                        self.scratch.iq2_grid,
-                        self.scratch.iq3_grid,
-                        kda_w.f_a,
-                        self.scratch.y_q8_1,
-                        self.scratch.f_low,
-                        k,
-                        policy,
-                    )?;
-                    Self::launch_dense_matmul(
-                        &mut self.dev,
-                        &self.kernels,
-                        self.scratch.iq2_grid,
-                        self.scratch.iq3_grid,
-                        kda_w.beta,
-                        self.scratch.y_q8_1,
-                        self.scratch.beta_proj,
-                        k,
-                        policy,
-                    )?;
-                    Self::launch_dense_matmul(
-                        &mut self.dev,
-                        &self.kernels,
-                        self.scratch.iq2_grid,
-                        self.scratch.iq3_grid,
-                        kda_w.g_a,
-                        self.scratch.y_q8_1,
-                        self.scratch.g_low,
                         k,
                         policy,
                     )?;
@@ -1616,7 +2402,7 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                             &[
                                 KernelArg::DevPtr(ka.conv_arena),
                                 KernelArg::DevPtr(ka.state_arena),
-                                KernelArg::DevPtr(self.scratch.d_slot_ids),
+                                KernelArg::DevPtr(d_slot_ids),
                                 KernelArg::DevPtr(self.scratch.q_proj),
                                 KernelArg::DevPtr(self.scratch.k_proj),
                                 KernelArg::DevPtr(self.scratch.v_proj),
@@ -1669,102 +2455,51 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                     let value_dim = mla_spec.value_dim();
                     let idx_heads = idx_spec.heads();
                     let idx_d = idx_spec.head_dim();
+                    let da = self.arena.dsa_layers[dsa_idx];
 
-                    Self::quantize_q8_1(
-                        &mut self.dev,
-                        &self.kernels,
-                        self.scratch.normed_cols,
-                        self.scratch.y_q8_1,
-                        hidden,
-                        k,
-                    )?;
-                    Self::launch_dense_matmul(
+                    Self::launch_multi_dense_matmul(
                         &mut self.dev,
                         &self.kernels,
                         self.scratch.iq2_grid,
                         self.scratch.iq3_grid,
-                        dsa_w.q_a,
+                        &[
+                            (dsa_w.q_a, self.scratch.q_a_raw),
+                            (dsa_w.kv_a, self.scratch.kv_raw),
+                            (dsa_w.idx_k, self.scratch.idx_k_raw),
+                            (dsa_w.idx_gate, self.scratch.idx_gate),
+                        ],
                         self.scratch.y_q8_1,
-                        self.scratch.q_a_raw,
-                        k,
-                        policy,
-                    )?;
-                    Self::launch_dense_matmul(
-                        &mut self.dev,
-                        &self.kernels,
-                        self.scratch.iq2_grid,
-                        self.scratch.iq3_grid,
-                        dsa_w.kv_a,
-                        self.scratch.y_q8_1,
-                        self.scratch.kv_raw,
-                        k,
-                        policy,
-                    )?;
-                    Self::launch_dense_matmul(
-                        &mut self.dev,
-                        &self.kernels,
-                        self.scratch.iq2_grid,
-                        self.scratch.iq3_grid,
-                        dsa_w.idx_k,
-                        self.scratch.y_q8_1,
-                        self.scratch.idx_k_raw,
-                        k,
-                        policy,
-                    )?;
-                    Self::launch_dense_matmul(
-                        &mut self.dev,
-                        &self.kernels,
-                        self.scratch.iq2_grid,
-                        self.scratch.iq3_grid,
-                        dsa_w.idx_gate,
-                        self.scratch.y_q8_1,
-                        self.scratch.idx_gate,
                         k,
                         policy,
                     )?;
 
+                    // Fused q_a_norm + Q8_1(q_resid) + kv_a_norm + latent_append_f16 + idx_k_norm.
                     self.dev.launch(
-                        self.kernels.mla_rms_norm_mul,
-                        [to_u32(k)?, 1, 1],
-                        [32, 1, 1],
+                        self.kernels.dsa_norms_q8_1,
+                        [to_u32(k)?, 3, 1],
+                        [32, 4, 1],
                         0,
                         &[
                             KernelArg::DevPtr(self.scratch.q_a_raw),
                             KernelArg::DevPtr(dsa_w.q_a_norm.ptr),
                             KernelArg::DevPtr(self.scratch.q_resid),
-                            KernelArg::U32(to_u32(q_rank)?),
-                            KernelArg::U32(to_u32(k)?),
-                            KernelArg::F32(mla_spec.rms_eps()),
-                        ],
-                        StreamHandle::DEFAULT,
-                    )?;
-                    self.dev.launch(
-                        self.kernels.mla_rms_norm_mul,
-                        [to_u32(k)?, 1, 1],
-                        [32, 1, 1],
-                        0,
-                        &[
+                            KernelArg::DevPtr(self.scratch.y_q8_1),
                             KernelArg::DevPtr(self.scratch.kv_raw),
                             KernelArg::DevPtr(dsa_w.kv_a_norm.ptr),
                             KernelArg::DevPtr(self.scratch.latent_cur),
-                            KernelArg::U32(to_u32(latent)?),
-                            KernelArg::U32(to_u32(k)?),
-                            KernelArg::F32(mla_spec.rms_eps()),
-                        ],
-                        StreamHandle::DEFAULT,
-                    )?;
-                    self.dev.launch(
-                        self.kernels.indexer_k_norm,
-                        [to_u32(k)?, 1, 1],
-                        [32, 1, 1],
-                        0,
-                        &[
+                            KernelArg::DevPtr(da.latent_cache),
                             KernelArg::DevPtr(self.scratch.idx_k_raw),
                             KernelArg::DevPtr(dsa_w.idx_k_norm.ptr),
                             KernelArg::DevPtr(dsa_w.idx_k_norm_bias.ptr),
                             KernelArg::DevPtr(self.scratch.idx_k),
+                            KernelArg::DevPtr(d_slot_ids),
+                            KernelArg::DevPtr(d_positions),
+                            KernelArg::U32(to_u32(q_rank)?),
+                            KernelArg::U32(to_u32(latent)?),
                             KernelArg::U32(to_u32(idx_d)?),
+                            KernelArg::U32(to_u32(self.arena.max_seq_len)?),
                             KernelArg::U32(to_u32(k)?),
+                            KernelArg::F32(mla_spec.rms_eps()),
                             KernelArg::F32(idx_spec.norm_eps()),
                         ],
                         StreamHandle::DEFAULT,
@@ -1781,38 +2516,22 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                         ieee_indexer_weight_scale(&idx_spec),
                     )?;
 
-                    Self::quantize_q8_1(
-                        &mut self.dev,
-                        &self.kernels,
-                        self.scratch.q_resid,
-                        self.scratch.y_q8_1,
-                        q_rank,
-                        k,
-                    )?;
-                    Self::launch_dense_matmul(
+                    // `y_q8_1` already holds quantized `q_resid` from `dsa_norms_q8_1`.
+                    Self::launch_multi_dense_matmul(
                         &mut self.dev,
                         &self.kernels,
                         self.scratch.iq2_grid,
                         self.scratch.iq3_grid,
-                        dsa_w.q_b,
+                        &[
+                            (dsa_w.q_b, self.scratch.q_heads),
+                            (dsa_w.idx_q_b, self.scratch.idx_q),
+                        ],
                         self.scratch.y_q8_1,
-                        self.scratch.q_heads,
-                        k,
-                        policy,
-                    )?;
-                    Self::launch_dense_matmul(
-                        &mut self.dev,
-                        &self.kernels,
-                        self.scratch.iq2_grid,
-                        self.scratch.iq3_grid,
-                        dsa_w.idx_q_b,
-                        self.scratch.y_q8_1,
-                        self.scratch.idx_q,
                         k,
                         policy,
                     )?;
 
-                    // Per-head k_b absorption in one batched moe_gemv launch (`act_per_slot = 1`).
+                    // Per-head k_b absorption (`head_int8_tile` or `head_gemv`).
                     Self::quantize_q8_1(
                         &mut self.dev,
                         &self.kernels,
@@ -1821,14 +2540,13 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                         key_dim,
                         k * mla_heads,
                     )?;
-                    Self::launch_moe_gemv(
+                    Self::launch_head_matmul(
                         &mut self.dev,
                         &self.kernels,
                         self.scratch.iq2_grid,
                         self.scratch.iq3_grid,
                         dsa_w.k_b.weight,
                         dsa_w.k_b.ptr,
-                        self.scratch.mla_head_indices,
                         self.scratch.y_q8_1,
                         self.scratch.q_absorbed,
                         dsa_w.k_b_head_stride_bytes,
@@ -1836,29 +2554,10 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                         latent,
                         k,
                         mla_heads,
-                        true,
+                        policy,
                     )?;
 
-                    let da = self.arena.dsa_layers[dsa_idx];
-                    // Append F16 MLA latent rows.
-                    self.dev.launch(
-                        self.kernels.mla_latent_append_f16,
-                        [ceil_div_u32(to_u32(latent)?, 32), to_u32(k)?, 1],
-                        [32, 1, 1],
-                        0,
-                        &[
-                            KernelArg::DevPtr(self.scratch.latent_cur),
-                            KernelArg::DevPtr(self.scratch.d_slot_ids),
-                            KernelArg::DevPtr(self.scratch.d_positions),
-                            KernelArg::DevPtr(da.latent_cache),
-                            KernelArg::U32(to_u32(latent)?),
-                            KernelArg::U32(to_u32(self.arena.max_seq_len)?),
-                            KernelArg::U32(to_u32(k)?),
-                        ],
-                        StreamHandle::DEFAULT,
-                    )?;
-
-                    // Push & fold k=4 indexer cache.
+                    // Push & fold k=4 indexer cache (`latent_cache` was appended in `dsa_norms_q8_1`).
                     if single_slot_prefill {
                         let row_bytes = idx_d * 4;
                         for t in 0..k {
@@ -1875,8 +2574,8 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                                         self.scratch.idx_gate.slice(t * row_bytes, row_bytes)?,
                                     ),
                                     KernelArg::DevPtr(dsa_w.idx_ape.ptr),
-                                    KernelArg::DevPtr(self.scratch.d_slot_ids.slice(t * 4, 4)?),
-                                    KernelArg::DevPtr(self.scratch.d_positions.slice(t * 4, 4)?),
+                                    KernelArg::DevPtr(d_slot_ids.slice(t * 4, 4)?),
+                                    KernelArg::DevPtr(d_positions.slice(t * 4, 4)?),
                                     KernelArg::DevPtr(da.open_cache),
                                     KernelArg::DevPtr(da.pooled_cache),
                                     KernelArg::U32(to_u32(idx_d)?),
@@ -1896,8 +2595,8 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                                 KernelArg::DevPtr(self.scratch.idx_k),
                                 KernelArg::DevPtr(self.scratch.idx_gate),
                                 KernelArg::DevPtr(dsa_w.idx_ape.ptr),
-                                KernelArg::DevPtr(self.scratch.d_slot_ids),
-                                KernelArg::DevPtr(self.scratch.d_positions),
+                                KernelArg::DevPtr(d_slot_ids),
+                                KernelArg::DevPtr(d_positions),
                                 KernelArg::DevPtr(da.open_cache),
                                 KernelArg::DevPtr(da.pooled_cache),
                                 KernelArg::U32(to_u32(idx_d)?),
@@ -1923,8 +2622,8 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                                 KernelArg::DevPtr(self.scratch.idx_q),
                                 KernelArg::DevPtr(self.scratch.idx_w),
                                 KernelArg::DevPtr(da.pooled_cache),
-                                KernelArg::DevPtr(self.scratch.d_slot_ids),
-                                KernelArg::DevPtr(self.scratch.d_positions),
+                                KernelArg::DevPtr(d_slot_ids),
+                                KernelArg::DevPtr(d_positions),
                                 KernelArg::DevPtr(self.scratch.pool_scores),
                                 KernelArg::U32(to_u32(idx_heads)?),
                                 KernelArg::U32(to_u32(idx_d)?),
@@ -1936,19 +2635,19 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                         )?;
                     }
 
-                    // Exact 4-bit radix top-M pool selection + open-pool tail.
+                    // Exact 4-bit radix top-M pool selection + sticky status/tie accumulation
+                    // (zero mid-step D2H sync).
                     self.dev.launch(
-                        self.kernels.indexer_topk_select,
+                        self.kernels.indexer_topk_select_accum,
                         [to_u32(k)?, 1, 1],
                         [32, 1, 1],
                         0,
                         &[
                             KernelArg::DevPtr(self.scratch.pool_scores),
-                            KernelArg::DevPtr(self.scratch.d_positions),
+                            KernelArg::DevPtr(d_positions),
                             KernelArg::DevPtr(self.scratch.selected_tokens),
                             KernelArg::DevPtr(self.scratch.selected_counts),
-                            KernelArg::DevPtr(self.scratch.cut_tied_out),
-                            KernelArg::DevPtr(self.scratch.error_out),
+                            KernelArg::DevPtr(d_dsa_status),
                             KernelArg::U32(to_u32(idx_spec.pool_budget())?),
                             KernelArg::U32(to_u32(self.scratch.max_pools_stride)?),
                             KernelArg::U32(to_u32(self.scratch.max_sel_stride)?),
@@ -1956,40 +2655,6 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                         ],
                         StreamHandle::DEFAULT,
                     )?;
-
-                    // Check indexer NaN error and accumulate cut ties.
-                    self.scratch.host_stage.resize(k * 4, 0);
-                    self.dev.copy_device_to_host(
-                        self.scratch.error_out.slice(0, k * 4)?,
-                        &mut self.scratch.host_stage,
-                    )?;
-                    le_bytes_to_u32_slice(
-                        &self.scratch.host_stage,
-                        &mut self.scratch.host_u32_stage[..k],
-                    )?;
-                    if self.scratch.host_u32_stage[..k].iter().any(|&e| e != 0) {
-                        return Err(Glm5RunnerError::Backend(Box::new(
-                            BackendError::InvalidCapability(
-                                "DSA indexer detected non-finite pool score",
-                            ),
-                        )));
-                    }
-                    self.dev.copy_device_to_host(
-                        self.scratch.cut_tied_out.slice(0, k * 4)?,
-                        &mut self.scratch.host_stage,
-                    )?;
-                    le_bytes_to_u32_slice(
-                        &self.scratch.host_stage,
-                        &mut self.scratch.host_u32_stage[..k],
-                    )?;
-                    for (dst, &tied) in indexer_ties_out
-                        .iter_mut()
-                        .zip(self.scratch.host_u32_stage[..k].iter())
-                    {
-                        if tied != 0 {
-                            *dst = dst.saturating_add(1);
-                        }
-                    }
 
                     // MLA absorbed latent attention.
                     self.dev.launch(
@@ -2000,8 +2665,8 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                         &[
                             KernelArg::DevPtr(self.scratch.q_absorbed),
                             KernelArg::DevPtr(da.latent_cache),
-                            KernelArg::DevPtr(self.scratch.d_slot_ids),
-                            KernelArg::DevPtr(self.scratch.d_positions),
+                            KernelArg::DevPtr(d_slot_ids),
+                            KernelArg::DevPtr(d_positions),
                             KernelArg::DevPtr(self.scratch.selected_tokens),
                             KernelArg::DevPtr(self.scratch.selected_counts),
                             KernelArg::DevPtr(self.scratch.mla_attn),
@@ -2016,7 +2681,7 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                     )?;
                     dsa_idx += 1;
 
-                    // Per-head v_b projection + o_proj.
+                    // Per-head v_b projection (`head_int8_tile` or `head_gemv`) + o_proj.
                     Self::quantize_q8_1(
                         &mut self.dev,
                         &self.kernels,
@@ -2025,14 +2690,13 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                         latent,
                         k * mla_heads,
                     )?;
-                    Self::launch_moe_gemv(
+                    Self::launch_head_matmul(
                         &mut self.dev,
                         &self.kernels,
                         self.scratch.iq2_grid,
                         self.scratch.iq3_grid,
                         dsa_w.v_b.weight,
                         dsa_w.v_b.ptr,
-                        self.scratch.mla_head_indices,
                         self.scratch.y_q8_1,
                         self.scratch.mla_values,
                         dsa_w.v_b_head_stride_bytes,
@@ -2040,7 +2704,7 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                         value_dim,
                         k,
                         mla_heads,
-                        true,
+                        policy,
                     )?;
                     Self::quantize_q8_1(
                         &mut self.dev,
@@ -2095,28 +2759,24 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                 )?;
             }
 
-            // 2d. hc_ffn pre-collapse + ffn_norm
+            // 2d. hc_ffn pre-collapse + ffn_norm + Q8_1
             self.dev.launch(
-                self.kernels.rms_norm,
-                [ceil_div_u32(to_u32(k)?, WARPS_PER_BLOCK), 1, 1],
-                [32, WARPS_PER_BLOCK, 1],
+                self.kernels.rms_norm_q8_1,
+                [to_u32(k)?, 1, 1],
+                [32, 8, 1],
                 0,
                 &[
                     KernelArg::DevPtr(streams_cur),
+                    KernelArg::DevPtr(streams_cur),
                     KernelArg::DevPtr(self.scratch.hc_normed),
+                    KernelArg::DevPtr(self.scratch.y_q8_1),
                     KernelArg::U32(to_u32(hc_dim)?),
                     KernelArg::U32(to_u32(k)?),
                     KernelArg::F32(rms_eps),
+                    KernelArg::U32(0),
+                    KernelArg::U32(0),
                 ],
                 StreamHandle::DEFAULT,
-            )?;
-            Self::quantize_q8_1(
-                &mut self.dev,
-                &self.kernels,
-                self.scratch.hc_normed,
-                self.scratch.y_q8_1,
-                hc_dim,
-                k,
             )?;
             Self::launch_dense_matmul(
                 &mut self.dev,
@@ -2129,110 +2789,53 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                 k,
                 policy,
             )?;
-            self.dev.launch(
-                self.kernels.hc_coefficients,
-                [ceil_div_u32(to_u32(k)?, HC_COEFF_BLOCK_THREADS), 1, 1],
-                [HC_COEFF_BLOCK_THREADS, 1, 1],
-                0,
-                &[
-                    KernelArg::DevPtr(self.scratch.hc_mixes),
-                    KernelArg::DevPtr(lw.hc_ffn_scale.ptr),
-                    KernelArg::DevPtr(lw.hc_ffn_base.ptr),
-                    KernelArg::DevPtr(self.scratch.hc_pre),
-                    KernelArg::DevPtr(self.scratch.hc_post),
-                    KernelArg::DevPtr(self.scratch.hc_comb),
-                    KernelArg::U32(to_u32(k)?),
-                    KernelArg::F32(hc_eps),
-                    KernelArg::U32(sinkhorn_iters),
-                ],
-                StreamHandle::DEFAULT,
-            )?;
-            self.dev.launch(
-                self.kernels.hc_collapse,
-                [ceil_div_u32(to_u32(k * hidden)?, ELEM_BLOCK_THREADS), 1, 1],
-                [ELEM_BLOCK_THREADS, 1, 1],
-                0,
-                &[
-                    KernelArg::DevPtr(streams_cur),
-                    KernelArg::DevPtr(self.scratch.hc_pre),
-                    KernelArg::DevPtr(self.scratch.collapsed),
-                    KernelArg::U32(to_u32(hidden)?),
-                    KernelArg::U32(to_u32(k)?),
-                ],
-                StreamHandle::DEFAULT,
-            )?;
-            self.dev.launch(
-                self.kernels.rms_norm_weighted,
-                [ceil_div_u32(to_u32(k)?, WARPS_PER_BLOCK), 1, 1],
-                [32, WARPS_PER_BLOCK, 1],
-                0,
-                &[
-                    KernelArg::DevPtr(self.scratch.collapsed),
-                    KernelArg::DevPtr(lw.ffn_norm.ptr),
-                    KernelArg::DevPtr(self.scratch.normed_cols),
-                    KernelArg::U32(to_u32(hidden)?),
-                    KernelArg::U32(to_u32(k)?),
-                    KernelArg::F32(rms_eps),
-                ],
-                StreamHandle::DEFAULT,
+            Self::launch_hc_pre_norm_q8_1(
+                &mut self.dev,
+                &self.kernels,
+                streams_cur,
+                self.scratch.hc_mixes,
+                lw.hc_ffn_scale.ptr,
+                lw.hc_ffn_base.ptr,
+                lw.ffn_norm.ptr,
+                self.scratch.hc_pre,
+                self.scratch.hc_post,
+                self.scratch.hc_comb,
+                self.scratch.collapsed,
+                self.scratch.normed_cols,
+                self.scratch.y_q8_1,
+                hidden,
+                k,
+                hc_eps,
+                sinkhorn_iters,
+                rms_eps,
             )?;
 
-            // 2e. FFN (Dense or MoE)
+            // 2e. FFN (Dense or MoE) — `y_q8_1` already holds quantized `normed_cols`.
             match (spec.ffn(il), lw.ffn) {
                 (Some(Glm5Ffn::Dense), Glm5GpuFfnWeights::Dense(swiglu)) => {
                     let inter = swiglu.gate.out_dim;
-                    Self::quantize_q8_1(
-                        &mut self.dev,
-                        &self.kernels,
-                        self.scratch.normed_cols,
-                        self.scratch.y_q8_1,
-                        hidden,
-                        k,
-                    )?;
-                    Self::launch_dense_matmul(
+                    Self::launch_multi_dense_matmul(
                         &mut self.dev,
                         &self.kernels,
                         self.scratch.iq2_grid,
                         self.scratch.iq3_grid,
-                        swiglu.gate,
-                        self.scratch.y_q8_1,
-                        self.scratch.ffn_gate,
-                        k,
-                        policy,
-                    )?;
-                    Self::launch_dense_matmul(
-                        &mut self.dev,
-                        &self.kernels,
-                        self.scratch.iq2_grid,
-                        self.scratch.iq3_grid,
-                        swiglu.up,
-                        self.scratch.y_q8_1,
-                        self.scratch.ffn_up,
-                        k,
-                        policy,
-                    )?;
-                    self.dev.launch(
-                        self.kernels.swiglu_clamp,
-                        [ceil_div_u32(to_u32(inter * k)?, ELEM_BLOCK_THREADS), 1, 1],
-                        [ELEM_BLOCK_THREADS, 1, 1],
-                        0,
                         &[
-                            KernelArg::DevPtr(self.scratch.ffn_gate),
-                            KernelArg::DevPtr(self.scratch.ffn_up),
-                            KernelArg::DevPtr(self.scratch.ffn_act),
-                            KernelArg::U32(to_u32(inter)?),
-                            KernelArg::U32(to_u32(k)?),
-                            KernelArg::F32(swiglu.limit),
+                            (swiglu.gate, self.scratch.ffn_gate),
+                            (swiglu.up, self.scratch.ffn_up),
                         ],
-                        StreamHandle::DEFAULT,
+                        self.scratch.y_q8_1,
+                        k,
+                        policy,
                     )?;
-                    Self::quantize_q8_1(
+                    Self::launch_swiglu_clamp_q8_1(
                         &mut self.dev,
                         &self.kernels,
-                        self.scratch.ffn_act,
+                        self.scratch.ffn_gate,
+                        self.scratch.ffn_up,
                         self.scratch.y_q8_1,
                         inter,
                         k,
+                        swiglu.limit,
                     )?;
                     Self::launch_dense_matmul(
                         &mut self.dev,
@@ -2293,34 +2896,17 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                         StreamHandle::DEFAULT,
                     )?;
 
-                    // Shared expert gate/up reuse the same quantized `normed_cols` as routed gate/up.
-                    Self::quantize_q8_1(
-                        &mut self.dev,
-                        &self.kernels,
-                        self.scratch.normed_cols,
-                        self.scratch.y_q8_1,
-                        hidden,
-                        k,
-                    )?;
-                    Self::launch_dense_matmul(
+                    // Shared expert gate/up reuse the quantized `normed_cols` already in `y_q8_1`.
+                    Self::launch_multi_dense_matmul(
                         &mut self.dev,
                         &self.kernels,
                         self.scratch.iq2_grid,
                         self.scratch.iq3_grid,
-                        shared.gate,
+                        &[
+                            (shared.gate, self.scratch.shared_gate),
+                            (shared.up, self.scratch.shared_up),
+                        ],
                         self.scratch.y_q8_1,
-                        self.scratch.shared_gate,
-                        k,
-                        policy,
-                    )?;
-                    Self::launch_dense_matmul(
-                        &mut self.dev,
-                        &self.kernels,
-                        self.scratch.iq2_grid,
-                        self.scratch.iq3_grid,
-                        shared.up,
-                        self.scratch.y_q8_1,
-                        self.scratch.shared_up,
                         k,
                         policy,
                     )?;
@@ -2334,87 +2920,159 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                             up_stride_bytes,
                             down_stride_bytes,
                         } => {
-                            Self::launch_moe_gemv(
-                                &mut self.dev,
-                                &self.kernels,
-                                self.scratch.iq2_grid,
-                                self.scratch.iq3_grid,
-                                gate.weight,
-                                gate.ptr,
-                                self.scratch.router_experts,
-                                self.scratch.y_q8_1,
-                                self.scratch.moe_gate,
-                                gate_stride_bytes,
-                                hidden,
-                                exp_inter,
-                                k,
-                                top_k,
-                                false,
-                            )?;
-                            Self::launch_moe_gemv(
-                                &mut self.dev,
-                                &self.kernels,
-                                self.scratch.iq2_grid,
-                                self.scratch.iq3_grid,
-                                up.weight,
-                                up.ptr,
-                                self.scratch.router_experts,
-                                self.scratch.y_q8_1,
-                                self.scratch.moe_up,
-                                up_stride_bytes,
-                                hidden,
-                                exp_inter,
-                                k,
-                                top_k,
-                                false,
-                            )?;
-                            self.dev.launch(
-                                self.kernels.swiglu_clamp,
-                                [
-                                    ceil_div_u32(
-                                        to_u32(exp_inter * k * top_k)?,
-                                        ELEM_BLOCK_THREADS,
-                                    ),
-                                    1,
-                                    1,
-                                ],
-                                [ELEM_BLOCK_THREADS, 1, 1],
-                                0,
-                                &[
-                                    KernelArg::DevPtr(self.scratch.moe_gate),
-                                    KernelArg::DevPtr(self.scratch.moe_up),
-                                    KernelArg::DevPtr(self.scratch.moe_act),
-                                    KernelArg::U32(to_u32(exp_inter)?),
-                                    KernelArg::U32(to_u32(k * top_k)?),
-                                    KernelArg::F32(exp_limit),
-                                ],
-                                StreamHandle::DEFAULT,
-                            )?;
-                            Self::quantize_q8_1(
-                                &mut self.dev,
-                                &self.kernels,
-                                self.scratch.moe_act,
-                                self.scratch.y_q8_1,
-                                exp_inter,
-                                k * top_k,
-                            )?;
-                            Self::launch_moe_gemv(
-                                &mut self.dev,
-                                &self.kernels,
-                                self.scratch.iq2_grid,
-                                self.scratch.iq3_grid,
-                                down.weight,
-                                down.ptr,
-                                self.scratch.router_experts,
-                                self.scratch.y_q8_1,
-                                self.scratch.moe_expert_outs,
-                                down_stride_bytes,
-                                exp_inter,
-                                hidden,
-                                k,
-                                top_k,
-                                true,
-                            )?;
+                            let n_pairs = k * top_k;
+                            if policy.use_int8_tile(k) {
+                                let buckets = Self::launch_moe_build_tile_buckets(
+                                    &mut self.dev,
+                                    &self.kernels,
+                                    self.scratch.router_experts,
+                                    self.scratch.moe_tile_meta,
+                                    n_pairs,
+                                    n_exp,
+                                )?;
+                                Self::launch_moe_int8_tile(
+                                    &mut self.dev,
+                                    &self.kernels,
+                                    self.scratch.iq2_grid,
+                                    self.scratch.iq3_grid,
+                                    gate.weight,
+                                    gate.ptr,
+                                    self.scratch.y_q8_1,
+                                    buckets,
+                                    self.scratch.moe_gate,
+                                    gate_stride_bytes,
+                                    hidden,
+                                    exp_inter,
+                                    top_k,
+                                    false,
+                                )?;
+                                Self::launch_moe_int8_tile(
+                                    &mut self.dev,
+                                    &self.kernels,
+                                    self.scratch.iq2_grid,
+                                    self.scratch.iq3_grid,
+                                    up.weight,
+                                    up.ptr,
+                                    self.scratch.y_q8_1,
+                                    buckets,
+                                    self.scratch.moe_up,
+                                    up_stride_bytes,
+                                    hidden,
+                                    exp_inter,
+                                    top_k,
+                                    false,
+                                )?;
+                                Self::launch_swiglu_clamp_q8_1(
+                                    &mut self.dev,
+                                    &self.kernels,
+                                    self.scratch.moe_gate,
+                                    self.scratch.moe_up,
+                                    self.scratch.y_q8_1,
+                                    exp_inter,
+                                    n_pairs,
+                                    exp_limit,
+                                )?;
+                                Self::launch_moe_int8_tile(
+                                    &mut self.dev,
+                                    &self.kernels,
+                                    self.scratch.iq2_grid,
+                                    self.scratch.iq3_grid,
+                                    down.weight,
+                                    down.ptr,
+                                    self.scratch.y_q8_1,
+                                    buckets,
+                                    self.scratch.moe_expert_outs,
+                                    down_stride_bytes,
+                                    exp_inter,
+                                    hidden,
+                                    top_k,
+                                    true,
+                                )?;
+                            } else {
+                                if gate.weight == up.weight {
+                                    Self::launch_moe_gemv_gate_up(
+                                        &mut self.dev,
+                                        &self.kernels,
+                                        self.scratch.iq2_grid,
+                                        self.scratch.iq3_grid,
+                                        gate.weight,
+                                        gate.ptr,
+                                        up.ptr,
+                                        self.scratch.router_experts,
+                                        self.scratch.y_q8_1,
+                                        self.scratch.moe_gate,
+                                        self.scratch.moe_up,
+                                        gate_stride_bytes,
+                                        up_stride_bytes,
+                                        hidden,
+                                        exp_inter,
+                                        k,
+                                        top_k,
+                                    )?;
+                                } else {
+                                    Self::launch_moe_gemv(
+                                        &mut self.dev,
+                                        &self.kernels,
+                                        self.scratch.iq2_grid,
+                                        self.scratch.iq3_grid,
+                                        gate.weight,
+                                        gate.ptr,
+                                        self.scratch.router_experts,
+                                        self.scratch.y_q8_1,
+                                        self.scratch.moe_gate,
+                                        gate_stride_bytes,
+                                        hidden,
+                                        exp_inter,
+                                        k,
+                                        top_k,
+                                        false,
+                                    )?;
+                                    Self::launch_moe_gemv(
+                                        &mut self.dev,
+                                        &self.kernels,
+                                        self.scratch.iq2_grid,
+                                        self.scratch.iq3_grid,
+                                        up.weight,
+                                        up.ptr,
+                                        self.scratch.router_experts,
+                                        self.scratch.y_q8_1,
+                                        self.scratch.moe_up,
+                                        up_stride_bytes,
+                                        hidden,
+                                        exp_inter,
+                                        k,
+                                        top_k,
+                                        false,
+                                    )?;
+                                }
+                                Self::launch_swiglu_clamp_q8_1(
+                                    &mut self.dev,
+                                    &self.kernels,
+                                    self.scratch.moe_gate,
+                                    self.scratch.moe_up,
+                                    self.scratch.y_q8_1,
+                                    exp_inter,
+                                    n_pairs,
+                                    exp_limit,
+                                )?;
+                                Self::launch_moe_gemv(
+                                    &mut self.dev,
+                                    &self.kernels,
+                                    self.scratch.iq2_grid,
+                                    self.scratch.iq3_grid,
+                                    down.weight,
+                                    down.ptr,
+                                    self.scratch.router_experts,
+                                    self.scratch.y_q8_1,
+                                    self.scratch.moe_expert_outs,
+                                    down_stride_bytes,
+                                    exp_inter,
+                                    hidden,
+                                    k,
+                                    top_k,
+                                    true,
+                                )?;
+                            }
                         }
                         Glm5GpuMoeWeights::BankMapped {
                             layer,
@@ -2459,145 +3117,238 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                                     return Err(Glm5RunnerError::InvalidSnapshot);
                                 }
                                 let run_pairs = run * top_k;
-                                u32_slice_to_le_bytes(
-                                    &self.scratch.host_slots_stage[..run_pairs],
-                                    &mut self.scratch.host_stage,
-                                );
-                                let slot_ptr =
-                                    self.scratch.bank_slot_indices.slice(0, run_pairs * 4)?;
-                                self.dev
-                                    .copy_host_to_device(slot_ptr, &self.scratch.host_stage)?;
 
-                                // Quantize this column run's `normed_cols` (`from_col..from_col+run`).
-                                let run_x = self
-                                    .scratch
-                                    .normed_cols
-                                    .slice(from_col * hidden * 4, run * hidden * 4)?;
-                                Self::quantize_q8_1(
-                                    &mut self.dev,
-                                    &self.kernels,
-                                    run_x,
-                                    self.scratch.y_q8_1,
-                                    hidden,
-                                    run,
-                                )?;
-                                Self::launch_moe_gemv(
-                                    &mut self.dev,
-                                    &self.kernels,
-                                    self.scratch.iq2_grid,
-                                    self.scratch.iq3_grid,
-                                    gate_weight,
-                                    gate_base,
-                                    slot_ptr,
-                                    self.scratch.y_q8_1,
-                                    self.scratch.moe_gate,
-                                    slot_stride_bytes,
-                                    hidden,
-                                    exp_inter,
-                                    run,
-                                    top_k,
-                                    false,
-                                )?;
-                                Self::launch_moe_gemv(
-                                    &mut self.dev,
-                                    &self.kernels,
-                                    self.scratch.iq2_grid,
-                                    self.scratch.iq3_grid,
-                                    up_weight,
-                                    up_base,
-                                    slot_ptr,
-                                    self.scratch.y_q8_1,
-                                    self.scratch.moe_up,
-                                    slot_stride_bytes,
-                                    hidden,
-                                    exp_inter,
-                                    run,
-                                    top_k,
-                                    false,
-                                )?;
-                                self.dev.launch(
-                                    self.kernels.swiglu_clamp,
-                                    [
-                                        ceil_div_u32(
-                                            to_u32(exp_inter * run_pairs)?,
-                                            ELEM_BLOCK_THREADS,
-                                        ),
-                                        1,
-                                        1,
-                                    ],
-                                    [ELEM_BLOCK_THREADS, 1, 1],
-                                    0,
-                                    &[
-                                        KernelArg::DevPtr(self.scratch.moe_gate),
-                                        KernelArg::DevPtr(self.scratch.moe_up),
-                                        KernelArg::DevPtr(self.scratch.moe_act),
-                                        KernelArg::U32(to_u32(exp_inter)?),
-                                        KernelArg::U32(to_u32(run_pairs)?),
-                                        KernelArg::F32(exp_limit),
-                                    ],
-                                    StreamHandle::DEFAULT,
-                                )?;
-                                Self::quantize_q8_1(
-                                    &mut self.dev,
-                                    &self.kernels,
-                                    self.scratch.moe_act,
-                                    self.scratch.y_q8_1,
-                                    exp_inter,
-                                    run_pairs,
-                                )?;
+                                // On `from_col == 0`, `y_q8_1` still holds quantized `normed_cols[0..k]`.
+                                if from_col > 0 {
+                                    let run_x = self
+                                        .scratch
+                                        .normed_cols
+                                        .slice(from_col * hidden * 4, run * hidden * 4)?;
+                                    Self::quantize_q8_1(
+                                        &mut self.dev,
+                                        &self.kernels,
+                                        run_x,
+                                        self.scratch.y_q8_1,
+                                        hidden,
+                                        run,
+                                    )?;
+                                }
                                 let run_out = self
                                     .scratch
                                     .moe_expert_outs
                                     .slice(from_col * top_k * hidden * 4, run_pairs * hidden * 4)?;
-                                Self::launch_moe_gemv(
-                                    &mut self.dev,
-                                    &self.kernels,
-                                    self.scratch.iq2_grid,
-                                    self.scratch.iq3_grid,
-                                    down_weight,
-                                    down_base,
-                                    slot_ptr,
-                                    self.scratch.y_q8_1,
-                                    run_out,
-                                    slot_stride_bytes,
-                                    exp_inter,
-                                    hidden,
-                                    run,
-                                    top_k,
-                                    true,
-                                )?;
+
+                                if policy.use_int8_tile(k) {
+                                    let max_slot = self.scratch.host_slots_stage[..run_pairs]
+                                        .iter()
+                                        .copied()
+                                        .max()
+                                        .unwrap_or(0)
+                                        as usize;
+                                    let n_bucket_slots = max_slot + 1;
+                                    let buckets = if n_bucket_slots <= MOE_BUCKET_GPU_MAX_EXPERTS {
+                                        u32_slice_to_le_bytes(
+                                            &self.scratch.host_slots_stage[..run_pairs],
+                                            &mut self.scratch.host_stage,
+                                        );
+                                        let slot_ptr = self
+                                            .scratch
+                                            .bank_slot_indices
+                                            .slice(0, run_pairs * 4)?;
+                                        self.dev.copy_host_to_device(
+                                            slot_ptr,
+                                            &self.scratch.host_stage,
+                                        )?;
+                                        Self::launch_moe_build_tile_buckets(
+                                            &mut self.dev,
+                                            &self.kernels,
+                                            slot_ptr,
+                                            self.scratch.moe_tile_meta,
+                                            run_pairs,
+                                            n_bucket_slots,
+                                        )?
+                                    } else {
+                                        let total_tiles = pack_host_moe_tile_buckets(
+                                            &self.scratch.host_slots_stage[..run_pairs],
+                                            &mut self.scratch.host_stage,
+                                        );
+                                        let upload_bytes = self.scratch.host_stage.len();
+                                        self.dev.copy_host_to_device(
+                                            self.scratch.moe_tile_meta.slice(0, upload_bytes)?,
+                                            &self.scratch.host_stage,
+                                        )?;
+                                        Self::slice_moe_tile_buckets(
+                                            self.scratch.moe_tile_meta,
+                                            run_pairs,
+                                            total_tiles,
+                                        )?
+                                    };
+                                    Self::launch_moe_int8_tile(
+                                        &mut self.dev,
+                                        &self.kernels,
+                                        self.scratch.iq2_grid,
+                                        self.scratch.iq3_grid,
+                                        gate_weight,
+                                        gate_base,
+                                        self.scratch.y_q8_1,
+                                        buckets,
+                                        self.scratch.moe_gate,
+                                        slot_stride_bytes,
+                                        hidden,
+                                        exp_inter,
+                                        top_k,
+                                        false,
+                                    )?;
+                                    Self::launch_moe_int8_tile(
+                                        &mut self.dev,
+                                        &self.kernels,
+                                        self.scratch.iq2_grid,
+                                        self.scratch.iq3_grid,
+                                        up_weight,
+                                        up_base,
+                                        self.scratch.y_q8_1,
+                                        buckets,
+                                        self.scratch.moe_up,
+                                        slot_stride_bytes,
+                                        hidden,
+                                        exp_inter,
+                                        top_k,
+                                        false,
+                                    )?;
+                                    Self::launch_swiglu_clamp_q8_1(
+                                        &mut self.dev,
+                                        &self.kernels,
+                                        self.scratch.moe_gate,
+                                        self.scratch.moe_up,
+                                        self.scratch.y_q8_1,
+                                        exp_inter,
+                                        run_pairs,
+                                        exp_limit,
+                                    )?;
+                                    Self::launch_moe_int8_tile(
+                                        &mut self.dev,
+                                        &self.kernels,
+                                        self.scratch.iq2_grid,
+                                        self.scratch.iq3_grid,
+                                        down_weight,
+                                        down_base,
+                                        self.scratch.y_q8_1,
+                                        buckets,
+                                        run_out,
+                                        slot_stride_bytes,
+                                        exp_inter,
+                                        hidden,
+                                        top_k,
+                                        true,
+                                    )?;
+                                } else {
+                                    u32_slice_to_le_bytes(
+                                        &self.scratch.host_slots_stage[..run_pairs],
+                                        &mut self.scratch.host_stage,
+                                    );
+                                    let slot_ptr =
+                                        self.scratch.bank_slot_indices.slice(0, run_pairs * 4)?;
+                                    self.dev
+                                        .copy_host_to_device(slot_ptr, &self.scratch.host_stage)?;
+                                    if gate_weight == up_weight {
+                                        Self::launch_moe_gemv_gate_up(
+                                            &mut self.dev,
+                                            &self.kernels,
+                                            self.scratch.iq2_grid,
+                                            self.scratch.iq3_grid,
+                                            gate_weight,
+                                            gate_base,
+                                            up_base,
+                                            slot_ptr,
+                                            self.scratch.y_q8_1,
+                                            self.scratch.moe_gate,
+                                            self.scratch.moe_up,
+                                            slot_stride_bytes,
+                                            slot_stride_bytes,
+                                            hidden,
+                                            exp_inter,
+                                            run,
+                                            top_k,
+                                        )?;
+                                    } else {
+                                        Self::launch_moe_gemv(
+                                            &mut self.dev,
+                                            &self.kernels,
+                                            self.scratch.iq2_grid,
+                                            self.scratch.iq3_grid,
+                                            gate_weight,
+                                            gate_base,
+                                            slot_ptr,
+                                            self.scratch.y_q8_1,
+                                            self.scratch.moe_gate,
+                                            slot_stride_bytes,
+                                            hidden,
+                                            exp_inter,
+                                            run,
+                                            top_k,
+                                            false,
+                                        )?;
+                                        Self::launch_moe_gemv(
+                                            &mut self.dev,
+                                            &self.kernels,
+                                            self.scratch.iq2_grid,
+                                            self.scratch.iq3_grid,
+                                            up_weight,
+                                            up_base,
+                                            slot_ptr,
+                                            self.scratch.y_q8_1,
+                                            self.scratch.moe_up,
+                                            slot_stride_bytes,
+                                            hidden,
+                                            exp_inter,
+                                            run,
+                                            top_k,
+                                            false,
+                                        )?;
+                                    }
+                                    Self::launch_swiglu_clamp_q8_1(
+                                        &mut self.dev,
+                                        &self.kernels,
+                                        self.scratch.moe_gate,
+                                        self.scratch.moe_up,
+                                        self.scratch.y_q8_1,
+                                        exp_inter,
+                                        run_pairs,
+                                        exp_limit,
+                                    )?;
+                                    Self::launch_moe_gemv(
+                                        &mut self.dev,
+                                        &self.kernels,
+                                        self.scratch.iq2_grid,
+                                        self.scratch.iq3_grid,
+                                        down_weight,
+                                        down_base,
+                                        slot_ptr,
+                                        self.scratch.y_q8_1,
+                                        run_out,
+                                        slot_stride_bytes,
+                                        exp_inter,
+                                        hidden,
+                                        run,
+                                        top_k,
+                                        true,
+                                    )?;
+                                }
                                 from_col += run;
                             }
                         }
                     }
 
                     // Finish shared expert activation + down projection.
-                    self.dev.launch(
-                        self.kernels.swiglu_clamp,
-                        [
-                            ceil_div_u32(to_u32(sh_inter * k)?, ELEM_BLOCK_THREADS),
-                            1,
-                            1,
-                        ],
-                        [ELEM_BLOCK_THREADS, 1, 1],
-                        0,
-                        &[
-                            KernelArg::DevPtr(self.scratch.shared_gate),
-                            KernelArg::DevPtr(self.scratch.shared_up),
-                            KernelArg::DevPtr(self.scratch.shared_act),
-                            KernelArg::U32(to_u32(sh_inter)?),
-                            KernelArg::U32(to_u32(k)?),
-                            KernelArg::F32(shared.limit),
-                        ],
-                        StreamHandle::DEFAULT,
-                    )?;
-                    Self::quantize_q8_1(
+                    Self::launch_swiglu_clamp_q8_1(
                         &mut self.dev,
                         &self.kernels,
-                        self.scratch.shared_act,
+                        self.scratch.shared_gate,
+                        self.scratch.shared_up,
                         self.scratch.y_q8_1,
                         sh_inter,
                         k,
+                        shared.limit,
                     )?;
                     Self::launch_dense_matmul(
                         &mut self.dev,
@@ -2664,7 +3415,7 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
             }
         }
 
-        // 3. Trunk exit: hc_mean + output_norm
+        // 3. Trunk exit: hc_mean + output_norm (+ optional on-device lm_head projection)
         self.dev.launch(
             self.kernels.hc_mean,
             [ceil_div_u32(to_u32(k * hidden)?, ELEM_BLOCK_THREADS), 1, 1],
@@ -2672,41 +3423,148 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
             0,
             &[
                 KernelArg::DevPtr(streams_cur),
-                KernelArg::DevPtr(self.scratch.d_hc_mean),
+                KernelArg::DevPtr(d_hc_mean),
                 KernelArg::U32(to_u32(hidden)?),
                 KernelArg::U32(to_u32(k)?),
             ],
             StreamHandle::DEFAULT,
         )?;
-        self.dev.launch(
-            self.kernels.rms_norm_weighted,
-            [ceil_div_u32(to_u32(k)?, WARPS_PER_BLOCK), 1, 1],
-            [32, WARPS_PER_BLOCK, 1],
-            0,
-            &[
-                KernelArg::DevPtr(self.scratch.d_hc_mean),
-                KernelArg::DevPtr(self.weights.output_norm.ptr),
-                KernelArg::DevPtr(self.scratch.d_trunk_out),
-                KernelArg::U32(to_u32(hidden)?),
-                KernelArg::U32(to_u32(k)?),
-                KernelArg::F32(rms_eps),
-            ],
-            StreamHandle::DEFAULT,
-        )?;
+        match &lm_head {
+            InPassLmHead::None => {
+                self.dev.launch(
+                    self.kernels.rms_norm_weighted,
+                    [ceil_div_u32(to_u32(k)?, WARPS_PER_BLOCK), 1, 1],
+                    [32, WARPS_PER_BLOCK, 1],
+                    0,
+                    &[
+                        KernelArg::DevPtr(d_hc_mean),
+                        KernelArg::DevPtr(self.weights.output_norm.ptr),
+                        KernelArg::DevPtr(d_trunk_out),
+                        KernelArg::U32(to_u32(hidden)?),
+                        KernelArg::U32(to_u32(k)?),
+                        KernelArg::F32(rms_eps),
+                    ],
+                    StreamHandle::DEFAULT,
+                )?;
+            }
+            InPassLmHead::LastColumn { .. } => {
+                self.dev.launch(
+                    self.kernels.rms_norm_q8_1,
+                    [to_u32(k)?, 1, 1],
+                    [32, 8, 1],
+                    0,
+                    &[
+                        KernelArg::DevPtr(d_hc_mean),
+                        KernelArg::DevPtr(self.weights.output_norm.ptr),
+                        KernelArg::DevPtr(d_trunk_out),
+                        KernelArg::DevPtr(self.scratch.y_q8_1),
+                        KernelArg::U32(to_u32(hidden)?),
+                        KernelArg::U32(to_u32(k)?),
+                        KernelArg::F32(rms_eps),
+                        KernelArg::U32(1),
+                        KernelArg::U32(1),
+                    ],
+                    StreamHandle::DEFAULT,
+                )?;
+                let y_row_bytes = q8_1_row_bytes(hidden)?;
+                let last_y = self
+                    .scratch
+                    .y_q8_1
+                    .slice((k - 1) * y_row_bytes, y_row_bytes)?;
+                let d_logits = self
+                    .scratch
+                    .d_step_out
+                    .slice(status_bytes + 2 * out_bytes, logits_bytes)?;
+                Self::launch_dense_matmul(
+                    &mut self.dev,
+                    &self.kernels,
+                    self.scratch.iq2_grid,
+                    self.scratch.iq3_grid,
+                    self.weights.lm_head,
+                    last_y,
+                    d_logits,
+                    1,
+                    Glm5GpuPrefillPolicy::IeeeLane32Only,
+                )?;
+            }
+            InPassLmHead::AllColumns { .. } => {
+                self.dev.launch(
+                    self.kernels.rms_norm_q8_1,
+                    [to_u32(k)?, 1, 1],
+                    [32, 8, 1],
+                    0,
+                    &[
+                        KernelArg::DevPtr(d_hc_mean),
+                        KernelArg::DevPtr(self.weights.output_norm.ptr),
+                        KernelArg::DevPtr(d_trunk_out),
+                        KernelArg::DevPtr(self.scratch.y_q8_1),
+                        KernelArg::U32(to_u32(hidden)?),
+                        KernelArg::U32(to_u32(k)?),
+                        KernelArg::F32(rms_eps),
+                        KernelArg::U32(1),
+                        KernelArg::U32(1),
+                    ],
+                    StreamHandle::DEFAULT,
+                )?;
+                let d_logits = self
+                    .scratch
+                    .d_step_out
+                    .slice(status_bytes + 2 * out_bytes, logits_bytes)?;
+                Self::launch_dense_matmul(
+                    &mut self.dev,
+                    &self.kernels,
+                    self.scratch.iq2_grid,
+                    self.scratch.iq3_grid,
+                    self.weights.lm_head,
+                    self.scratch.y_q8_1,
+                    d_logits,
+                    k,
+                    policy,
+                )?;
+            }
+        }
 
-        let out_bytes = k * hidden * 4;
-        self.scratch.host_stage.resize(out_bytes, 0);
+        // Single packed D2H readback for DSA status + trunk_out + hc_mean (+ optional logits).
+        let total_out_bytes = status_bytes + 2 * out_bytes + logits_bytes;
+        self.scratch.host_stage.resize(total_out_bytes, 0);
         self.dev.copy_device_to_host(
-            self.scratch.d_trunk_out.slice(0, out_bytes)?,
+            self.scratch.d_step_out.slice(0, total_out_bytes)?,
             &mut self.scratch.host_stage,
         )?;
-        le_bytes_to_f32_slice(&self.scratch.host_stage, trunk_out)?;
 
-        self.dev.copy_device_to_host(
-            self.scratch.d_hc_mean.slice(0, out_bytes)?,
-            &mut self.scratch.host_stage,
+        // Check deferred DSA status codes before committing any outputs.
+        le_bytes_to_u32_slice(
+            &self.scratch.host_stage[..status_raw_bytes],
+            &mut self.scratch.host_u32_stage[..status_words],
         )?;
-        le_bytes_to_f32_slice(&self.scratch.host_stage, hc_means_out)?;
+        if self.scratch.host_u32_stage[..k].iter().any(|&e| e != 0) {
+            return Err(Glm5RunnerError::Backend(Box::new(
+                BackendError::InvalidCapability("DSA indexer detected non-finite pool score"),
+            )));
+        }
+        for (dst, &tied) in indexer_ties_out
+            .iter_mut()
+            .zip(self.scratch.host_u32_stage[k..2 * k].iter())
+        {
+            *dst = dst.saturating_add(u64::from(tied));
+        }
+        le_bytes_to_f32_slice(
+            &self.scratch.host_stage[status_bytes..status_bytes + out_bytes],
+            trunk_out,
+        )?;
+        le_bytes_to_f32_slice(
+            &self.scratch.host_stage[status_bytes + out_bytes..status_bytes + 2 * out_bytes],
+            hc_means_out,
+        )?;
+        match lm_head {
+            InPassLmHead::None => {}
+            InPassLmHead::LastColumn { logits_out } | InPassLmHead::AllColumns { logits_out } => {
+                le_bytes_to_f32_slice(
+                    &self.scratch.host_stage[status_bytes + 2 * out_bytes..total_out_bytes],
+                    logits_out,
+                )?;
+            }
+        }
         Ok(())
     }
 }
@@ -2731,12 +3589,19 @@ impl<B: GpuDeviceBackend> Glm5GpuTrunk for Glm5GpuExecutor<B> {
         embeddings: &[f32],
         trunk_out: &mut [f32],
         last_hc_mean: &mut [f32],
+        mut last_logits_out: Option<&mut [f32]>,
         mut stage_out: Option<&mut Vec<(StageId, u64)>>,
     ) -> Result<(u64, u64), Glm5RunnerError> {
         let hidden = self.config.hidden();
+        let vocab = self.config.vocab_size();
         if !embeddings.len().is_multiple_of(hidden)
             || trunk_out.len() != embeddings.len()
             || last_hc_mean.len() != hidden
+        {
+            return Err(Glm5RunnerError::InvalidSnapshot);
+        }
+        if let Some(logits) = last_logits_out.as_deref()
+            && logits.len() != vocab
         {
             return Err(Glm5RunnerError::InvalidSnapshot);
         }
@@ -2768,6 +3633,7 @@ impl<B: GpuDeviceBackend> Glm5GpuTrunk for Glm5GpuExecutor<B> {
 
         while off < n_cols {
             let chunk = (n_cols - off).min(max_chunk);
+            let is_last_chunk = off + chunk == n_cols;
             let mut slot_ids_buf = core::mem::take(&mut self.scratch.prefill_slot_ids_host);
             let mut positions_buf = core::mem::take(&mut self.scratch.prefill_positions_host);
             let mut hc_means_buf = core::mem::take(&mut self.scratch.prefill_hc_means_host);
@@ -2780,6 +3646,14 @@ impl<B: GpuDeviceBackend> Glm5GpuTrunk for Glm5GpuExecutor<B> {
                 *p = (start_pos + off + i) as u32;
             }
             chunk_ties_buf[..chunk].fill(0);
+            let lm_head = if is_last_chunk {
+                match last_logits_out.take() {
+                    Some(logits_out) => InPassLmHead::LastColumn { logits_out },
+                    None => InPassLmHead::None,
+                }
+            } else {
+                InPassLmHead::None
+            };
             let run_res = self.run_trunk_chunk(
                 &slot_ids_buf[..chunk],
                 &positions_buf[..chunk],
@@ -2788,13 +3662,14 @@ impl<B: GpuDeviceBackend> Glm5GpuTrunk for Glm5GpuExecutor<B> {
                 &mut trunk_out[off * hidden..(off + chunk) * hidden],
                 &mut hc_means_buf[..chunk * hidden],
                 &mut chunk_ties_buf[..chunk],
+                lm_head,
                 stage_out.as_deref_mut(),
             );
             if run_res.is_ok() {
                 for &t in &chunk_ties_buf[..chunk] {
                     total_idx_ties = total_idx_ties.saturating_add(t);
                 }
-                if off + chunk == n_cols {
+                if is_last_chunk {
                     last_hc_mean
                         .copy_from_slice(&hc_means_buf[(chunk - 1) * hidden..chunk * hidden]);
                 }
@@ -2864,41 +3739,13 @@ impl<B: GpuDeviceBackend> Glm5GpuTrunk for Glm5GpuExecutor<B> {
             trunk_outs,
             hc_means,
             &mut idx_ties[..k],
+            InPassLmHead::AllColumns { logits_out },
             stage_out,
         )?;
         for col in 0..k {
             ties_out[col] = (0, idx_ties[col]);
         }
-
-        // Project `lm_head` directly from on-device `d_trunk_out` across all `k` columns.
-        let hidden = self.config.hidden();
-        let vocab = self.config.vocab_size();
-        Self::quantize_q8_1(
-            &mut self.dev,
-            &self.kernels,
-            self.scratch.d_trunk_out,
-            self.scratch.y_q8_1,
-            hidden,
-            k,
-        )?;
-        Self::launch_dense_matmul(
-            &mut self.dev,
-            &self.kernels,
-            self.scratch.iq2_grid,
-            self.scratch.iq3_grid,
-            self.weights.lm_head,
-            self.scratch.y_q8_1,
-            self.scratch.d_logits,
-            k,
-            self.policy,
-        )?;
-        let logit_bytes = k * vocab * 4;
-        self.scratch.host_stage.resize(logit_bytes, 0);
-        self.dev.copy_device_to_host(
-            self.scratch.d_logits.slice(0, logit_bytes)?,
-            &mut self.scratch.host_stage,
-        )?;
-        le_bytes_to_f32_slice(&self.scratch.host_stage, logits_out)
+        Ok(())
     }
 
     fn project_lm_head_gpu(
@@ -2912,14 +3759,14 @@ impl<B: GpuDeviceBackend> Glm5GpuTrunk for Glm5GpuExecutor<B> {
             return Err(Glm5RunnerError::InvalidSnapshot);
         }
         f32_slice_to_le_bytes(hidden_vec, &mut self.scratch.host_stage);
-        self.dev.copy_host_to_device(
-            self.scratch.d_trunk_out.slice(0, hidden * 4)?,
-            &self.scratch.host_stage,
-        )?;
+        let d_hidden = self.scratch.d_step_in.slice(0, hidden * 4)?;
+        let d_logits = self.scratch.d_step_out.slice(0, vocab * 4)?;
+        self.dev
+            .copy_host_to_device(d_hidden, &self.scratch.host_stage)?;
         Self::quantize_q8_1(
             &mut self.dev,
             &self.kernels,
-            self.scratch.d_trunk_out,
+            d_hidden,
             self.scratch.y_q8_1,
             hidden,
             1,
@@ -2931,16 +3778,14 @@ impl<B: GpuDeviceBackend> Glm5GpuTrunk for Glm5GpuExecutor<B> {
             self.scratch.iq3_grid,
             self.weights.lm_head,
             self.scratch.y_q8_1,
-            self.scratch.d_logits,
+            d_logits,
             1,
             Glm5GpuPrefillPolicy::IeeeLane32Only,
         )?;
         let logit_bytes = vocab * 4;
         self.scratch.host_stage.resize(logit_bytes, 0);
-        self.dev.copy_device_to_host(
-            self.scratch.d_logits.slice(0, logit_bytes)?,
-            &mut self.scratch.host_stage,
-        )?;
+        self.dev
+            .copy_device_to_host(d_logits, &mut self.scratch.host_stage)?;
         le_bytes_to_f32_slice(&self.scratch.host_stage, logits_out)
     }
 
@@ -3291,8 +4136,15 @@ mod tests {
         modules: Vec<String>,
         fns: Vec<String>,
         sync_count: AtomicU64,
+        h2d_count: AtomicU64,
+        d2h_count: AtomicU64,
         int8_tile_launches: u64,
         mmvq_launches: u64,
+        multi_gemv_launches: u64,
+        moe_gemv_gate_up_launches: u64,
+        head_gemv_launches: u64,
+        head_int8_tile_launches: u64,
+        moe_int8_tile_launches: u64,
         fail_after_allocs: Option<usize>,
     }
 
@@ -3317,10 +4169,22 @@ mod tests {
                 modules: Vec::new(),
                 fns: Vec::new(),
                 sync_count: AtomicU64::new(0),
+                h2d_count: AtomicU64::new(0),
+                d2h_count: AtomicU64::new(0),
                 int8_tile_launches: 0,
                 mmvq_launches: 0,
+                multi_gemv_launches: 0,
+                moe_gemv_gate_up_launches: 0,
+                head_gemv_launches: 0,
+                head_int8_tile_launches: 0,
+                moe_int8_tile_launches: 0,
                 fail_after_allocs: None,
             })
+        }
+
+        fn reset_transfer_counters(&self) {
+            self.h2d_count.store(0, Ordering::Relaxed);
+            self.d2h_count.store(0, Ordering::Relaxed);
         }
 
         fn register_shared_bank(
@@ -3545,6 +4409,7 @@ mod tests {
                     len: src.len(),
                 });
             }
+            self.h2d_count.fetch_add(1, Ordering::Relaxed);
             self.write_bytes(dst, src)
         }
 
@@ -3557,6 +4422,7 @@ mod tests {
                     len: dst.len(),
                 });
             }
+            self.d2h_count.fetch_add(1, Ordering::Relaxed);
             dst.copy_from_slice(&bytes);
             Ok(())
         }
@@ -3639,6 +4505,56 @@ mod tests {
                 return self.write_bytes(y_ptr, &y);
             }
 
+            if let Some(w) = parse_qtype_suffix(&name, "fwe_glm_multi_gemv_", "_k_col") {
+                self.mmvq_launches += 1;
+                self.multi_gemv_launches += 1;
+                let has_grid = matches!(w, IeeeDotWeight::Iq2Xs | IeeeDotWeight::Iq3Xxs);
+                let off = usize::from(has_grid);
+                let mut w_ptrs = [DevicePtr::new(0x1000, 4)?; MULTI_GEMV_MAX_MATS];
+                let mut o_ptrs = [DevicePtr::new(0x1000, 4)?; MULTI_GEMV_MAX_MATS];
+                let mut ends = [0usize; MULTI_GEMV_MAX_MATS];
+                for m in 0..MULTI_GEMV_MAX_MATS {
+                    w_ptrs[m] = arg_ptr(args, 3 * m)?;
+                    o_ptrs[m] = arg_ptr(args, 3 * m + 1)?;
+                    if o_ptrs[m].is_read_only() {
+                        return Err(BackendError::InvalidCapability(
+                            "multi_gemv output slot must be writable",
+                        ));
+                    }
+                    ends[m] = arg_u32(args, 3 * m + 2)? as usize;
+                }
+                let y_ptr = arg_ptr(args, 18 + off)?;
+                let n_mats = arg_u32(args, 19 + off)? as usize;
+                let in_dim = arg_u32(args, 20 + off)? as usize;
+                let k = arg_u32(args, 21 + off)? as usize;
+                let row_w = w
+                    .quant_type()
+                    .row_bytes(in_dim)
+                    .map_err(|_| BackendError::InvalidCapability("row_bytes"))?;
+                let row_y = q8_1_row_bytes(in_dim)
+                    .map_err(|_| BackendError::InvalidCapability("q8_1_row_bytes"))?;
+                let yb = self.read_bytes(y_ptr.slice(0, k * row_y)?)?;
+                let mut prev_end = 0usize;
+                for m in 0..n_mats {
+                    let out_dim = ends[m]
+                        .checked_sub(prev_end)
+                        .ok_or(BackendError::InvalidCapability("multi_gemv ends"))?;
+                    prev_end = ends[m];
+                    let wb = self.read_bytes(w_ptrs[m].slice(0, out_dim * row_w)?)?;
+                    let mut out = vec![0.0_f32; k * out_dim];
+                    for c in 0..k {
+                        let y_row = &yb[c * row_y..(c + 1) * row_y];
+                        for r in 0..out_dim {
+                            out[c * out_dim + r] =
+                                vec_dot_ieee_lane32(w, &wb[r * row_w..(r + 1) * row_w], y_row)
+                                    .map_err(|_| BackendError::InvalidCapability("vec_dot"))?;
+                        }
+                    }
+                    self.write_f32(o_ptrs[m], &out)?;
+                }
+                return Ok(());
+            }
+
             if let Some(w) = parse_qtype_suffix(&name, "fwe_glm_gemv_", "_k_col") {
                 self.mmvq_launches += 1;
                 let has_grid = matches!(w, IeeeDotWeight::Iq2Xs | IeeeDotWeight::Iq3Xxs);
@@ -3693,6 +4609,221 @@ mod tests {
                 return self.write_f32(out_ptr, &out);
             }
 
+            if let Some(w) = parse_qtype_suffix(&name, "fwe_glm_moe_gemv_gate_up_", "") {
+                self.mmvq_launches += 1;
+                self.moe_gemv_gate_up_launches += 1;
+                let has_grid = matches!(w, IeeeDotWeight::Iq2Xs | IeeeDotWeight::Iq3Xxs);
+                let off = usize::from(has_grid);
+                let g_ptr = arg_ptr(args, 0)?;
+                let u_ptr = arg_ptr(args, 1)?;
+                let slots_ptr = arg_ptr(args, 2 + off)?;
+                let y_ptr = arg_ptr(args, 3 + off)?;
+                let g_out_ptr = arg_ptr(args, 4 + off)?;
+                let u_out_ptr = arg_ptr(args, 5 + off)?;
+                let g_stride = arg_u64(args, 6 + off)? as usize;
+                let u_stride = arg_u64(args, 7 + off)? as usize;
+                let in_dim = arg_u32(args, 8 + off)? as usize;
+                let out_dim = arg_u32(args, 9 + off)? as usize;
+                let n_cols = arg_u32(args, 10 + off)? as usize;
+                let top_k = arg_u32(args, 11 + off)? as usize;
+                let slots = self.read_u32(slots_ptr, n_cols * top_k)?;
+                let max_slot = slots.iter().copied().max().unwrap_or(0) as usize;
+                let n_slots = max_slot + 1;
+                let row_w = w
+                    .quant_type()
+                    .row_bytes(in_dim)
+                    .map_err(|_| BackendError::InvalidCapability("row_bytes"))?;
+                let mat_bytes = out_dim * row_w;
+                let row_y = q8_1_row_bytes(in_dim)
+                    .map_err(|_| BackendError::InvalidCapability("q8_1_row_bytes"))?;
+                let yb = self.read_bytes(y_ptr.slice(0, n_cols * row_y)?)?;
+
+                let mut gb = self.read_bytes(g_ptr.slice(0, max_slot * g_stride + mat_bytes)?)?;
+                if gb.len() < n_slots * g_stride {
+                    gb.resize(n_slots * g_stride, 0);
+                }
+                let g_layout =
+                    MoeWeightLayout::bank_slots(w, in_dim, out_dim, g_stride, 0, n_slots)
+                        .map_err(|_| BackendError::InvalidCapability("MoeWeightLayout"))?;
+                let mut g_out = vec![0.0_f32; n_cols * top_k * out_dim];
+                moe_gemv_q8_1_ieee_lane32(
+                    g_layout,
+                    &gb,
+                    &slots,
+                    &yb,
+                    n_cols,
+                    top_k,
+                    MoeActivationMode::SharedPerColumn,
+                    &mut g_out,
+                )
+                .map_err(|_| BackendError::InvalidCapability("moe_gemv_gate"))?;
+                self.write_f32(g_out_ptr, &g_out)?;
+
+                let mut ub = self.read_bytes(u_ptr.slice(0, max_slot * u_stride + mat_bytes)?)?;
+                if ub.len() < n_slots * u_stride {
+                    ub.resize(n_slots * u_stride, 0);
+                }
+                let u_layout =
+                    MoeWeightLayout::bank_slots(w, in_dim, out_dim, u_stride, 0, n_slots)
+                        .map_err(|_| BackendError::InvalidCapability("MoeWeightLayout"))?;
+                let mut u_out = vec![0.0_f32; n_cols * top_k * out_dim];
+                moe_gemv_q8_1_ieee_lane32(
+                    u_layout,
+                    &ub,
+                    &slots,
+                    &yb,
+                    n_cols,
+                    top_k,
+                    MoeActivationMode::SharedPerColumn,
+                    &mut u_out,
+                )
+                .map_err(|_| BackendError::InvalidCapability("moe_gemv_up"))?;
+                return self.write_f32(u_out_ptr, &u_out);
+            }
+
+            if let Some(w) = parse_qtype_suffix(&name, "fwe_glm_head_gemv_", "") {
+                self.mmvq_launches += 1;
+                self.head_gemv_launches += 1;
+                let has_grid = matches!(w, IeeeDotWeight::Iq2Xs | IeeeDotWeight::Iq3Xxs);
+                let off = usize::from(has_grid);
+                let w_ptr = arg_ptr(args, 0)?;
+                let y_ptr = arg_ptr(args, 1 + off)?;
+                let out_ptr = arg_ptr(args, 2 + off)?;
+                let stride = arg_u64(args, 3 + off)? as usize;
+                let in_dim = arg_u32(args, 4 + off)? as usize;
+                let out_dim = arg_u32(args, 5 + off)? as usize;
+                let n_cols = arg_u32(args, 6 + off)? as usize;
+                let n_heads = arg_u32(args, 7 + off)? as usize;
+                let row_w = w
+                    .quant_type()
+                    .row_bytes(in_dim)
+                    .map_err(|_| BackendError::InvalidCapability("row_bytes"))?;
+                let mat_bytes = out_dim * row_w;
+                let row_y = q8_1_row_bytes(in_dim)
+                    .map_err(|_| BackendError::InvalidCapability("q8_1_row_bytes"))?;
+                let yb = self.read_bytes(y_ptr.slice(0, n_cols * n_heads * row_y)?)?;
+                let mut out = vec![0.0_f32; n_cols * n_heads * out_dim];
+                for h in 0..n_heads {
+                    let wb = self.read_bytes(w_ptr.slice(h * stride, mat_bytes)?)?;
+                    for c in 0..n_cols {
+                        let pair = c * n_heads + h;
+                        let y_row = &yb[pair * row_y..(pair + 1) * row_y];
+                        for r in 0..out_dim {
+                            out[pair * out_dim + r] =
+                                vec_dot_ieee_lane32(w, &wb[r * row_w..(r + 1) * row_w], y_row)
+                                    .map_err(|_| BackendError::InvalidCapability("head_gemv"))?;
+                        }
+                    }
+                }
+                return self.write_f32(out_ptr, &out);
+            }
+
+            if let Some(w) = parse_qtype_suffix(&name, "fwe_glm_head_int8_tile_", "") {
+                self.int8_tile_launches += 1;
+                self.head_int8_tile_launches += 1;
+                let has_grid = matches!(w, IeeeDotWeight::Iq2Xs | IeeeDotWeight::Iq3Xxs);
+                let off = usize::from(has_grid);
+                let w_ptr = arg_ptr(args, 0)?;
+                let y_ptr = arg_ptr(args, 1 + off)?;
+                let out_ptr = arg_ptr(args, 2 + off)?;
+                let stride = arg_u64(args, 3 + off)? as usize;
+                let in_dim = arg_u32(args, 4 + off)? as usize;
+                let out_dim = arg_u32(args, 5 + off)? as usize;
+                let n_cols = arg_u32(args, 6 + off)? as usize;
+                let n_heads = arg_u32(args, 7 + off)? as usize;
+                let row_w = w
+                    .quant_type()
+                    .row_bytes(in_dim)
+                    .map_err(|_| BackendError::InvalidCapability("row_bytes"))?;
+                let mat_bytes = out_dim * row_w;
+                let row_y = q8_1_row_bytes(in_dim)
+                    .map_err(|_| BackendError::InvalidCapability("q8_1_row_bytes"))?;
+                let yb = self.read_bytes(y_ptr.slice(0, n_cols * n_heads * row_y)?)?;
+                let mut out = vec![0.0_f32; n_cols * n_heads * out_dim];
+                for h in 0..n_heads {
+                    let wb = self.read_bytes(w_ptr.slice(h * stride, mat_bytes)?)?;
+                    for c in 0..n_cols {
+                        let pair = c * n_heads + h;
+                        mat_mul_q8_1_ieee_int8_tile(
+                            w,
+                            &wb,
+                            &yb[pair * row_y..(pair + 1) * row_y],
+                            in_dim,
+                            out_dim,
+                            1,
+                            &mut out[pair * out_dim..(pair + 1) * out_dim],
+                        )
+                        .map_err(|_| BackendError::InvalidCapability("head_int8_tile"))?;
+                    }
+                }
+                return self.write_f32(out_ptr, &out);
+            }
+
+            if let Some(w) = parse_qtype_suffix(&name, "fwe_glm_moe_int8_tile_", "") {
+                self.int8_tile_launches += 1;
+                self.moe_int8_tile_launches += 1;
+                let has_grid = matches!(w, IeeeDotWeight::Iq2Xs | IeeeDotWeight::Iq3Xxs);
+                let off = usize::from(has_grid);
+                let w_ptr = arg_ptr(args, 0)?;
+                let y_ptr = arg_ptr(args, 1 + off)?;
+                let bp_ptr = arg_ptr(args, 2 + off)?;
+                let te_ptr = arg_ptr(args, 3 + off)?;
+                let ts_ptr = arg_ptr(args, 4 + off)?;
+                let tc_ptr = arg_ptr(args, 5 + off)?;
+                let tt_ptr = arg_ptr(args, 6 + off)?;
+                let out_ptr = arg_ptr(args, 7 + off)?;
+                let stride = arg_u64(args, 8 + off)? as usize;
+                let in_dim = arg_u32(args, 9 + off)? as usize;
+                let out_dim = arg_u32(args, 10 + off)? as usize;
+                let top_k = arg_u32(args, 11 + off)? as usize;
+                let act_per_slot = arg_u32(args, 12 + off)?;
+                let n_pairs = bp_ptr.byte_len() / 4;
+                let bucket_pairs = self.read_u32(bp_ptr, n_pairs)?;
+                let total_tiles = self.read_u32(tt_ptr, 1)?[0] as usize;
+                let tile_expert = self.read_u32(te_ptr, total_tiles)?;
+                let tile_start = self.read_u32(ts_ptr, total_tiles)?;
+                let tile_count = self.read_u32(tc_ptr, total_tiles)?;
+                let row_w = w
+                    .quant_type()
+                    .row_bytes(in_dim)
+                    .map_err(|_| BackendError::InvalidCapability("row_bytes"))?;
+                let mat_bytes = out_dim * row_w;
+                let row_y = q8_1_row_bytes(in_dim)
+                    .map_err(|_| BackendError::InvalidCapability("q8_1_row_bytes"))?;
+                let act_rows = if act_per_slot == 0 {
+                    n_pairs / top_k
+                } else {
+                    n_pairs
+                };
+                let yb = self.read_bytes(y_ptr.slice(0, act_rows * row_y)?)?;
+                let mut out = vec![0.0_f32; n_pairs * out_dim];
+                for t in 0..total_tiles {
+                    let exp = tile_expert[t] as usize;
+                    let start = tile_start[t] as usize;
+                    let count = tile_count[t] as usize;
+                    let wb = self.read_bytes(w_ptr.slice(exp * stride, mat_bytes)?)?;
+                    for j in 0..count {
+                        let pair = bucket_pairs[start + j] as usize;
+                        let act_row = if act_per_slot == 0 {
+                            pair / top_k
+                        } else {
+                            pair
+                        };
+                        mat_mul_q8_1_ieee_int8_tile(
+                            w,
+                            &wb,
+                            &yb[act_row * row_y..(act_row + 1) * row_y],
+                            in_dim,
+                            out_dim,
+                            1,
+                            &mut out[pair * out_dim..(pair + 1) * out_dim],
+                        )
+                        .map_err(|_| BackendError::InvalidCapability("moe_int8_tile"))?;
+                    }
+                }
+                return self.write_f32(out_ptr, &out);
+            }
+
             if let Some(w) = parse_qtype_suffix(&name, "fwe_glm_moe_gemv_", "") {
                 let has_grid = matches!(w, IeeeDotWeight::Iq2Xs | IeeeDotWeight::Iq3Xxs);
                 let off = usize::from(has_grid);
@@ -3741,6 +4872,322 @@ mod tests {
             }
 
             match name.as_str() {
+                "fwe_glm_rms_norm_q8_1" => {
+                    let x_ptr = arg_ptr(args, 0)?;
+                    let w_ptr = arg_ptr(args, 1)?;
+                    let normed_ptr = arg_ptr(args, 2)?;
+                    let y_ptr = arg_ptr(args, 3)?;
+                    let n = arg_u32(args, 4)? as usize;
+                    let n_rows = arg_u32(args, 5)? as usize;
+                    let eps = arg_f32(args, 6)?;
+                    let has_weight = arg_u32(args, 7)? != 0;
+                    let write_normed = arg_u32(args, 8)? != 0;
+                    if normed_ptr.is_read_only() {
+                        return Err(BackendError::InvalidCapability(
+                            "rms_norm_q8_1 normed_out must be writable even when write_normed == 0",
+                        ));
+                    }
+                    let x = self.read_f32(x_ptr, n_rows * n)?;
+                    let w = if has_weight {
+                        self.read_f32(w_ptr, n)?
+                    } else {
+                        Vec::new()
+                    };
+                    let mut normed = vec![0.0_f32; n_rows * n];
+                    let row_b = q8_1_row_bytes(n)
+                        .map_err(|_| BackendError::InvalidCapability("q8_1_row_bytes"))?;
+                    let mut y = vec![0_u8; n_rows * row_b];
+                    for r in 0..n_rows {
+                        if has_weight {
+                            ieee_rms_norm_weighted(
+                                &x[r * n..(r + 1) * n],
+                                &w,
+                                eps,
+                                &mut normed[r * n..(r + 1) * n],
+                            )
+                            .map_err(|_| BackendError::InvalidCapability("rms_norm_w"))?;
+                        } else {
+                            ieee_rms_norm_unweighted(
+                                &x[r * n..(r + 1) * n],
+                                eps,
+                                &mut normed[r * n..(r + 1) * n],
+                            )
+                            .map_err(|_| BackendError::InvalidCapability("rms_norm"))?;
+                        }
+                        quantize_q8_1_row(
+                            &normed[r * n..(r + 1) * n],
+                            &mut y[r * row_b..(r + 1) * row_b],
+                        )
+                        .map_err(|_| BackendError::InvalidCapability("quantize_q8_1_row"))?;
+                    }
+                    if write_normed {
+                        self.write_f32(normed_ptr, &normed)?;
+                    }
+                    self.write_bytes(y_ptr, &y)
+                }
+                "fwe_glm_hc_pre_norm_q8_1" => {
+                    let s_ptr = arg_ptr(args, 0)?;
+                    let m_ptr = arg_ptr(args, 1)?;
+                    let sc_ptr = arg_ptr(args, 2)?;
+                    let b_ptr = arg_ptr(args, 3)?;
+                    let nw_ptr = arg_ptr(args, 4)?;
+                    let post_ptr = arg_ptr(args, 5)?;
+                    let comb_ptr = arg_ptr(args, 6)?;
+                    let normed_ptr = arg_ptr(args, 7)?;
+                    let y_ptr = arg_ptr(args, 8)?;
+                    let hidden = arg_u32(args, 9)? as usize;
+                    let cols = arg_u32(args, 10)? as usize;
+                    let hc_eps = arg_f32(args, 11)?;
+                    let iters = arg_u32(args, 12)?;
+                    let rms_eps = arg_f32(args, 13)?;
+                    let streams = self.read_f32(s_ptr, cols * hidden * HC_STREAMS)?;
+                    let mixes = self.read_f32(m_ptr, cols * HC_MIX)?;
+                    let scale: [f32; 3] = self
+                        .read_f32(sc_ptr, 3)?
+                        .try_into()
+                        .map_err(|_| BackendError::InvalidCapability("scale len"))?;
+                    let base: [f32; HC_MIX] = self
+                        .read_f32(b_ptr, HC_MIX)?
+                        .try_into()
+                        .map_err(|_| BackendError::InvalidCapability("base len"))?;
+                    let nw = self.read_f32(nw_ptr, hidden)?;
+                    let mut post = vec![0.0_f32; cols * HC_STREAMS];
+                    let mut comb = vec![0.0_f32; cols * HC_STREAMS * HC_STREAMS];
+                    let mut collapsed = vec![0.0_f32; hidden];
+                    let mut normed = vec![0.0_f32; cols * hidden];
+                    let row_b = q8_1_row_bytes(hidden)
+                        .map_err(|_| BackendError::InvalidCapability("q8_1_row_bytes"))?;
+                    let mut y = vec![0_u8; cols * row_b];
+                    for c in 0..cols {
+                        let m: [f32; HC_MIX] = mixes[c * HC_MIX..(c + 1) * HC_MIX]
+                            .try_into()
+                            .map_err(|_| BackendError::InvalidCapability("mix len"))?;
+                        let coeffs = ieee_hc_coefficients(&m, &scale, &base, hc_eps, iters)
+                            .map_err(|_| BackendError::InvalidCapability("hc_coeffs"))?;
+                        post[c * HC_STREAMS..(c + 1) * HC_STREAMS].copy_from_slice(coeffs.post());
+                        for i in 0..HC_STREAMS {
+                            comb[c * HC_STREAMS * HC_STREAMS + i * HC_STREAMS
+                                ..c * HC_STREAMS * HC_STREAMS + (i + 1) * HC_STREAMS]
+                                .copy_from_slice(&coeffs.comb()[i]);
+                        }
+                        ieee_hc_collapse(
+                            &streams[c * hidden * HC_STREAMS..(c + 1) * hidden * HC_STREAMS],
+                            coeffs.pre(),
+                            &mut collapsed,
+                        )
+                        .map_err(|_| BackendError::InvalidCapability("hc_collapse"))?;
+                        ieee_rms_norm_weighted(
+                            &collapsed,
+                            &nw,
+                            rms_eps,
+                            &mut normed[c * hidden..(c + 1) * hidden],
+                        )
+                        .map_err(|_| BackendError::InvalidCapability("rms_norm_w"))?;
+                        quantize_q8_1_row(
+                            &normed[c * hidden..(c + 1) * hidden],
+                            &mut y[c * row_b..(c + 1) * row_b],
+                        )
+                        .map_err(|_| BackendError::InvalidCapability("quantize_q8_1_row"))?;
+                    }
+                    self.write_f32(post_ptr, &post)?;
+                    self.write_f32(comb_ptr, &comb)?;
+                    self.write_f32(normed_ptr, &normed)?;
+                    self.write_bytes(y_ptr, &y)
+                }
+                "fwe_glm_swiglu_clamp_q8_1" => {
+                    let g_ptr = arg_ptr(args, 0)?;
+                    let u_ptr = arg_ptr(args, 1)?;
+                    let y_ptr = arg_ptr(args, 2)?;
+                    let inter = arg_u32(args, 3)? as usize;
+                    let cols = arg_u32(args, 4)? as usize;
+                    let limit = arg_f32(args, 5)?;
+                    let g = self.read_f32(g_ptr, cols * inter)?;
+                    let u = self.read_f32(u_ptr, cols * inter)?;
+                    let mut act = vec![0.0_f32; inter];
+                    let row_b = q8_1_row_bytes(inter)
+                        .map_err(|_| BackendError::InvalidCapability("q8_1_row_bytes"))?;
+                    let mut y = vec![0_u8; cols * row_b];
+                    for c in 0..cols {
+                        ieee_swiglu_clamp(
+                            &g[c * inter..(c + 1) * inter],
+                            &u[c * inter..(c + 1) * inter],
+                            limit,
+                            &mut act,
+                        )
+                        .map_err(|_| BackendError::InvalidCapability("swiglu"))?;
+                        quantize_q8_1_row(&act, &mut y[c * row_b..(c + 1) * row_b])
+                            .map_err(|_| BackendError::InvalidCapability("quantize_q8_1_row"))?;
+                    }
+                    self.write_bytes(y_ptr, &y)
+                }
+                "fwe_glm_moe_build_tile_buckets" => {
+                    let slots_ptr = arg_ptr(args, 0)?;
+                    let bp_ptr = arg_ptr(args, 1)?;
+                    let te_ptr = arg_ptr(args, 2)?;
+                    let ts_ptr = arg_ptr(args, 3)?;
+                    let tc_ptr = arg_ptr(args, 4)?;
+                    let tt_ptr = arg_ptr(args, 5)?;
+                    let n_pairs = arg_u32(args, 6)? as usize;
+                    let n_experts = arg_u32(args, 7)? as usize;
+                    let max_tiles = arg_u32(args, 8)? as usize;
+                    if n_experts > MOE_BUCKET_GPU_MAX_EXPERTS {
+                        return Err(BackendError::InvalidCapability(
+                            "moe_build_tile_buckets n_experts exceeds GPU limit",
+                        ));
+                    }
+                    let slots = self.read_u32(slots_ptr, n_pairs)?;
+                    if slots.iter().any(|&s| (s as usize) >= n_experts) {
+                        return Err(BackendError::InvalidCapability(
+                            "moe_build_tile_buckets slot out of range",
+                        ));
+                    }
+                    let mut grouped: Vec<Vec<u32>> = vec![Vec::new(); n_experts];
+                    for (pair, &s) in slots.iter().enumerate() {
+                        grouped[s as usize].push(pair as u32);
+                    }
+                    let mut bp = Vec::with_capacity(n_pairs);
+                    let mut te = Vec::new();
+                    let mut ts = Vec::new();
+                    let mut tc = Vec::new();
+                    for (exp, list) in grouped.iter().enumerate() {
+                        for chunk in list.chunks(32) {
+                            let start = bp.len() as u32;
+                            bp.extend_from_slice(chunk);
+                            te.push(exp as u32);
+                            ts.push(start);
+                            tc.push(chunk.len() as u32);
+                        }
+                    }
+                    let total = te.len();
+                    if total > max_tiles {
+                        return Err(BackendError::InvalidCapability(
+                            "moe_build_tile_buckets overflowed max_tiles",
+                        ));
+                    }
+                    self.write_u32(bp_ptr, &bp)?;
+                    self.write_u32(te_ptr, &te)?;
+                    self.write_u32(ts_ptr, &ts)?;
+                    self.write_u32(tc_ptr, &tc)?;
+                    self.write_u32(tt_ptr, &[total as u32])
+                }
+                "fwe_glm_dsa_norms_q8_1" => {
+                    let q_raw_ptr = arg_ptr(args, 0)?;
+                    let q_nw_ptr = arg_ptr(args, 1)?;
+                    let q_res_ptr = arg_ptr(args, 2)?;
+                    let q_y_ptr = arg_ptr(args, 3)?;
+                    let kv_raw_ptr = arg_ptr(args, 4)?;
+                    let kv_nw_ptr = arg_ptr(args, 5)?;
+                    let lat_cur_ptr = arg_ptr(args, 6)?;
+                    let lat_cache_ptr = arg_ptr(args, 7)?;
+                    let idx_k_raw_ptr = arg_ptr(args, 8)?;
+                    let idx_k_nw_ptr = arg_ptr(args, 9)?;
+                    let idx_k_nb_ptr = arg_ptr(args, 10)?;
+                    let idx_k_ptr = arg_ptr(args, 11)?;
+                    let s_ptr = arg_ptr(args, 12)?;
+                    let p_ptr = arg_ptr(args, 13)?;
+                    let q_rank = arg_u32(args, 14)? as usize;
+                    let latent = arg_u32(args, 15)? as usize;
+                    let idx_d = arg_u32(args, 16)? as usize;
+                    let max_tok = arg_u32(args, 17)? as usize;
+                    let k_cols = arg_u32(args, 18)? as usize;
+                    let mla_eps = arg_f32(args, 19)?;
+                    let idx_eps = arg_f32(args, 20)?;
+
+                    let q_raw = self.read_f32(q_raw_ptr, k_cols * q_rank)?;
+                    let q_nw = self.read_f32(q_nw_ptr, q_rank)?;
+                    let mut q_res = vec![0.0_f32; k_cols * q_rank];
+                    ieee_mla_rms_norm_mul(&q_raw, &q_nw, q_rank, k_cols, mla_eps, &mut q_res)
+                        .map_err(|_| BackendError::InvalidCapability("dsa_q_norm"))?;
+                    let row_b = q8_1_row_bytes(q_rank)
+                        .map_err(|_| BackendError::InvalidCapability("q8_1_row_bytes"))?;
+                    let mut q_y = vec![0_u8; k_cols * row_b];
+                    for c in 0..k_cols {
+                        quantize_q8_1_row(
+                            &q_res[c * q_rank..(c + 1) * q_rank],
+                            &mut q_y[c * row_b..(c + 1) * row_b],
+                        )
+                        .map_err(|_| BackendError::InvalidCapability("quantize_q8_1_row"))?;
+                    }
+                    self.write_f32(q_res_ptr, &q_res)?;
+                    self.write_bytes(q_y_ptr, &q_y)?;
+
+                    let kv_raw = self.read_f32(kv_raw_ptr, k_cols * latent)?;
+                    let kv_nw = self.read_f32(kv_nw_ptr, latent)?;
+                    let mut lat_cur = vec![0.0_f32; k_cols * latent];
+                    ieee_mla_rms_norm_mul(&kv_raw, &kv_nw, latent, k_cols, mla_eps, &mut lat_cur)
+                        .map_err(|_| BackendError::InvalidCapability("dsa_kv_norm"))?;
+                    self.write_f32(lat_cur_ptr, &lat_cur)?;
+
+                    let sids = self.read_u32(s_ptr, k_cols)?;
+                    let pos = self.read_u32(p_ptr, k_cols)?;
+                    let slots: Vec<DsaColumnSlot> = sids
+                        .iter()
+                        .zip(pos.iter())
+                        .map(|(&slot_id, &position)| DsaColumnSlot {
+                            slot_id: slot_id as usize,
+                            position: position as usize,
+                        })
+                        .collect();
+                    let mut cache = self.read_u16(lat_cache_ptr, lat_cache_ptr.byte_len() / 2)?;
+                    ieee_mla_latent_append_f16(&lat_cur, &slots, latent, max_tok, &mut cache)
+                        .map_err(|_| BackendError::InvalidCapability("dsa_latent_append"))?;
+                    self.write_u16(lat_cache_ptr, &cache)?;
+
+                    let ik_raw = self.read_f32(idx_k_raw_ptr, k_cols * idx_d)?;
+                    let ik_nw = self.read_f32(idx_k_nw_ptr, idx_d)?;
+                    let ik_nb = self.read_f32(idx_k_nb_ptr, idx_d)?;
+                    let mut ik = vec![0.0_f32; k_cols * idx_d];
+                    ieee_indexer_k_norm(&ik_raw, &ik_nw, &ik_nb, idx_d, k_cols, idx_eps, &mut ik)
+                        .map_err(|_| BackendError::InvalidCapability("dsa_idx_k_norm"))?;
+                    self.write_f32(idx_k_ptr, &ik)
+                }
+                "fwe_glm_indexer_topk_select_accum" => {
+                    let sc_ptr = arg_ptr(args, 0)?;
+                    let p_ptr = arg_ptr(args, 1)?;
+                    let st_ptr = arg_ptr(args, 2)?;
+                    let cnt_ptr = arg_ptr(args, 3)?;
+                    let status_ptr = arg_ptr(args, 4)?;
+                    let budget = arg_u32(args, 5)? as usize;
+                    let mp_stride = arg_u32(args, 6)? as usize;
+                    let ms_stride = arg_u32(args, 7)? as usize;
+                    let k_cols = arg_u32(args, 8)? as usize;
+                    let scores = self.read_f32(sc_ptr, k_cols * mp_stride)?;
+                    let pos = self.read_u32(p_ptr, k_cols)?;
+                    let mut status = self.read_u32(status_ptr, 2 * k_cols)?;
+                    let mut sel_toks = vec![0_u32; k_cols * ms_stride];
+                    let mut sel_cnts = vec![0_u32; k_cols];
+                    for c in 0..k_cols {
+                        let slot = [DsaColumnSlot {
+                            slot_id: 0,
+                            position: pos[c] as usize,
+                        }];
+                        let mut one_cnt = [0_u32; 1];
+                        let mut one_tie = [0_u32; 1];
+                        match ieee_indexer_topk_select(
+                            &scores[c * mp_stride..(c + 1) * mp_stride],
+                            &slot,
+                            budget,
+                            mp_stride,
+                            ms_stride,
+                            &mut sel_toks[c * ms_stride..(c + 1) * ms_stride],
+                            &mut one_cnt,
+                            &mut one_tie,
+                        ) {
+                            Ok(()) => {
+                                sel_cnts[c] = one_cnt[0];
+                                status[k_cols + c] = status[k_cols + c].saturating_add(one_tie[0]);
+                            }
+                            Err(_) => {
+                                if status[c] == 0 {
+                                    status[c] = 1;
+                                }
+                            }
+                        }
+                    }
+                    self.write_u32(st_ptr, &sel_toks)?;
+                    self.write_u32(cnt_ptr, &sel_cnts)?;
+                    self.write_u32(status_ptr, &status)
+                }
                 "fwe_glm_gemv_f32_scaled" => {
                     let w_ptr = arg_ptr(args, 0)?;
                     let x_ptr = arg_ptr(args, 1)?;
@@ -5403,9 +6850,105 @@ mod tests {
                 &mut z_trunk,
                 &mut z_hc[..h],
                 None,
+                None,
             ),
             Err(Glm5RunnerError::Cache(CacheError::SequenceFull { .. }))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_executor_zero_sync_pipeline_counts_h2d_d2h_and_fused_kernels()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = mock_tiny_config()?;
+        let prompt: Vec<u32> = (0..12).map(|i| ((i * 5 + 3) % 64) as u32).collect();
+
+        // 1. Default policy (`IeeeInt8Tile` on wide prefill, `multi_gemv` + `head_gemv` +
+        //    `moe_gemv_gate_up` on decode) — verify 1 H2D + 1 D2H per pass.
+        let (mut gpu_w, _) =
+            MockGpuProvider::build(cfg.clone(), 64, 4, Glm5GpuPrefillPolicy::default(), false)?;
+        let mut runner = Glm5Runner::new_gpu_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+
+        gpu_w.executor.backend().reset_transfer_counters();
+        let pre_logits = runner
+            .forward_prefill_chunk(&mut gpu_w, &prompt, true)?
+            .ok_or("missing prefill logits")?
+            .to_vec();
+        assert_eq!(
+            gpu_w.executor.backend().h2d_count.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            gpu_w.executor.backend().d2h_count.load(Ordering::Relaxed),
+            1
+        );
+        assert!(gpu_w.executor.backend().head_int8_tile_launches > 0);
+        assert!(gpu_w.executor.backend().moe_int8_tile_launches > 0);
+
+        let tok = argmax_token(&pre_logits)?;
+        gpu_w.executor.backend().reset_transfer_counters();
+        let _ = runner.forward_decode_batch(&mut gpu_w, &mut [], &[tok])?;
+        assert_eq!(
+            gpu_w.executor.backend().h2d_count.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            gpu_w.executor.backend().d2h_count.load(Ordering::Relaxed),
+            1
+        );
+        assert!(gpu_w.executor.backend().multi_gemv_launches > 0);
+        assert!(gpu_w.executor.backend().head_gemv_launches > 0);
+        assert!(gpu_w.executor.backend().moe_gemv_gate_up_launches > 0);
+
+        // Single-token `forward_columns` also uses 1 H2D + 1 D2H (no extra `project_lm_head_gpu`
+        // bounce).
+        gpu_w.executor.backend().reset_transfer_counters();
+        let _ = runner.forward_columns(&mut gpu_w, &[tok])?;
+        assert_eq!(
+            gpu_w.executor.backend().h2d_count.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            gpu_w.executor.backend().d2h_count.load(Ordering::Relaxed),
+            1
+        );
+
+        // 2. `IeeeLane32Only` prefill (`k = 12`): 1 H2D + 1 D2H and zero `int8_tile` launches.
+        let (mut gpu_l32, _) = MockGpuProvider::build(
+            cfg.clone(),
+            64,
+            2,
+            Glm5GpuPrefillPolicy::IeeeLane32Only,
+            false,
+        )?;
+        let mut r_l32 = Glm5Runner::new_gpu_boxed(cfg, 64, KvPrecision::F16)?;
+        gpu_l32.executor.backend().reset_transfer_counters();
+        let _ = r_l32.forward_prefill_chunk(&mut gpu_l32, &prompt, true)?;
+        assert_eq!(
+            gpu_l32.executor.backend().h2d_count.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            gpu_l32.executor.backend().d2h_count.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(gpu_l32.executor.backend().int8_tile_launches, 0);
+        assert!(gpu_l32.executor.backend().multi_gemv_launches > 0);
+        assert!(gpu_l32.executor.backend().head_gemv_launches > 0);
+        assert!(gpu_l32.executor.backend().moe_gemv_gate_up_launches > 0);
+
+        // 3. Host bucket packer handles > 512 bank slot indices cleanly.
+        let high_slots = [1024_u32, 700, 1024, 999, 700, 1024];
+        let mut packed = Vec::new();
+        let tiles = pack_host_moe_tile_buckets(&high_slots, &mut packed);
+        assert_eq!(tiles, 3);
+        let mut words = vec![0_u32; packed.len() / 4];
+        le_bytes_to_u32_slice(&packed, &mut words)?;
+        let n_pairs = high_slots.len();
+        assert_eq!(&words[n_pairs..n_pairs + tiles], &[700, 999, 1024]);
+        assert_eq!(&words[n_pairs + tiles..n_pairs + 2 * tiles], &[0, 2, 3]);
+        assert_eq!(&words[n_pairs + 2 * tiles..n_pairs + 3 * tiles], &[2, 1, 3]);
+        assert_eq!(words[n_pairs + 3 * tiles], 3);
         Ok(())
     }
 }

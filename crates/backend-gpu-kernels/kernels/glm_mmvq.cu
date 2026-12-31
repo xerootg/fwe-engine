@@ -762,18 +762,49 @@ __device__ __forceinline__ void glm_gemv_iq4_xs_impl(
     glm_store_columns(acc, lane, row, out_dim, output);
 }
 
-#define GLM_DISPATCH_K_COL(FN, ...) \
-    switch (k) { \
-        case 1u: FN<1>(__VA_ARGS__); break; \
-        case 2u: FN<2>(__VA_ARGS__); break; \
-        case 3u: FN<3>(__VA_ARGS__); break; \
-        case 4u: FN<4>(__VA_ARGS__); break; \
-        case 5u: FN<5>(__VA_ARGS__); break; \
-        case 6u: FN<6>(__VA_ARGS__); break; \
-        case 7u: FN<7>(__VA_ARGS__); break; \
-        case 8u: FN<8>(__VA_ARGS__); break; \
-        default: break; \
-    }
+#define GLM_RUN_K_COL_POW2(FN, W_PTR, Y_PTR, O_PTR, IN_DIM, OUT_DIM, ROW, LANE, K_VAL) \
+    do { \
+        if ((K_VAL) >= 1u && (K_VAL) <= 8u) { \
+            const u64 _y_row_b = (u64)((IN_DIM) / 32u) * 36ull; \
+            u32 _rem = (K_VAL); \
+            u32 _off = 0u; \
+            while (_rem >= 4u) { \
+                FN<4>((W_PTR), (Y_PTR) + (u64)_off * _y_row_b, (O_PTR) + (u64)_off * (u64)(OUT_DIM), (IN_DIM), (OUT_DIM), (ROW), (LANE)); \
+                _off += 4u; \
+                _rem -= 4u; \
+            } \
+            if (_rem >= 2u) { \
+                FN<2>((W_PTR), (Y_PTR) + (u64)_off * _y_row_b, (O_PTR) + (u64)_off * (u64)(OUT_DIM), (IN_DIM), (OUT_DIM), (ROW), (LANE)); \
+                _off += 2u; \
+                _rem -= 2u; \
+            } \
+            if (_rem >= 1u) { \
+                FN<1>((W_PTR), (Y_PTR) + (u64)_off * _y_row_b, (O_PTR) + (u64)_off * (u64)(OUT_DIM), (IN_DIM), (OUT_DIM), (ROW), (LANE)); \
+            } \
+        } \
+    } while (0)
+
+#define GLM_RUN_K_COL_GRID_POW2(FN, W_PTR, GRID_PTR, Y_PTR, O_PTR, IN_DIM, OUT_DIM, ROW, LANE, K_VAL) \
+    do { \
+        if ((K_VAL) >= 1u && (K_VAL) <= 8u) { \
+            const u64 _y_row_b = (u64)((IN_DIM) / 32u) * 36ull; \
+            u32 _rem = (K_VAL); \
+            u32 _off = 0u; \
+            while (_rem >= 4u) { \
+                FN<4>((W_PTR), (GRID_PTR), (Y_PTR) + (u64)_off * _y_row_b, (O_PTR) + (u64)_off * (u64)(OUT_DIM), (IN_DIM), (OUT_DIM), (ROW), (LANE)); \
+                _off += 4u; \
+                _rem -= 4u; \
+            } \
+            if (_rem >= 2u) { \
+                FN<2>((W_PTR), (GRID_PTR), (Y_PTR) + (u64)_off * _y_row_b, (O_PTR) + (u64)_off * (u64)(OUT_DIM), (IN_DIM), (OUT_DIM), (ROW), (LANE)); \
+                _off += 2u; \
+                _rem -= 2u; \
+            } \
+            if (_rem >= 1u) { \
+                FN<1>((W_PTR), (GRID_PTR), (Y_PTR) + (u64)_off * _y_row_b, (O_PTR) + (u64)_off * (u64)(OUT_DIM), (IN_DIM), (OUT_DIM), (ROW), (LANE)); \
+            } \
+        } \
+    } while (0)
 
 #define GLM_GEMV_ENTRY(NAME, IMPL) \
     extern "C" __global__ void NAME( \
@@ -787,7 +818,7 @@ __device__ __forceinline__ void glm_gemv_iq4_xs_impl(
         const u32 row = blockIdx.x * blockDim.y + threadIdx.y; \
         const u32 lane = threadIdx.x; \
         if (row >= out_dim) return; \
-        GLM_DISPATCH_K_COL(IMPL, weights, y_q8_1, output, in_dim, out_dim, row, lane); \
+        GLM_RUN_K_COL_POW2(IMPL, weights, y_q8_1, output, in_dim, out_dim, row, lane, k); \
     }
 
 GLM_GEMV_ENTRY(fwe_glm_gemv_q8_0_k_col, glm_gemv_q8_0_impl)
@@ -808,8 +839,8 @@ extern "C" __global__ void fwe_glm_gemv_iq2_xs_k_col(
     const u32 row = blockIdx.x * blockDim.y + threadIdx.y;
     const u32 lane = threadIdx.x;
     if (row >= out_dim) return;
-    GLM_DISPATCH_K_COL(
-        glm_gemv_iq2_xs_impl, weights, iq2_grid, y_q8_1, output, in_dim, out_dim, row, lane
+    GLM_RUN_K_COL_GRID_POW2(
+        glm_gemv_iq2_xs_impl, weights, iq2_grid, y_q8_1, output, in_dim, out_dim, row, lane, k
     );
 }
 
@@ -825,8 +856,97 @@ extern "C" __global__ void fwe_glm_gemv_iq3_xxs_k_col(
     const u32 row = blockIdx.x * blockDim.y + threadIdx.y;
     const u32 lane = threadIdx.x;
     if (row >= out_dim) return;
-    GLM_DISPATCH_K_COL(
-        glm_gemv_iq3_xxs_impl, weights, iq3_grid, y_q8_1, output, in_dim, out_dim, row, lane
+    GLM_RUN_K_COL_GRID_POW2(
+        glm_gemv_iq3_xxs_impl, weights, iq3_grid, y_q8_1, output, in_dim, out_dim, row, lane, k
     );
 }
 GLM_GEMV_ENTRY(fwe_glm_gemv_iq4_xs_k_col, glm_gemv_iq4_xs_impl)
+
+// ---------- Batched Multi-Projection `IeeeLane32` GEMV (up to 6 matrices, shared input) ----------
+
+#define GLM_MULTI_GEMV_SELECT_MAT() \
+    const u32 global_row = blockIdx.x * blockDim.y + threadIdx.y; \
+    const u32 lane = threadIdx.x; \
+    const u8* w = nullptr; \
+    float* o = nullptr; \
+    u32 local_row = 0u; \
+    u32 out_dim = 0u; \
+    if (n_mats >= 1u && global_row < end0) { \
+        w = w0; o = o0; local_row = global_row; out_dim = end0; \
+    } else if (n_mats >= 2u && global_row < end1) { \
+        w = w1; o = o1; local_row = global_row - end0; out_dim = end1 - end0; \
+    } else if (n_mats >= 3u && global_row < end2) { \
+        w = w2; o = o2; local_row = global_row - end1; out_dim = end2 - end1; \
+    } else if (n_mats >= 4u && global_row < end3) { \
+        w = w3; o = o3; local_row = global_row - end2; out_dim = end3 - end2; \
+    } else if (n_mats >= 5u && global_row < end4) { \
+        w = w4; o = o4; local_row = global_row - end3; out_dim = end4 - end3; \
+    } else if (n_mats >= 6u && global_row < end5) { \
+        w = w5; o = o5; local_row = global_row - end4; out_dim = end5 - end4; \
+    } else { \
+        return; \
+    }
+
+#define GLM_MULTI_GEMV_ENTRY(NAME, IMPL) \
+    extern "C" __global__ void NAME( \
+        const u8* __restrict__ w0, float* __restrict__ o0, u32 end0, \
+        const u8* __restrict__ w1, float* __restrict__ o1, u32 end1, \
+        const u8* __restrict__ w2, float* __restrict__ o2, u32 end2, \
+        const u8* __restrict__ w3, float* __restrict__ o3, u32 end3, \
+        const u8* __restrict__ w4, float* __restrict__ o4, u32 end4, \
+        const u8* __restrict__ w5, float* __restrict__ o5, u32 end5, \
+        const u8* __restrict__ y_q8_1, \
+        u32 n_mats, \
+        u32 in_dim, \
+        u32 k \
+    ) { \
+        GLM_MULTI_GEMV_SELECT_MAT() \
+        GLM_RUN_K_COL_POW2(IMPL, w, y_q8_1, o, in_dim, out_dim, local_row, lane, k); \
+    }
+
+GLM_MULTI_GEMV_ENTRY(fwe_glm_multi_gemv_q8_0_k_col, glm_gemv_q8_0_impl)
+GLM_MULTI_GEMV_ENTRY(fwe_glm_multi_gemv_q4_k_k_col, glm_gemv_q4_k_impl)
+GLM_MULTI_GEMV_ENTRY(fwe_glm_multi_gemv_q5_k_k_col, glm_gemv_q5_k_impl)
+GLM_MULTI_GEMV_ENTRY(fwe_glm_multi_gemv_q6_k_k_col, glm_gemv_q6_k_impl)
+GLM_MULTI_GEMV_ENTRY(fwe_glm_multi_gemv_q2_k_k_col, glm_gemv_q2_k_impl)
+GLM_MULTI_GEMV_ENTRY(fwe_glm_multi_gemv_q3_k_k_col, glm_gemv_q3_k_impl)
+
+extern "C" __global__ void fwe_glm_multi_gemv_iq2_xs_k_col(
+    const u8* __restrict__ w0, float* __restrict__ o0, u32 end0,
+    const u8* __restrict__ w1, float* __restrict__ o1, u32 end1,
+    const u8* __restrict__ w2, float* __restrict__ o2, u32 end2,
+    const u8* __restrict__ w3, float* __restrict__ o3, u32 end3,
+    const u8* __restrict__ w4, float* __restrict__ o4, u32 end4,
+    const u8* __restrict__ w5, float* __restrict__ o5, u32 end5,
+    const u64* __restrict__ iq2_grid,
+    const u8* __restrict__ y_q8_1,
+    u32 n_mats,
+    u32 in_dim,
+    u32 k
+) {
+    GLM_MULTI_GEMV_SELECT_MAT()
+    GLM_RUN_K_COL_GRID_POW2(
+        glm_gemv_iq2_xs_impl, w, iq2_grid, y_q8_1, o, in_dim, out_dim, local_row, lane, k
+    );
+}
+
+extern "C" __global__ void fwe_glm_multi_gemv_iq3_xxs_k_col(
+    const u8* __restrict__ w0, float* __restrict__ o0, u32 end0,
+    const u8* __restrict__ w1, float* __restrict__ o1, u32 end1,
+    const u8* __restrict__ w2, float* __restrict__ o2, u32 end2,
+    const u8* __restrict__ w3, float* __restrict__ o3, u32 end3,
+    const u8* __restrict__ w4, float* __restrict__ o4, u32 end4,
+    const u8* __restrict__ w5, float* __restrict__ o5, u32 end5,
+    const u32* __restrict__ iq3_grid,
+    const u8* __restrict__ y_q8_1,
+    u32 n_mats,
+    u32 in_dim,
+    u32 k
+) {
+    GLM_MULTI_GEMV_SELECT_MAT()
+    GLM_RUN_K_COL_GRID_POW2(
+        glm_gemv_iq3_xxs_impl, w, iq3_grid, y_q8_1, o, in_dim, out_dim, local_row, lane, k
+    );
+}
+
+GLM_MULTI_GEMV_ENTRY(fwe_glm_multi_gemv_iq4_xs_k_col, glm_gemv_iq4_xs_impl)

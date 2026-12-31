@@ -644,25 +644,44 @@ impl Glm5IeeeReferenceRunner {
                         &mut idx_q,
                     )?;
 
-                    // Per-head absorbed query `q_absorbed = k_b * q_heads` via batched one-warp MoE GEMV.
+                    // Per-head absorbed query `q_absorbed = k_b * q_heads`.
                     let q_heads_q8 = quantize_rows_q8_1(&q_heads, key_dim, k * mla_heads)?;
                     let kb_weight = IeeeDotWeight::try_from(mla_w.k_b.weight().quant_type())?;
                     let kb_layout =
                         MoeWeightLayout::contiguous_arena(kb_weight, key_dim, latent, mla_heads)?;
-                    let head_slots: Vec<u32> = (0..k)
-                        .flat_map(|_| (0..mla_heads).map(|h| h as u32))
-                        .collect();
                     let mut q_absorbed = vec![0.0_f32; k * mla_heads * latent];
-                    moe_gemv_q8_1_ieee_lane32(
-                        kb_layout,
-                        mla_w.k_b.data(),
-                        &head_slots,
-                        &q_heads_q8,
-                        k,
-                        mla_heads,
-                        MoeActivationMode::PerRoutedSlot,
-                        &mut q_absorbed,
-                    )?;
+                    if policy.use_int8_tile(k) {
+                        let y_row_bytes = q8_1_row_bytes(key_dim)?;
+                        let head_w_bytes = kb_layout.matrix_bytes();
+                        for col in 0..k {
+                            for h in 0..mla_heads {
+                                let pair = col * mla_heads + h;
+                                mat_mul_q8_1_ieee_int8_tile(
+                                    kb_weight,
+                                    &mla_w.k_b.data()[h * head_w_bytes..(h + 1) * head_w_bytes],
+                                    &q_heads_q8[pair * y_row_bytes..(pair + 1) * y_row_bytes],
+                                    key_dim,
+                                    latent,
+                                    1,
+                                    &mut q_absorbed[pair * latent..(pair + 1) * latent],
+                                )?;
+                            }
+                        }
+                    } else {
+                        let head_slots: Vec<u32> = (0..k)
+                            .flat_map(|_| (0..mla_heads).map(|h| h as u32))
+                            .collect();
+                        moe_gemv_q8_1_ieee_lane32(
+                            kb_layout,
+                            mla_w.k_b.data(),
+                            &head_slots,
+                            &q_heads_q8,
+                            k,
+                            mla_heads,
+                            MoeActivationMode::PerRoutedSlot,
+                            &mut q_absorbed,
+                        )?;
+                    }
 
                     // Update DSA cache (MLA F16 latent + k=4 k-pool indexer).
                     let dsa_cache = &mut self.dsa_caches[dsa_idx];
@@ -744,16 +763,38 @@ impl Glm5IeeeReferenceRunner {
                     let vb_layout =
                         MoeWeightLayout::contiguous_arena(vb_weight, latent, value_dim, mla_heads)?;
                     let mut mla_values = vec![0.0_f32; k * mla_heads * value_dim];
-                    moe_gemv_q8_1_ieee_lane32(
-                        vb_layout,
-                        mla_w.v_b.data(),
-                        &head_slots,
-                        &attn_q8,
-                        k,
-                        mla_heads,
-                        MoeActivationMode::PerRoutedSlot,
-                        &mut mla_values,
-                    )?;
+                    if policy.use_int8_tile(k) {
+                        let y_row_bytes = q8_1_row_bytes(latent)?;
+                        let head_w_bytes = vb_layout.matrix_bytes();
+                        for col in 0..k {
+                            for h in 0..mla_heads {
+                                let pair = col * mla_heads + h;
+                                mat_mul_q8_1_ieee_int8_tile(
+                                    vb_weight,
+                                    &mla_w.v_b.data()[h * head_w_bytes..(h + 1) * head_w_bytes],
+                                    &attn_q8[pair * y_row_bytes..(pair + 1) * y_row_bytes],
+                                    latent,
+                                    value_dim,
+                                    1,
+                                    &mut mla_values[pair * value_dim..(pair + 1) * value_dim],
+                                )?;
+                            }
+                        }
+                    } else {
+                        let head_slots: Vec<u32> = (0..k)
+                            .flat_map(|_| (0..mla_heads).map(|h| h as u32))
+                            .collect();
+                        moe_gemv_q8_1_ieee_lane32(
+                            vb_layout,
+                            mla_w.v_b.data(),
+                            &head_slots,
+                            &attn_q8,
+                            k,
+                            mla_heads,
+                            MoeActivationMode::PerRoutedSlot,
+                            &mut mla_values,
+                        )?;
+                    }
 
                     let values_q8 = quantize_rows_q8_1(&mla_values, mla_heads * value_dim, k)?;
                     dense_matmul_q8_1(
@@ -942,41 +983,95 @@ impl Glm5IeeeReferenceRunner {
                             let mut m_gate = vec![0.0_f32; k * top_k * exp_inter];
                             let mut m_up = vec![0.0_f32; k * top_k * exp_inter];
                             let mut m_act = vec![0.0_f32; k * top_k * exp_inter];
-                            moe_gemv_q8_1_ieee_lane32(
-                                g_layout,
-                                gate.data(),
-                                &chosen_experts,
-                                &x_q8,
-                                k,
-                                top_k,
-                                MoeActivationMode::SharedPerColumn,
-                                &mut m_gate,
-                            )?;
-                            moe_gemv_q8_1_ieee_lane32(
-                                u_layout,
-                                up.data(),
-                                &chosen_experts,
-                                &x_q8,
-                                k,
-                                top_k,
-                                MoeActivationMode::SharedPerColumn,
-                                &mut m_up,
-                            )?;
-                            ieee_swiglu_clamp(&m_gate, &m_up, *limit, &mut m_act)
-                                .map_err(map_ieee_op_err)?;
-                            let m_act_q8 = quantize_rows_q8_1(&m_act, exp_inter, k * top_k)?;
-                            moe_gemv_q8_1_ieee_lane32(
-                                d_layout,
-                                down.data(),
-                                &chosen_experts,
-                                &m_act_q8,
-                                k,
-                                top_k,
-                                MoeActivationMode::PerRoutedSlot,
-                                &mut moe_expert_outs,
-                            )?;
+                            if policy.use_int8_tile(k) {
+                                let x_row_bytes = q8_1_row_bytes(hidden)?;
+                                let g_bytes = g_layout.matrix_bytes();
+                                let u_bytes = u_layout.matrix_bytes();
+                                let d_bytes = d_layout.matrix_bytes();
+                                for col in 0..k {
+                                    let x_col_q8 =
+                                        &x_q8[col * x_row_bytes..(col + 1) * x_row_bytes];
+                                    for slot_i in 0..top_k {
+                                        let pair = col * top_k + slot_i;
+                                        let eid = chosen_experts[pair] as usize;
+                                        mat_mul_q8_1_ieee_int8_tile(
+                                            gw,
+                                            &gate.data()[eid * g_bytes..(eid + 1) * g_bytes],
+                                            x_col_q8,
+                                            hidden,
+                                            exp_inter,
+                                            1,
+                                            &mut m_gate[pair * exp_inter..(pair + 1) * exp_inter],
+                                        )?;
+                                        mat_mul_q8_1_ieee_int8_tile(
+                                            uw,
+                                            &up.data()[eid * u_bytes..(eid + 1) * u_bytes],
+                                            x_col_q8,
+                                            hidden,
+                                            exp_inter,
+                                            1,
+                                            &mut m_up[pair * exp_inter..(pair + 1) * exp_inter],
+                                        )?;
+                                    }
+                                }
+                                ieee_swiglu_clamp(&m_gate, &m_up, *limit, &mut m_act)
+                                    .map_err(map_ieee_op_err)?;
+                                let m_act_q8 = quantize_rows_q8_1(&m_act, exp_inter, k * top_k)?;
+                                let act_row_bytes = q8_1_row_bytes(exp_inter)?;
+                                for pair in 0..k * top_k {
+                                    let eid = chosen_experts[pair] as usize;
+                                    mat_mul_q8_1_ieee_int8_tile(
+                                        dw,
+                                        &down.data()[eid * d_bytes..(eid + 1) * d_bytes],
+                                        &m_act_q8[pair * act_row_bytes..(pair + 1) * act_row_bytes],
+                                        exp_inter,
+                                        hidden,
+                                        1,
+                                        &mut moe_expert_outs[pair * hidden..(pair + 1) * hidden],
+                                    )?;
+                                }
+                            } else {
+                                moe_gemv_q8_1_ieee_lane32(
+                                    g_layout,
+                                    gate.data(),
+                                    &chosen_experts,
+                                    &x_q8,
+                                    k,
+                                    top_k,
+                                    MoeActivationMode::SharedPerColumn,
+                                    &mut m_gate,
+                                )?;
+                                moe_gemv_q8_1_ieee_lane32(
+                                    u_layout,
+                                    up.data(),
+                                    &chosen_experts,
+                                    &x_q8,
+                                    k,
+                                    top_k,
+                                    MoeActivationMode::SharedPerColumn,
+                                    &mut m_up,
+                                )?;
+                                ieee_swiglu_clamp(&m_gate, &m_up, *limit, &mut m_act)
+                                    .map_err(map_ieee_op_err)?;
+                                let m_act_q8 = quantize_rows_q8_1(&m_act, exp_inter, k * top_k)?;
+                                moe_gemv_q8_1_ieee_lane32(
+                                    d_layout,
+                                    down.data(),
+                                    &chosen_experts,
+                                    &m_act_q8,
+                                    k,
+                                    top_k,
+                                    MoeActivationMode::PerRoutedSlot,
+                                    &mut moe_expert_outs,
+                                )?;
+                            }
                         }
                         RoutedExperts::Sourced(source) => {
+                            let expert_policy = if policy.use_int8_tile(k) {
+                                Glm5GpuPrefillPolicy::IeeeInt8Tile { min_cols: 1 }
+                            } else {
+                                Glm5GpuPrefillPolicy::IeeeLane32Only
+                            };
                             let chosen_usize: Vec<usize> =
                                 chosen_experts.iter().map(|&e| e as usize).collect();
                             let y_row_bytes = q8_1_row_bytes(hidden)?;
@@ -1003,7 +1098,7 @@ impl Glm5IeeeReferenceRunner {
                                                     hidden,
                                                     exp_inter,
                                                     1,
-                                                    Glm5GpuPrefillPolicy::IeeeLane32Only,
+                                                    expert_policy,
                                                     &mut eg,
                                                 )?;
                                                 dense_matmul_q8_1(
@@ -1012,7 +1107,7 @@ impl Glm5IeeeReferenceRunner {
                                                     hidden,
                                                     exp_inter,
                                                     1,
-                                                    Glm5GpuPrefillPolicy::IeeeLane32Only,
+                                                    expert_policy,
                                                     &mut eu,
                                                 )?;
                                                 ieee_swiglu_clamp(&eg, &eu, exp.limit(), &mut ea)
@@ -1024,7 +1119,7 @@ impl Glm5IeeeReferenceRunner {
                                                     exp_inter,
                                                     hidden,
                                                     1,
-                                                    Glm5GpuPrefillPolicy::IeeeLane32Only,
+                                                    expert_policy,
                                                     dst,
                                                 )
                                             })(
