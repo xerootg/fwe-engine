@@ -662,14 +662,12 @@ fn resolve_elastic_count(
         if trimmed.is_empty() {
             continue;
         }
-        let signed: i64 = trimmed
-            .parse()
-            .map_err(|_| format!("invalid {var} `{trimmed}` (expected a non-negative integer)"))?;
-        if signed < 0 {
-            return Err(format!("{var} must be >= 0, got {signed}"));
+        if trimmed.starts_with('-') {
+            return Err(format!("{var} must be >= 0, got `{trimmed}`"));
         }
-        return usize::try_from(signed)
-            .map_err(|_| format!("{var} value {signed} does not fit the platform"));
+        return trimmed
+            .parse::<usize>()
+            .map_err(|_| format!("invalid {var} `{trimmed}` (expected a non-negative integer)"));
     }
     Ok(default)
 }
@@ -727,16 +725,12 @@ fn resolve_elastic_kv(
                 if trimmed.is_empty() {
                     continue;
                 }
-                let signed: i64 = trimmed.parse().map_err(|_| {
-                    format!("invalid {var} `{trimmed}` (expected a non-negative integer)")
-                })?;
-                if signed < 0 {
-                    return Err(format!("{var} must be >= 0, got {signed}"));
+                if trimmed.starts_with('-') {
+                    return Err(format!("{var} must be >= 0, got `{trimmed}`"));
                 }
-                parsed = Some(
-                    u64::try_from(signed)
-                        .map_err(|_| format!("{var} value {signed} does not fit the platform"))?,
-                );
+                parsed = Some(trimmed.parse::<u64>().map_err(|_| {
+                    format!("invalid {var} `{trimmed}` (expected a non-negative integer)")
+                })?);
                 break;
             }
             parsed.unwrap_or(2048)
@@ -785,7 +779,7 @@ fn resolve_elastic_kv(
     )?;
     if !enabled && (refuse || stream_max > 0 || floor_cells > 0) {
         return Err(
-            "--elastic-kv-refuse, --elastic-kv-stream-max, and --elastic-kv-floor-cells need              --elastic-kv (or FWE_ELASTIC_KV=1)"
+            "--elastic-kv-refuse, --elastic-kv-stream-max, and --elastic-kv-floor-cells need --elastic-kv (or FWE_ELASTIC_KV=1)"
                 .to_owned(),
         );
     }
@@ -2090,15 +2084,13 @@ fn admit_pinned_job(
                         reasoning: String::new(),
                     });
                 }
-                Err(err) => match elastic_kv::unavailable_message(&err.to_string()) {
-                    Some(msg) => {
-                        publish_elastic_refusal_state(engine, shared, id_slot);
-                        let _ = event_tx.send(StreamEvent::Unavailable(msg.to_owned()));
-                    }
-                    None => {
-                        let _ = event_tx.send(StreamEvent::Finished(Err(err.to_string())));
-                    }
-                },
+                Err(slot::AdmitError::Unavailable(msg)) => {
+                    publish_elastic_refusal_state(engine, shared, id_slot);
+                    let _ = event_tx.send(StreamEvent::Unavailable(msg));
+                }
+                Err(err) => {
+                    let _ = event_tx.send(StreamEvent::Finished(Err(err.to_string())));
+                }
             }
         }
         PinChoice::Refused(PinRefusal::Conflict(conflict)) => {
@@ -2153,21 +2145,20 @@ fn admit_planned_job(
                 reasoning: String::new(),
             });
         }
-        Err(err) => match elastic_kv::unavailable_message(&err.to_string()) {
-            Some(msg) => {
-                publish_elastic_refusal_state(engine, shared, target_seq);
-                let _ = event_tx.send(StreamEvent::Unavailable(msg.to_owned()));
-            }
-            None => {
-                let _ = event_tx.send(StreamEvent::Finished(Err(err.to_string())));
-            }
-        },
+        Err(slot::AdmitError::Unavailable(msg)) => {
+            publish_elastic_refusal_state(engine, shared, target_seq);
+            let _ = event_tx.send(StreamEvent::Unavailable(msg));
+        }
+        Err(err) => {
+            let _ = event_tx.send(StreamEvent::Finished(Err(err.to_string())));
+        }
     }
 }
 
-/// Publishes a refused admission's slot snapshot: the slot's current epoch and an idle,
-/// empty resident chain, so `/fwe/v1/signals` stays truthful after the worker cleared
-/// (or preserved) the conversation.
+/// Synchronizes `/fwe/v1/signals` after an elastic admission refusal: when non-floor mode
+/// yielded and cleared the slot (`n_tokens == 0`), publishes the bumped epoch with an idle
+/// empty resident chain; when floor mode preserved a resident conversation (`n_tokens > 0`),
+/// leaves the slot's published `epoch`, `cached_tokens`, and `prefix` chain untouched.
 fn publish_elastic_refusal_state(engine: &mut dyn SlotEngine, shared: &SharedState, seq: SeqId) {
     let (epoch, n_tokens) = engine
         .slot_infos()
@@ -2175,7 +2166,9 @@ fn publish_elastic_refusal_state(engine: &mut dyn SlotEngine, shared: &SharedSta
         .find(|info| info.id == seq)
         .map(|info| (info.epoch, info.prompt_tokens.len()))
         .unwrap_or((0, 0));
-    publish_slot_admission_state(shared, seq, epoch, SlotState::Idle(None), n_tokens);
+    if n_tokens == 0 {
+        publish_slot_admission_state(shared, seq, epoch, SlotState::Idle(None), 0);
+    }
 }
 
 /// Moves generating conversations that filled their slot (`outgrows_slot`) into the smallest
@@ -2267,11 +2260,10 @@ fn settle_active_job(
             // A mid-decode elastic refusal streams a `503` refusal for THIS request
             // only, leaving every other conversation in the batch untouched: the slot
             // publishes idle and empty (the step cleared and shrank it).
-            if let Some(msg) = elastic_kv::unavailable_message(&err) {
+            if elastic_kv::is_unavailable(&err) {
                 publish_slot_state(shared, seq, SlotState::Idle(None), engine.resident_len(seq));
                 job.seq = None;
-                job.backlog
-                    .push_back(StreamEvent::Unavailable(msg.to_owned()));
+                job.backlog.push_back(StreamEvent::Unavailable(err));
                 return;
             }
             Err(err)

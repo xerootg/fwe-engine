@@ -10,7 +10,8 @@ chain hash.
 
 By default a slot commits its whole context window's KV storage at load. With
 `--elastic-kv` the slot reserves the address space and commits physical pages only
-as conversations need cells:
+as conversations need cells (every `FWE_ELASTIC_KV*` variable falls back to its
+`LLAMA_ELASTIC_KV*` counterpart when unset):
 
 - `--elastic-kv` (`FWE_ELASTIC_KV`, fallback `LLAMA_ELASTIC_KV`): reserve on demand
   instead of committing every slot's context at load. The advertised per-slot
@@ -29,12 +30,13 @@ as conversations need cells:
 - `--elastic-kv-floor-cells` (`FWE_ELASTIC_KV_FLOOR_CELLS`, default `0` = off):
   a per-slot guaranteed floor. Growth to or below the floor is never refused by the
   host-memory check, and an admission refusal past the floor leaves the slot's
-  resident conversation, its pin `epoch`, and the published `cached_tokens`
-  completely intact — a client retrying a shorter turn reuses the cached prefix. In
-  floor mode a request's declared generation (`max_tokens`, or
+  resident conversation, its pin `epoch`, its published `prefix` chain, and
+  `cached_tokens` completely intact — a client retrying a shorter turn reuses the
+  cached prefix. In floor mode a request's declared generation (`max_tokens`, or
   `--elastic-kv-gen-reserve` when omitted) is reserved up front. Without a floor
   (`floor-cells == 0`), an admission refusal yields the slot instead: the published
-  state drops to `cached_tokens == 0` and the epoch advances.
+  state drops to `prefix == null` and `cached_tokens == 0`, and when the slot held
+  a resident conversation its `epoch` advances.
 - `--elastic-kv-gen-reserve` (`FWE_ELASTIC_KV_GEN_RESERVE`, default `8192`),
   `--elastic-kv-margin` (`FWE_ELASTIC_KV_MARGIN`, default `4096`),
   `--elastic-kv-shrink` (`FWE_ELASTIC_KV_SHRINK`, default `65536`): the up-front

@@ -469,6 +469,48 @@ impl FakeEngine {
         Ok(plan.target_cells)
     }
 
+    fn elastic_reserve_for_move(
+        &mut self,
+        src: SeqId,
+        dst: SeqId,
+        need: usize,
+    ) -> Result<usize, String> {
+        let Some(state) = self.elastic.as_mut() else {
+            return Ok(0);
+        };
+        let dst_n_ctx = self.conversations[dst].n_ctx;
+        let n_ctxs: Vec<usize> = self.conversations.iter().map(|c| c.n_ctx).collect();
+        let check = GrowthCheck {
+            policy: &state.policy,
+            mem_probe: state.mem_probe.as_ref(),
+            bytes_per_cell: state.bytes_per_cell,
+            slot_n_ctx: dst_n_ctx,
+            cur_cells: state.committed_cells[src],
+            need,
+            other_floor_deficit_bytes: state.other_floor_deficit_for_move(src, dst, &n_ctxs),
+        };
+        let plan = elastic_kv::check_and_commit(check, &mut |_| Ok(()))?;
+        state.committed_cells[src] = plan.target_cells;
+        state.active_reserved_cells[src] =
+            state.active_reserved_cells[src].max(plan.need.min(dst_n_ctx));
+        Ok(plan.target_cells)
+    }
+
+    fn elastic_yield_slot(&mut self, seq: SeqId) {
+        if let Some(state) = &mut self.elastic {
+            state.committed_cells[seq] = 0;
+            state.active_reserved_cells[seq] = 0;
+        }
+        if let Some(conv) = self.conversations.get_mut(seq) {
+            conv.committed.clear();
+            conv.checkpoints.clear();
+            conv.last_priority = 0;
+            if let Some(req) = conv.request.as_mut() {
+                req.finished = false;
+            }
+        }
+    }
+
     /// Sets the wall-clock throughput every conversation reports, so a test can drive
     /// the rate recorder (`§Rate semantics`) through the full worker.
     pub(super) fn set_timings(&mut self, tok_per_s: f64) {
@@ -874,11 +916,9 @@ impl SlotEngine for FakeEngine {
             let was_empty = conv.committed.is_empty();
             if let Err(msg) = self.elastic_reserve(seq, n_need) {
                 if policy.floor_cells == 0 {
-                    // Yield the slot's memory: clear the resident conversation.
-                    let conv = &mut self.conversations[seq];
-                    conv.committed.clear();
-                    conv.checkpoints.clear();
-                    conv.last_priority = 0;
+                    // Yield the slot's memory: clear the resident conversation and its
+                    // committed cell tracking.
+                    self.elastic_yield_slot(seq);
                     if !was_empty {
                         self.admissions += 1;
                         self.conversations[seq].last_admitted = self.admissions;
@@ -1108,10 +1148,11 @@ impl SlotEngine for FakeEngine {
                 self.conversations[dst].n_ctx, self.conversations[src].n_ctx
             ));
         }
-        // Commit the moving conversation's headroom in `dst` BEFORE anything is swapped.
+        // Commit the moving conversation's headroom on `src` against `dst`'s context
+        // ceiling BEFORE parking `dst` or swapping conversations.
         if self.elastic.is_some() {
             let need = self.conversations[src].committed.len().saturating_add(1);
-            self.elastic_reserve(dst, need)?;
+            self.elastic_reserve_for_move(src, dst, need)?;
         }
         if self.prompt_cache.is_enabled() || self.disk_cache.is_some() {
             let dst_conv = &mut self.conversations[dst];
@@ -1340,6 +1381,7 @@ impl SlotEngine for FakeEngine {
             if let Some(need) = elastic_need
                 && let Err(msg) = self.elastic_reserve(seq, need)
             {
+                self.elastic_yield_slot(seq);
                 out.push((seq, Err(msg)));
                 continue;
             }
@@ -1466,7 +1508,7 @@ impl SlotEngine for FakeEngine {
     }
 
     fn retire(&mut self, seq: SeqId) -> Result<GenerationOutcome, String> {
-        let (mut req, keep_need, slot_n_ctx) = {
+        let (mut req, slot_n_ctx) = {
             let conv = self
                 .conversations
                 .get_mut(seq)
@@ -1475,21 +1517,8 @@ impl SlotEngine for FakeEngine {
             conv.task_seq = 0;
             conv.prompt_turn = 0;
             conv.decode_turn = 0;
-            (
-                conv.request.take().ok_or("no request")?,
-                conv.committed.len(),
-                conv.n_ctx,
-            )
+            (conv.request.take().ok_or("no request")?, conv.n_ctx)
         };
-        // Retire-time shrink lifecycle: clear the active reservation and release the
-        // overcommit past the resident need plus the hysteresis margin.
-        if let Some(state) = self.elastic.as_mut() {
-            state.active_reserved_cells[seq] = 0;
-            let keep_tgt = elastic_kv::target_cells(keep_need, state.policy.margin, slot_n_ctx);
-            if state.committed_cells[seq] > keep_tgt.saturating_add(state.policy.shrink) {
-                state.committed_cells[seq] = keep_tgt;
-            }
-        }
         self.log.admitted.fetch_sub(1, Ordering::AcqRel);
         if !req.finished {
             let conv = self
@@ -1499,7 +1528,21 @@ impl SlotEngine for FakeEngine {
             conv.committed.clear();
             conv.checkpoints.clear();
             conv.last_priority = 0;
+            if let Some(state) = self.elastic.as_mut() {
+                state.active_reserved_cells[seq] = 0;
+                if state.committed_cells[seq] > state.policy.shrink {
+                    state.committed_cells[seq] = 0;
+                }
+            }
             return Err("request did not finish".to_owned());
+        }
+        let keep_need = self.conversations.get(seq).map_or(0, |c| c.committed.len());
+        if let Some(state) = self.elastic.as_mut() {
+            state.active_reserved_cells[seq] = 0;
+            let keep_tgt = elastic_kv::target_cells(keep_need, state.policy.margin, slot_n_ctx);
+            if state.committed_cells[seq] > keep_tgt.saturating_add(state.policy.shrink) {
+                state.committed_cells[seq] = keep_tgt;
+            }
         }
         let timings = req.timings();
         let matched_stop = req.request.splitter.matched_stop().map(ToOwned::to_owned);

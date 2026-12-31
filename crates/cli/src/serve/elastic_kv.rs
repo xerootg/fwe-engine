@@ -16,8 +16,14 @@ pub(super) const ELASTIC_CELL_PAD: usize = 256;
 /// this prefix to stream an HTTP `503` refusal instead of a `500` engine error.
 pub(super) const UNAVAILABLE_PREFIX: &str = "out of KV cache memory: ";
 
+/// Whether `err` is an elastic KV refusal (`503`).
+pub(super) fn is_unavailable(err: &str) -> bool {
+    err.starts_with(UNAVAILABLE_PREFIX)
+}
+
 /// Strips [`UNAVAILABLE_PREFIX`] from a failed step's error, returning the refusal
-/// message when the failure was an elastic KV refusal.
+/// detail when the failure was an elastic KV refusal.
+#[cfg(test)]
 pub(super) fn unavailable_message(err: &str) -> Option<&str> {
     err.strip_prefix(UNAVAILABLE_PREFIX)
 }
@@ -110,6 +116,37 @@ impl ElasticKvState {
             );
             deficit = deficit.saturating_add(
                 u64::try_from(fl_t.saturating_sub(self.committed_cells[t]))
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(self.bytes_per_cell as u64),
+            );
+        }
+        deficit
+    }
+
+    /// Post-move floor deficit over every slot other than `dst` when the conversation in
+    /// `src` moves into `dst` and `src` is vacated (`committed_cells[src]` becomes `0`).
+    pub(super) fn other_floor_deficit_for_move(
+        &self,
+        src: usize,
+        dst: usize,
+        n_ctxs: &[usize],
+    ) -> u64 {
+        if !(self.policy.refuse && self.policy.floor_cells > 0) {
+            return 0;
+        }
+        let mut deficit = 0_u64;
+        for (t, &slot_n_ctx) in n_ctxs.iter().enumerate() {
+            if t == dst {
+                continue;
+            }
+            let fl_t = target_cells(
+                self.policy.floor_cells.min(slot_n_ctx),
+                self.policy.margin,
+                slot_n_ctx,
+            );
+            let committed_after = if t == src { 0 } else { self.committed_cells[t] };
+            deficit = deficit.saturating_add(
+                u64::try_from(fl_t.saturating_sub(committed_after))
                     .unwrap_or(u64::MAX)
                     .saturating_mul(self.bytes_per_cell as u64),
             );
@@ -327,9 +364,14 @@ mod tests {
             "within the floor the generation reserve is added and capped at it"
         );
         assert_eq!(
+            admission_cells(2000, Some(500), &p, 4096),
+            2001 + 500,
+            "a burst with explicit max_tokens reserves that declared answer"
+        );
+        assert_eq!(
             admission_cells(2000, Some(0), &p, 4096),
             2001 + 256,
-            "a burst past the floor reserves the full answer"
+            "a burst with zero max_tokens falls back to gen_reserve"
         );
         assert_eq!(
             admission_cells(2000, None, &p, 4096),

@@ -16260,5 +16260,219 @@ fn elastic_virtual_allocator_slots_start_uncommitted_and_release_on_reset()
         0,
         "reset + shrink releases the slot's pages"
     );
+
+    // Cancelling a request mid-prefill and retiring it resets the abandoned SeqState and
+    // releases its committed KV pages immediately (rather than clamping to the unfinished
+    // engine cursor).
+    let long_prompt: Vec<u32> = (10..80).collect();
+    let seq = slot.admit(greedy_request(&long_prompt, 32), None)?.seq;
+    let cancel = AtomicBool::new(false);
+    let _ = slot.step_prefill(seq, &cancel, &mut |_delta| {})?;
+    assert!(
+        slot.committed_kv_bytes_for_test(seq)? > 0,
+        "prefill committed KV pages before cancellation"
+    );
+    assert!(
+        slot.retire(seq).is_err(),
+        "retiring an unfinished request returns an error"
+    );
+    assert_eq!(
+        slot.committed_kv_bytes_for_test(seq)?,
+        0,
+        "retiring a cancelled/unfinished request immediately shrinks KV pages to zero"
+    );
+    Ok(())
+}
+
+#[test]
+fn elastic_signals_prefix_preservation_and_real_slot_outgrow_move_commit()
+-> Result<(), Box<dyn std::error::Error>> {
+    // 1. Over HTTP (`/v1/chat/completions` + `GET /fwe/v1/signals`):
+    //    - In floor mode (`floor_cells > 0`), a `503` burst refusal preserves BOTH the
+    //      published `slots[0].prefix` chain, `slots[0].cached_tokens`, and `slots[0].epoch`,
+    //      and the `503` error message carries `"out of KV cache memory: ..."`.
+    //    - In non-floor mode (`floor_cells == 0`), an admission `503` refusal clears
+    //      `slots[0].prefix` to `null`, drops `slots[0].cached_tokens` to `0`, and
+    //      advances `slots[0].epoch`.
+    let tok = tokenizer()?;
+    let long_msg = "alpha beta gamma ".repeat(120);
+    for (floor_cells, expect_preserved) in [(256_usize, true), (0_usize, false)] {
+        let (probe_handle, probe) = shared_probe(Some(u64::MAX));
+        let (mut engine, _log) = super::fake::FakeEngine::with_slot_contexts(
+            vec!["assistant reply"; 2],
+            Duration::from_millis(0),
+            &[4096],
+        )?;
+        let pol = elastic_policy(true, true, floor_cells, 0, 0);
+        engine.set_elastic_kv(pol, Arc::clone(&probe));
+        let mut cfg = test_config(1);
+        cfg.slots_n_ctx = vec![4096].into();
+        cfg.slot.max_seq_len = 4096;
+        cfg.elastic = pol;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let (shared, jobs) = super::start_http(
+            listener,
+            cfg,
+            Arc::new(tok.clone()),
+            Arc::new(crate::chat::ChatMl),
+        )?;
+        let worker_state = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            run_slot_worker(&mut engine, &worker_state, &jobs);
+        });
+
+        // Warm turn 1 populates `slots[0].prefix` and `slots[0].cached_tokens > 0`.
+        let turn1 = json!({
+            "model": "fake",
+            "max_tokens": 4,
+            "messages": [{"role": "user", "content": "hello there"}],
+        });
+        let (st1, body1) = exchange_split(
+            addr,
+            &post_text("/v1/chat/completions", &turn1.to_string(), Some(API_KEY)),
+        )?;
+        assert_eq!(st1, 200, "{body1}");
+
+        let (sig_st1, sig_body1) = exchange_split(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+        assert_eq!(sig_st1, 200, "{sig_body1}");
+        let sig_before: Value = serde_json::from_str(&sig_body1)?;
+        let slot_before = &sig_before["slots"][0];
+        let epoch_before = slot_before["epoch"].as_u64().ok_or("epoch u64")?;
+        let cached_before = slot_before["cached_tokens"]
+            .as_u64()
+            .ok_or("cached_tokens u64")?;
+        assert!(cached_before > 0, "{sig_before}");
+        assert!(
+            slot_before["prefix"].is_object(),
+            "chat completion must publish non-null prefix chain: {sig_before}"
+        );
+
+        // Force low MemAvailable and send a burst past `floor_cells`.
+        *probe_handle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(0);
+        let burst_req = json!({
+            "model": "fake",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": long_msg}],
+        });
+        let (st_refused, body_refused) = exchange_split(
+            addr,
+            &post_text(
+                "/v1/chat/completions",
+                &burst_req.to_string(),
+                Some(API_KEY),
+            ),
+        )?;
+        assert_eq!(st_refused, 503, "{body_refused}");
+        let err_json: Value = serde_json::from_str(&body_refused)?;
+        let err_msg = err_json["error"]["message"].as_str().ok_or("error msg")?;
+        assert!(
+            err_msg.starts_with("out of KV cache memory: "),
+            "503 error message must carry canonical prefix: {err_msg}"
+        );
+
+        let (sig_st2, sig_body2) = exchange_split(addr, &get("/fwe/v1/signals", Some(API_KEY)))?;
+        assert_eq!(sig_st2, 200, "{sig_body2}");
+        let sig_after: Value = serde_json::from_str(&sig_body2)?;
+        let slot_after = &sig_after["slots"][0];
+        if expect_preserved {
+            assert_eq!(slot_after["epoch"], json!(epoch_before));
+            assert_eq!(slot_after["cached_tokens"], json!(cached_before));
+            assert_eq!(
+                slot_after["prefix"], slot_before["prefix"],
+                "floor-mode 503 refusal must preserve the published prefix chain"
+            );
+        } else {
+            assert!(
+                slot_after["epoch"].as_u64().unwrap_or(0) > epoch_before,
+                "non-floor yield must advance slot epoch"
+            );
+            assert_eq!(slot_after["cached_tokens"], json!(0));
+            assert!(
+                slot_after["prefix"].is_null(),
+                "non-floor yield must clear published prefix chain"
+            );
+        }
+    }
+
+    // 2. Real `ModelSlot` (`VirtualElasticAllocator`) outgrow `move_conversation(0, 1)`:
+    //    headroom is committed onto `src`'s moving `SeqState` (so after `swap_conversations`,
+    //    `dst` holds physical committed pages >= the larger target while vacated `src` is 0).
+    let dir = tempfile::tempdir()?;
+    let shard = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4_with_geometry(
+        dir.path(),
+        false,
+        16,
+        8,
+        16,
+        1024,
+    )?;
+    let settings = SlotSettings {
+        max_seq_len: 1024,
+        use_mtp: false,
+        spec_ngram: 0,
+        spec_draft_max: None,
+        ctx_checkpoints: 0,
+        checkpoint_min_step: 0,
+        cache_ram: PromptCacheLimit::Disabled,
+    };
+    let crate::engine::LoadedEngine {
+        tokenizer, engine, ..
+    } = load_engine(
+        &shard,
+        EngineLoadOptions {
+            threads: 2,
+            max_seq_len: settings.max_seq_len,
+            kv_precision: Some(KvPrecision::F32),
+            gpu_vram_bytes: 0,
+            fpga_cfg: None,
+            use_speculative: false,
+            accel_qsa: true,
+            mmap_release_after_use: false,
+            expert_store: None,
+            allocator: Some(std::sync::Arc::new(
+                fwe_expert_store::elastic_vm::VirtualElasticAllocator,
+            )),
+        },
+    )?;
+    let vocab = engine.vocab_size();
+    let bytes_per_cell = engine.kv_bytes_per_cell();
+    let mut slot = ModelSlot::with_slot_contexts(
+        engine,
+        settings,
+        Arc::new(tokenizer),
+        vocab,
+        Vec::new(),
+        &[32, 1024],
+        Some(super::elastic_kv::ElasticKvState::new(
+            elastic_policy(true, true, 0, 0, 0),
+            static_probe(Some(u64::MAX)),
+            bytes_per_cell,
+            2,
+        )),
+    )?;
+    let prompt: Vec<u32> = (10..30).collect();
+    let adm = slot.admit(greedy_request(&prompt, 8), None)?;
+    assert_eq!(adm.seq, 0);
+    let cancel = AtomicBool::new(false);
+    let _ = slot.step_prefill(0, &cancel, &mut |_delta| {})?;
+    let small_bytes = slot.committed_kv_bytes_for_test(0)?;
+    assert!(small_bytes > 0);
+    assert_eq!(slot.committed_kv_bytes_for_test(1)?, 0);
+
+    let moved = slot.move_conversation(0, 1)?;
+    assert_eq!(moved.seq, 1);
+    assert_eq!(
+        slot.committed_kv_bytes_for_test(0)?,
+        0,
+        "vacated source slot must shrink to 0 committed KV bytes"
+    );
+    let dst_bytes = slot.committed_kv_bytes_for_test(1)?;
+    assert!(
+        dst_bytes > small_bytes,
+        "moved SeqState in destination slot (1024 ctx) must commit full 512-cell target ({dst_bytes} vs {small_bytes})"
+    );
     Ok(())
 }

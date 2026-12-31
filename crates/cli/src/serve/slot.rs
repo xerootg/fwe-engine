@@ -659,6 +659,40 @@ impl ModelSlot {
         Ok(plan.target_cells)
     }
 
+    /// Commits headroom for an outgrow move (`src -> dst`) directly onto `src`'s moving
+    /// `SeqState` against `dst`'s larger context ceiling BEFORE parking `dst` or swapping
+    /// conversations, so `swap_conversations(src, dst)` moves the freshly committed pages
+    /// straight into `dst` and any refusal leaves both slots untouched.
+    fn elastic_reserve_for_move(
+        &mut self,
+        src: SeqId,
+        dst: SeqId,
+        need: usize,
+    ) -> Result<usize, String> {
+        let Some(state) = self.elastic.as_mut() else {
+            return Ok(0);
+        };
+        let dst_n_ctx = self.conversations[dst].n_ctx;
+        let n_ctxs: Vec<usize> = self.conversations.iter().map(|c| c.n_ctx).collect();
+        let engine = &mut *self.engine;
+        let check = GrowthCheck {
+            policy: &state.policy,
+            mem_probe: state.mem_probe.as_ref(),
+            bytes_per_cell: state.bytes_per_cell,
+            slot_n_ctx: dst_n_ctx,
+            cur_cells: state.committed_cells[src],
+            need,
+            other_floor_deficit_bytes: state.other_floor_deficit_for_move(src, dst, &n_ctxs),
+        };
+        let plan = elastic_kv::check_and_commit(check, &mut |tgt| {
+            engine.reserve_conversation_kv(src, tgt)
+        })?;
+        state.committed_cells[src] = plan.target_cells;
+        state.active_reserved_cells[src] =
+            state.active_reserved_cells[src].max(plan.need.min(dst_n_ctx));
+        Ok(plan.target_cells)
+    }
+
     /// Retire-time shrink lifecycle: the active reservation clears, and when the
     /// conversation's committed cells exceed its resident need plus the hysteresis
     /// margin, the overcommit releases.
@@ -958,14 +992,16 @@ impl SlotEngine for ModelSlot {
                 self.conversations[dst].n_ctx, self.conversations[src].n_ctx
             ));
         }
-        // Commit the moving conversation's headroom in `dst` BEFORE anything is swapped,
-        // so a refusal leaves both slots untouched.
+        // Commit the moving conversation's headroom on `src`'s `SeqState` (against `dst`'s
+        // larger `n_ctx`) BEFORE parking `dst` or swapping conversations, so a refusal
+        // leaves both slots untouched and the committed pages travel into `dst` with the
+        // pointer swap.
         if self.elastic.is_some() {
             let need = self.conversations[src]
                 .committed_tokens
                 .len()
                 .saturating_add(1);
-            self.elastic_reserve(dst, need)?;
+            self.elastic_reserve_for_move(src, dst, need)?;
         }
         self.park_conversation(dst)?;
         self.engine.swap_conversations(src, dst)?;
@@ -1161,7 +1197,6 @@ impl SlotEngine for ModelSlot {
                 .take()
                 .ok_or_else(|| format!("conversation {seq} has no request"))?
         };
-        self.elastic_retire_shrink(seq);
         // `metrics_on_prediction` runs from `slot.release`'s `callback_on_reset`
         // (server-context.cpp:885-895, :1797-1802) on every release, engine errors
         // included, whenever the request produced at least one token.
@@ -1185,8 +1220,18 @@ impl SlotEngine for ModelSlot {
                 conv.checkpoints.clear();
                 conv.last_priority = 0;
             }
+            if self.elastic.is_some() {
+                // Reset the abandoned `SeqState` before shrinking so `shrink_tokens` does
+                // not clamp to an unfinished request's uncommitted `seq_len`.
+                let _ = self
+                    .engine
+                    .bind_conversation(seq)
+                    .and_then(|()| self.engine.reset());
+            }
+            self.elastic_retire_shrink(seq);
             return Err("request did not finish".to_owned());
         }
+        self.elastic_retire_shrink(seq);
         Ok(generation.outcome())
     }
 
