@@ -1212,6 +1212,10 @@ mod linux {
                     return Ok(());
                 }
                 if Instant::now() >= deadline {
+                    // The bridge may still be moving data through local BAR4 staging/result
+                    // mirrors. Keep it poisoned so buffer reuse checks and `Drop` keep draining it,
+                    // including when discovery found it busy and left `remote_peer` unset.
+                    self.bridge_poisoned_in_flight = true;
                     let link_status = self.read_qsfp_reg(qsfp_reg::LINK_STATUS);
                     return Err(UramBarError::RemoteBridgeFault {
                         op: "REM_OP_ABORT_CLR_DRAIN",
@@ -1841,6 +1845,11 @@ mod linux {
             local_results_out: &mut [f32],
             remote_results_out: &mut [f32],
         ) -> Result<(), UramBarError> {
+            if local_slices.is_empty() && !local_results_out.is_empty() {
+                return Err(UramBarError::InvalidBatchGeometry(
+                    "local_results_out non-empty when local_slices is empty",
+                ));
+            }
             if remote_slices.is_empty() {
                 if !remote_results_out.is_empty() {
                     return Err(UramBarError::InvalidBatchGeometry(
@@ -1854,11 +1863,6 @@ mod linux {
                     per_job_act,
                     local_results_out,
                 );
-            }
-            if local_slices.is_empty() && !local_results_out.is_empty() {
-                return Err(UramBarError::InvalidBatchGeometry(
-                    "local_results_out non-empty when local_slices is empty",
-                ));
             }
 
             let t0 = Instant::now();
