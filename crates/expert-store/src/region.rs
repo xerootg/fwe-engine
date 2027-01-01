@@ -5,8 +5,12 @@
 //! record landed, is the expert bank's (`fwe_core::expert_bank`): a slot is written only by
 //! the read of the fill the bank planned into it, and read only for an expert the bank says is
 //! resident. The slot past each group's last one, which the geometry keeps free for kernels
-//! that read beyond the last expert, is not a slot here and stays zero.
+//! that read beyond the last expert, is not a slot here and stays zero. The memory valve
+//! gives the pages of released slots back to the kernel and takes them back on re-arm
+//! ([`BankRegion::drop_slot_pages`], [`BankRegion::take_slot_pages`]); which slots are
+//! released is the bank's decision.
 
+use std::io;
 use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -184,10 +188,13 @@ impl AsRef<[u8]> for BankRegionPin {
 }
 
 /// One page-aligned host allocation holding every group's slots.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct BankRegion {
     memory: Arc<AlignedBytes>,
     layout: RegionLayout,
+    /// Whether the pages are kept out of swap: a page drop has to unlock first and a page
+    /// take has to lock again.
+    locked: MemoryLock,
 }
 
 impl BankRegion {
@@ -215,6 +222,7 @@ impl BankRegion {
         Ok(Self {
             memory: Arc::new(memory),
             layout: layout.clone(),
+            locked: lock,
         })
     }
 
@@ -222,6 +230,114 @@ impl BankRegion {
     #[must_use]
     pub fn layout(&self) -> &RegionLayout {
         &self.layout
+    }
+
+    /// Whether the region's pages are kept out of swap.
+    #[must_use]
+    pub const fn memory_lock(&self) -> MemoryLock {
+        self.locked
+    }
+
+    /// The inward whole-page byte range `[a, b)` of the contiguous slots
+    /// `first_slot..=last_slot` of `group`. [`RegionLayout::plan`] requires every cached
+    /// group's slot stride to be a multiple of the system page size, and rounding inward
+    /// guarantees `madvise` only ever touches whole pages wholly contained in the slot run.
+    fn slot_page_range(
+        &self,
+        group: usize,
+        first_slot: u32,
+        last_slot: u32,
+    ) -> Result<(usize, usize), Error> {
+        let missing = || Error::NoSuchSlot {
+            group,
+            slot: first_slot,
+        };
+        let plan = self
+            .layout
+            .groups
+            .get(group)
+            .filter(|g| first_slot <= last_slot && last_slot < g.n_slots)
+            .ok_or_else(missing)?;
+        let page = self.layout.page.bytes();
+        let lo = plan
+            .offset
+            .checked_add(first_slot as usize * plan.stride)
+            .ok_or(Error::SizeOverflow)?;
+        let hi = plan
+            .offset
+            .checked_add((last_slot as usize + 1) * plan.stride)
+            .ok_or(Error::SizeOverflow)?;
+        let a = lo.next_multiple_of(page);
+        let b = hi / page * page;
+        Ok((a, b))
+    }
+
+    /// Gives the whole pages of the contiguous slots `first_slot..=last_slot` of `group` back
+    /// to the kernel, and returns the byte count given back. Zero whole pages inside the run
+    /// gives zero. The mapping stays: the released slots become misses the bank refills.
+    ///
+    /// Takes a shared reference on purpose: the callers hold the bank's lock and have already
+    /// parked every slot in `first_slot..=last_slot`, so no resident-slot borrow
+    /// ([`Self::slot`]), fill write ([`Self::slot_ptr_mut`]), or active coherent GPU kernel
+    /// reads `[a, b)` (`SharedHostRegion::as_bytes` is inspected only during one-time device
+    /// registration to obtain `(addr, len)`).
+    pub fn drop_slot_pages(
+        &self,
+        group: usize,
+        first_slot: u32,
+        last_slot: u32,
+    ) -> Result<u64, Error> {
+        let (a, b) = self.slot_page_range(group, first_slot, last_slot)?;
+        if b <= a {
+            return Ok(0);
+        }
+        let ptr = self.memory.raw_ptr().as_ptr();
+        // SAFETY: `[a, b)` is page-aligned inside the anonymous mapping `memory` owns, and
+        // every slot covering `[a, b)` is parked (disjoint from all resident `&[u8]` slot
+        // slices and in-flight reads).
+        if self.locked == MemoryLock::Locked
+            && unsafe { libc::munlock(ptr.add(a).cast(), b - a) } != 0
+        {
+            // `MADV_DONTNEED` is refused on a locked range, so the unlock is not optional.
+            return Err(Error::Io(io::Error::last_os_error()));
+        }
+        // SAFETY: `[a, b)` is page-aligned inside the unlocked range of the live mapping and
+        // belongs exclusively to parked slots with no live resident slice or active kernel read.
+        if unsafe { libc::madvise(ptr.add(a).cast(), b - a, libc::MADV_DONTNEED) } != 0 {
+            let err = io::Error::last_os_error();
+            if self.locked == MemoryLock::Locked {
+                // SAFETY: best effort to restore the region's lock policy on `[a, b)` inside
+                // the live mapping after a failed `MADV_DONTNEED`.
+                unsafe { lock_range_onfault(ptr.add(a).cast(), b - a) };
+            }
+            return Err(Error::Io(err));
+        }
+        Ok(u64::try_from(b - a)?)
+    }
+
+    /// Re-arms the whole pages of the contiguous parked slots `first_slot..=last_slot` of
+    /// `group`, restoring the region's lock policy (`MLOCK_ONFAULT` with `mlock` fallback)
+    /// when the region is locked so pages lock as subsequent fills fault them in rather than
+    /// populating eagerly under the bank lock. Best effort: a lock the system refuses leaves
+    /// the pages pageable, and the valve keeps serving.
+    ///
+    /// Takes a shared reference so callers can run it outside the bank mutex while the
+    /// claimed slots remain parked in the bank (disjoint from all resident slots and fills).
+    pub fn take_slot_pages(
+        &self,
+        group: usize,
+        first_slot: u32,
+        last_slot: u32,
+    ) -> Result<(), Error> {
+        let (a, b) = self.slot_page_range(group, first_slot, last_slot)?;
+        if b <= a || self.locked != MemoryLock::Locked {
+            return Ok(());
+        }
+        let ptr = self.memory.raw_ptr().as_ptr();
+        // SAFETY: `[a, b)` is page-aligned inside the live mapping `memory` owns and covers
+        // only parked slots claimed for re-arming.
+        unsafe { lock_range_onfault(ptr.add(a).cast(), b - a) };
+        Ok(())
     }
 
     /// Creates a [`SharedHostRegion`] retaining the underlying `Arc<AlignedBytes>` mapping for
@@ -286,6 +402,30 @@ impl BankRegion {
             return Err(missing());
         }
         Ok(start..end)
+    }
+}
+
+/// Locks `[addr, addr + len)` with `MLOCK_ONFAULT` on Linux so re-armed slots lock as fills
+/// fault them in without eagerly populating zero pages; falls back to `mlock` when the
+/// running kernel rejects `mlock2`.
+///
+/// # Safety
+/// `[addr, addr + len)` must lie within a live mapping owned by the caller.
+unsafe fn lock_range_onfault(addr: *const libc::c_void, len: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: caller guarantees `[addr, addr + len)` lies inside a live mapping.
+        if unsafe { libc::mlock2(addr, len, libc::MLOCK_ONFAULT) } == 0 {
+            return;
+        }
+        let raw = io::Error::last_os_error().raw_os_error();
+        if !matches!(raw, Some(libc::ENOSYS | libc::EINVAL)) {
+            return;
+        }
+    }
+    // SAFETY: caller guarantees `[addr, addr + len)` lies inside a live mapping.
+    unsafe {
+        libc::mlock(addr, len);
     }
 }
 
@@ -524,6 +664,61 @@ mod tests {
             region.slot_mut(1, 0),
             Err(Error::NoSuchSlot { group: 1, slot: 0 })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn locked_region_drop_unlocks_vma_and_take_restores_vm_locked() -> TestResult {
+        let page = page_size()?;
+        let stride = u64::try_from(page.bytes())?;
+        let geometry = BankGeometry::plan(
+            stride * 3,
+            stride,
+            Routing::new(1, 4, 2)?,
+            vec![BankGroupLayout::new(vec![0], stride, stride)?],
+        )?;
+        let layout = RegionLayout::plan(&geometry, page)?;
+        let region = match BankRegion::allocate(&layout, MemoryLock::Locked) {
+            Ok(r) => r,
+            Err(Error::MemoryLock(_)) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let slot0 = region.memory.raw_ptr().as_ptr();
+        let len = page.bytes();
+        // Linux refuses `MADV_DONTNEED` with `EINVAL` on a `VM_LOCKED` range.
+        // SAFETY: `[slot0, slot0 + len)` is slot 0 inside `region`'s live mapping.
+        let rc_initial = unsafe { libc::madvise(slot0.cast(), len, libc::MADV_DONTNEED) };
+        assert_eq!(
+            rc_initial, -1,
+            "initial locked slot must refuse MADV_DONTNEED"
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+
+        // Dropping slot 0 unlocks its VMA and releases its page.
+        assert_eq!(region.drop_slot_pages(0, 0, 0)?, stride);
+        // SAFETY: slot 0 is now unlocked; `MADV_DONTNEED` on an unlocked range succeeds.
+        let rc_unlocked = unsafe { libc::madvise(slot0.cast(), len, libc::MADV_DONTNEED) };
+        assert_eq!(
+            rc_unlocked, 0,
+            "dropped slot must be unlocked before take_slot_pages"
+        );
+
+        // Re-taking slot 0 restores `VM_LOCKED` (`MLOCK_ONFAULT`), so `MADV_DONTNEED` without
+        // `munlock` is refused with `EINVAL` again (a no-op `take_slot_pages` leaves it `0`).
+        region.take_slot_pages(0, 0, 0)?;
+        // SAFETY: `[slot0, slot0 + len)` is slot 0 inside `region`'s live mapping.
+        let rc_retaken = unsafe { libc::madvise(slot0.cast(), len, libc::MADV_DONTNEED) };
+        assert_eq!(
+            rc_retaken, -1,
+            "take_slot_pages must re-lock the slot VMA so MADV_DONTNEED is refused again"
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINVAL)
+        );
         Ok(())
     }
 }

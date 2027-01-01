@@ -17,6 +17,9 @@
 //! - [`bank`]: the store's bank. A lookup turns a routing into resident slots and misses with
 //!   their file offsets; a fill reads the misses into their slots and lands each record in the
 //!   core bank as its read completes.
+//! - [`valve`]: the memory valve that keeps the host's `MemAvailable` above a reserve by
+//!   releasing the bank's least recently used resident slots and re-arming them when the host
+//!   has been calm for a while.
 //! - [`rng`]: seeded randomness for driving a bank when no routing trace is at hand.
 //!
 //! The crate needs Linux.
@@ -35,6 +38,7 @@ pub mod nvme_p2p;
 pub(crate) mod pool;
 pub mod region;
 pub mod rng;
+pub mod valve;
 
 pub use aligned::page_size;
 pub use error::Error;

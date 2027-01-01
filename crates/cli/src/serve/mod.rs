@@ -1179,7 +1179,7 @@ fn resolve_sched_policy(flags: SchedCliFlags) -> Result<SchedPolicy, String> {
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [--elastic-kv [--elastic-kv-refuse] [--elastic-kv-floor-mib N] [--elastic-kv-stream-max N] [--elastic-kv-floor-cells N] [--elastic-kv-gen-reserve N] [--elastic-kv-margin N] [--elastic-kv-shrink N]] [(-cram | --cache-ram) MIB] [--cache-disk DIR [--cache-disk-mib MIB] [--cache-disk-min-free-pct PCT] [--cache-disk-queue N] [--cache-disk-stream-mib MIB]] [--shutdown-timeout-ms MS] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru] [--expert-snapshot <bank.k3sn> [--expert-snapshot-every SECS]]]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [--elastic-kv [--elastic-kv-refuse] [--elastic-kv-floor-mib N] [--elastic-kv-stream-max N] [--elastic-kv-floor-cells N] [--elastic-kv-gen-reserve N] [--elastic-kv-margin N] [--elastic-kv-shrink N]] [(-cram | --cache-ram) MIB] [--cache-disk DIR [--cache-disk-mib MIB] [--cache-disk-min-free-pct PCT] [--cache-disk-queue N] [--cache-disk-stream-mib MIB]] [--shutdown-timeout-ms MS] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru] [--expert-lfu-half-life N] [--expert-second-chance N] [--expert-snapshot <bank.k3sn> [--expert-snapshot-every SECS]] [--expert-reserve-mib N [--expert-valve-floor 0..=100] [--expert-valve-interval-ms MS] [--expert-valve-regrow-secs S]]]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
@@ -1223,6 +1223,9 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let mut endpoint_metrics = false;
     let mut default_sampling = DefaultSamplingConfig::default();
     let mut expert_store: Option<String> = None;
+    let mut valve_flags = crate::glm5_expert_store::ExpertValveCliFlags::default();
+    let mut lfu_half_life: Option<u32> = None;
+    let mut second_chance: Option<u8> = None;
     let mut nvme_p2p: Option<String> = None;
     let mut nvme_p2p_model: Option<String> = None;
     let mut expert_bank_mib: Option<std::num::NonZeroU64> = None;
@@ -1661,6 +1664,68 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
                         .clone(),
                 );
             }
+            "--expert-reserve-mib" | "--expert-store-reserve-mib" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--expert-reserve-mib requires a value")?
+                    .clone();
+                valve_flags.reserve_mib = Some(raw.parse().map_err(|_| {
+                    format!("`--expert-reserve-mib` takes a number of MiB, not `{raw}`")
+                })?);
+            }
+            "--expert-valve-floor" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--expert-valve-floor requires a value")?
+                    .clone();
+                valve_flags.floor = Some(raw.parse().map_err(|_| {
+                    format!("`--expert-valve-floor` takes a floor of 0..=100, not `{raw}`")
+                })?);
+            }
+            "--expert-valve-interval-ms" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--expert-valve-interval-ms requires a value")?
+                    .clone();
+                valve_flags.interval_ms = Some(raw.parse().map_err(|_| {
+                    format!(
+                        "`--expert-valve-interval-ms` takes a number of milliseconds, not `{raw}`"
+                    )
+                })?);
+            }
+            "--expert-valve-regrow-secs" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--expert-valve-regrow-secs requires a value")?
+                    .clone();
+                valve_flags.regrow_secs = Some(raw.parse().map_err(|_| {
+                    format!("`--expert-valve-regrow-secs` takes a number of seconds, not `{raw}`")
+                })?);
+            }
+            "--expert-lfu-half-life" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--expert-lfu-half-life requires a value")?
+                    .clone();
+                lfu_half_life = Some(raw.parse().map_err(|_| {
+                    format!("`--expert-lfu-half-life` takes a half-life of at least 1, not `{raw}`")
+                })?);
+            }
+            "--expert-second-chance" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("--expert-second-chance requires a value")?
+                    .clone();
+                second_chance = Some(raw.parse().map_err(|_| {
+                    format!("`--expert-second-chance` takes a reprieve of 0..=255, not `{raw}`")
+                })?);
+            }
             "--elastic-kv" => {
                 elastic_flags.enabled = Some(true);
             }
@@ -1812,6 +1877,18 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         expert_store.is_some(),
         |name| std::env::var(name).ok(),
     )?;
+    let valve_config = crate::glm5_expert_store::resolve_expert_valve_args(
+        valve_flags,
+        expert_store.is_some(),
+        |name| std::env::var(name).ok(),
+    )?;
+    let (half_life, second_chance) = crate::glm5_expert_store::resolve_expert_bank_policy_args(
+        lfu_half_life,
+        second_chance,
+        expert_bank_lru,
+        expert_store.is_some() || nvme_p2p.is_some(),
+        |name| std::env::var(name).ok(),
+    )?;
     let mut expert_store_options = match (&expert_store, &nvme_p2p) {
         (Some(path), None) => Some(crate::glm5_expert_store::ExpertStoreOptions::new(
             PathBuf::from(path),
@@ -1832,6 +1909,12 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         (expert_store_options.as_mut(), expert_snapshot_args)
     {
         *options = options.clone().with_snapshot(Some(path), every)?;
+    }
+    if let Some(options) = expert_store_options.as_mut() {
+        *options = options
+            .clone()
+            .with_bank_policy(half_life, second_chance)
+            .with_valve(valve_config, None);
     }
     let auth = resolve_auth_policy(
         &raw_api_keys,

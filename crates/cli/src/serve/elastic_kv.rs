@@ -171,6 +171,9 @@ pub(super) struct GrowthCheck<'a> {
     pub(super) policy: &'a ElasticKvPolicy,
     /// The host-memory probe (`MemAvailable` in bytes, `None` when unknown).
     pub(super) mem_probe: &'a (dyn Fn() -> Option<u64> + Send + Sync),
+    /// The expert bank's memory valve, when the loaded model runs one: releases before the
+    /// commit and counts releasable bytes into the burst admission.
+    pub(super) valve: Option<&'a dyn crate::engine::ElasticMemoryValve>,
     /// Exact per-cell byte cost of one conversation's KV layers.
     pub(super) bytes_per_cell: usize,
     /// The slot's context ceiling.
@@ -240,6 +243,7 @@ pub(super) fn check_and_commit(
     let GrowthCheck {
         policy,
         mem_probe,
+        valve,
         bytes_per_cell,
         slot_n_ctx,
         cur_cells,
@@ -271,26 +275,40 @@ pub(super) fn check_and_commit(
     if policy.refuse {
         if policy.floor_cells > 0 {
             // 4a. Only a BURST past the slot's guaranteed floor consults MemAvailable,
-            // and it must cover the other slots' floor deficits too.
+            // and it must cover the other slots' floor deficits and the valve's reserve
+            // too. What the bank could still release counts towards the requirement.
             let fl_s = target_cells(
                 policy.floor_cells.min(slot_n_ctx),
                 policy.margin,
                 slot_n_ctx,
             );
             if tgt_cells > fl_s {
+                let (releasable, valve_keep) = valve.map_or((0, 0), |valve| {
+                    (valve.releasable_bytes(), valve.valve_reserve_bytes())
+                });
                 let required = grow_bytes
                     .saturating_add(other_floor_deficit_bytes)
+                    .saturating_add(valve_keep)
                     .saturating_add(policy.floor_bytes);
                 if let Some(avail) = mem_probe()
-                    && avail < required
+                    && avail.saturating_add(releasable) < required
                 {
                     return Err(refusal(format!(
-                        "burst to {need} cells refused (available {avail} bytes < required {required} bytes)"
+                        "burst to {need} cells refused (available {avail} bytes + releasable {releasable} bytes < required {required} bytes)"
                     )));
                 }
             }
+            // Admitted (within the slot's guaranteed floor or an admitted burst): the bank
+            // releases down to its reserve before the commit takes the new bytes.
+            if let Some(valve) = valve {
+                valve.make_room(grow_bytes);
+            }
         } else {
-            // 4b. Without a floor, every growth consults MemAvailable.
+            // 4b. Without a floor, every growth consults MemAvailable — after the valve has
+            // released, so a probe reading after the release sees the freed bank bytes.
+            if let Some(valve) = valve {
+                valve.make_room(grow_bytes);
+            }
             let required = grow_bytes.saturating_add(policy.floor_bytes);
             if let Some(avail) = mem_probe()
                 && avail < required
@@ -300,10 +318,28 @@ pub(super) fn check_and_commit(
                 )));
             }
         }
+    } else if let Some(valve) = valve {
+        // Growing without admission control still gives the bank a say: the reserve is
+        // released before the host takes the new bytes.
+        valve.make_room(grow_bytes);
     }
 
-    // 5. Commit the physical pages on the engine.
-    if let Err(err) = commit(tgt_cells) {
+    // 5. Commit the physical pages on the engine. A commit the engine refused gets up to
+    // three more chances, each asking the valve for the whole delta again plus headroom,
+    // the way the fork's cache retries its device mapping.
+    let mut outcome = commit(tgt_cells);
+    if outcome.is_err()
+        && let Some(valve) = valve
+    {
+        for _ in 0..3 {
+            valve.make_room(grow_bytes.saturating_mul(2).saturating_add(1 << 30));
+            outcome = commit(tgt_cells);
+            if outcome.is_ok() {
+                break;
+            }
+        }
+    }
+    if let Err(err) = outcome {
         return Err(refusal(format!(
             "failed to commit {tgt_cells} cells: {err}"
         )));
@@ -406,6 +442,7 @@ mod tests {
                     .unwrap_or_else(|poisoned| poisoned.into_inner()),
                 need: 101,
                 other_floor_deficit_bytes: 0,
+                valve: None,
             },
             &mut |t| {
                 *committed
@@ -443,6 +480,7 @@ mod tests {
                     .unwrap_or_else(|poisoned| poisoned.into_inner()),
                 need: 255,
                 other_floor_deficit_bytes: 0,
+                valve: None,
             },
             &mut |_| Err("commit must not run".to_owned()),
         )
@@ -471,6 +509,7 @@ mod tests {
                 cur_cells: 0,
                 need: 512,
                 other_floor_deficit_bytes: 0,
+                valve: None,
             },
             &mut |_| Ok(()),
         )
@@ -494,6 +533,7 @@ mod tests {
                 cur_cells: 0,
                 need: 512,
                 other_floor_deficit_bytes: 0,
+                valve: None,
             },
             &mut |_| Ok(()),
         )
@@ -519,6 +559,7 @@ mod tests {
                 cur_cells: 0,
                 need: 512,
                 other_floor_deficit_bytes: 0,
+                valve: None,
             },
             &mut |t| {
                 *committed
@@ -553,6 +594,7 @@ mod tests {
                 cur_cells: 0,
                 need: 1024,
                 other_floor_deficit_bytes: 4096,
+                valve: None,
             },
             &mut |_| Ok(()),
         )
@@ -574,6 +616,7 @@ mod tests {
                 cur_cells: 0,
                 need: 1024,
                 other_floor_deficit_bytes: 0,
+                valve: None,
             },
             &mut |_| Ok(()),
         )
@@ -595,6 +638,7 @@ mod tests {
                 cur_cells: 0,
                 need: 512,
                 other_floor_deficit_bytes: 0,
+                valve: None,
             },
             &mut |_| Err("kernel said no".to_owned()),
         )
@@ -610,5 +654,338 @@ mod tests {
         let err = refusal("boom");
         assert_eq!(unavailable_message(&err), Some("boom"));
         assert_eq!(unavailable_message("engine died"), None);
+    }
+
+    /// A scripted valve over the test's simulated `MemAvailable`: `make_room` releases down
+    /// to the reserve, and the release raises the same reading the probe answers — the way
+    /// the real valve's page drops raise the host's `MemAvailable`.
+    struct FakeValve {
+        inner: std::sync::Mutex<FakeValveInner>,
+    }
+
+    struct FakeValveInner {
+        reserve: u64,
+        releasable: u64,
+        /// The shared simulated `MemAvailable`, updated in place so the probe sees the
+        /// release.
+        avail: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
+        make_rooms: Vec<u64>,
+    }
+
+    impl FakeValve {
+        fn new(
+            avail: &std::sync::Arc<std::sync::Mutex<Option<u64>>>,
+            reserve: u64,
+            releasable: u64,
+        ) -> Self {
+            Self {
+                inner: std::sync::Mutex::new(FakeValveInner {
+                    reserve,
+                    releasable,
+                    avail: std::sync::Arc::clone(avail),
+                    make_rooms: Vec::new(),
+                }),
+            }
+        }
+    }
+
+    impl crate::engine::ElasticMemoryValve for FakeValve {
+        fn releasable_bytes(&self) -> u64 {
+            self.inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .releasable
+        }
+
+        fn valve_reserve_bytes(&self) -> u64 {
+            self.inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .reserve
+        }
+
+        fn make_room(&self, bytes: u64) {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.make_rooms.push(bytes);
+            let want = inner.reserve.saturating_add(bytes);
+            let releasable = inner.releasable;
+            let avail_slot = std::sync::Arc::clone(&inner.avail);
+            let mut avail = avail_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(avail) = avail.as_mut()
+                && *avail < want
+            {
+                let freed = (want - *avail).min(releasable);
+                inner.releasable -= freed;
+                *avail += freed;
+            }
+        }
+    }
+
+    /// The shared simulated `MemAvailable` the probe and the valve both see.
+    fn shared_avail(start: Option<u64>) -> std::sync::Arc<std::sync::Mutex<Option<u64>>> {
+        std::sync::Arc::new(std::sync::Mutex::new(start))
+    }
+
+    fn shared_probe(
+        avail: &std::sync::Arc<std::sync::Mutex<Option<u64>>>,
+    ) -> impl Fn() -> Option<u64> + Send + Sync + '_ {
+        move || {
+            *avail
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+    }
+
+    #[test]
+    fn a_burst_succeeds_when_mem_available_plus_the_releasable_covers_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut p = policy(true, true);
+        p.floor_cells = 512;
+        p.margin = 0;
+        // Burst to 1280 cells: grow = 1280 * 8 = 10240 B. required = 10240 + valve's
+        // reserve (1000) + floor (0) = 11240. The probe reads 8000 alone and would refuse;
+        // with the bank's 4000 releasable bytes the burst fits.
+        let avail = shared_avail(Some(8000));
+        let valve = FakeValve::new(&avail, 1000, 4000);
+        let committed = std::cell::Cell::new(0_usize);
+        let plan = check_and_commit(
+            GrowthCheck {
+                policy: &p,
+                mem_probe: &shared_probe(&avail),
+                valve: Some(&valve),
+                bytes_per_cell: BYTES,
+                slot_n_ctx: 4096,
+                cur_cells: 0,
+                need: 1024,
+                other_floor_deficit_bytes: 0,
+            },
+            &mut |t| {
+                committed.set(t);
+                Ok(())
+            },
+        )
+        .map_err(|err| format!("the releasable covers the gap: {err}"))?;
+        assert_eq!(plan.target_cells, target_cells(1024, 0, 4096));
+        assert_eq!(committed.get(), target_cells(1024, 0, 4096));
+        // The bank released down to its reserve before the commit, and the probe saw the
+        // freed bytes.
+        let inner = valve
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(inner.make_rooms, [10240]);
+        assert_eq!(
+            *avail
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            Some(11_240)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_burst_refuses_when_the_bank_cannot_cover_the_gap() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut p = policy(true, true);
+        p.floor_cells = 512;
+        p.margin = 0;
+        // The same burst, but the bank holds 1000 releasable bytes: 8000 + 1000 < 11240.
+        let avail = shared_avail(Some(8000));
+        let valve = FakeValve::new(&avail, 1000, 1000);
+        let committed = std::cell::Cell::new(0_usize);
+        let err = check_and_commit(
+            GrowthCheck {
+                policy: &p,
+                mem_probe: &shared_probe(&avail),
+                valve: Some(&valve),
+                bytes_per_cell: BYTES,
+                slot_n_ctx: 4096,
+                cur_cells: 0,
+                need: 1024,
+                other_floor_deficit_bytes: 0,
+            },
+            &mut |t| {
+                committed.set(t);
+                Ok(())
+            },
+        )
+        .err()
+        .ok_or("the burst refuses")?;
+        assert!(
+            unavailable_message(&err).is_some(),
+            "a refusal streams as a 503: {err}"
+        );
+        assert_eq!(committed.get(), 0, "nothing was committed");
+        let inner = valve
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            inner.make_rooms.is_empty(),
+            "a refused burst releases nothing: {:?}",
+            inner.make_rooms
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn without_a_floor_the_valve_releases_before_the_probe_is_read()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut p = policy(true, true);
+        p.floor_cells = 0;
+        p.floor_bytes = 0;
+        // Grow 6144 B past a probe of 2000 B: the valve's 5000 releasable bytes raise the
+        // reading to 7000, and the growth fits after the release.
+        let avail = shared_avail(Some(2000));
+        let valve = FakeValve::new(&avail, 1000, 5000);
+        let plan = check_and_commit(
+            GrowthCheck {
+                policy: &p,
+                mem_probe: &shared_probe(&avail),
+                valve: Some(&valve),
+                bytes_per_cell: BYTES,
+                slot_n_ctx: 1000,
+                cur_cells: 0,
+                need: 512,
+                other_floor_deficit_bytes: 0,
+            },
+            &mut |_| Ok(()),
+        )
+        .map_err(|err| format!("the release made it fit: {err}"))?;
+        assert_eq!(plan.target_cells, target_cells(512, 0, 1000));
+        // A valve with nothing left to release leaves the short reading, and the growth
+        // refuses.
+        let short = shared_avail(Some(2000));
+        let empty = FakeValve::new(&short, 1000, 0);
+        let err = check_and_commit(
+            GrowthCheck {
+                policy: &p,
+                mem_probe: &shared_probe(&short),
+                valve: Some(&empty),
+                bytes_per_cell: BYTES,
+                slot_n_ctx: 1000,
+                cur_cells: 0,
+                need: 512,
+                other_floor_deficit_bytes: 0,
+            },
+            &mut |_| Ok(()),
+        )
+        .err()
+        .ok_or("a short reading with nothing releasable refuses")?;
+        assert!(unavailable_message(&err).is_some(), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_commit_retries_through_the_valve() -> Result<(), Box<dyn std::error::Error>> {
+        let p = policy(true, false);
+        let avail = shared_avail(Some(0));
+        let valve = FakeValve::new(&avail, 0, 0);
+        let attempts = std::cell::Cell::new(0_usize);
+        let grow = u64::try_from(target_cells(512, 0, 1000))?.saturating_mul(BYTES as u64);
+        let plan = check_and_commit(
+            GrowthCheck {
+                policy: &p,
+                mem_probe: &shared_probe(&avail),
+                valve: Some(&valve),
+                bytes_per_cell: BYTES,
+                slot_n_ctx: 1000,
+                cur_cells: 0,
+                need: 512,
+                other_floor_deficit_bytes: 0,
+            },
+            &mut |_t| {
+                let n = attempts.get();
+                attempts.set(n + 1);
+                if n < 2 {
+                    Err("the device is out of memory".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .map_err(|err| format!("the third attempt commits: {err}"))?;
+        assert_eq!(attempts.get(), 3);
+        // Each retry asks the valve for the whole delta again plus a GiB of headroom.
+        let inner = valve
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let retry_ask = grow.saturating_mul(2).saturating_add(1 << 30);
+        assert_eq!(inner.make_rooms, [grow, retry_ask, retry_ask]);
+        assert_eq!(plan.target_cells, target_cells(512, 0, 1000));
+        Ok(())
+    }
+
+    #[test]
+    fn growth_without_refuse_still_asks_the_valve() -> Result<(), Box<dyn std::error::Error>> {
+        let p = policy(true, false);
+        let avail = shared_avail(Some(0));
+        let valve = FakeValve::new(&avail, 0, 0);
+        let grow = u64::try_from(target_cells(512, 0, 1000))?.saturating_mul(BYTES as u64);
+        check_and_commit(
+            GrowthCheck {
+                policy: &p,
+                mem_probe: &shared_probe(&avail),
+                valve: Some(&valve),
+                bytes_per_cell: BYTES,
+                slot_n_ctx: 1000,
+                cur_cells: 0,
+                need: 512,
+                other_floor_deficit_bytes: 0,
+            },
+            &mut |_| Ok(()),
+        )
+        .map_err(|err| format!("no admission control, no refusal: {err}"))?;
+        let inner = valve
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(inner.make_rooms, [grow]);
+        Ok(())
+    }
+
+    #[test]
+    fn growth_inside_the_guaranteed_floor_still_asks_the_valve()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut p = policy(true, true);
+        p.floor_cells = 512;
+        p.floor_bytes = 4096;
+        // Available memory is zero (a burst past 512 cells would be refused), so growth to
+        // 256 cells is admitted via the guaranteed floor branch — and must still ask the
+        // valve to `make_room(grow_bytes)` before committing pages.
+        let avail = shared_avail(Some(0));
+        let valve = FakeValve::new(&avail, 1024, 0);
+        let grow = u64::try_from(target_cells(256, 0, 1000))?.saturating_mul(BYTES as u64);
+        let plan = check_and_commit(
+            GrowthCheck {
+                policy: &p,
+                mem_probe: &shared_probe(&avail),
+                valve: Some(&valve),
+                bytes_per_cell: BYTES,
+                slot_n_ctx: 1000,
+                cur_cells: 0,
+                need: 256,
+                other_floor_deficit_bytes: 8192,
+            },
+            &mut |_| Ok(()),
+        )
+        .map_err(|err| format!("floor growth never refuses on low MemAvailable: {err}"))?;
+        assert_eq!(plan.target_cells, target_cells(256, 0, 1000));
+        let inner = valve
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            inner.make_rooms,
+            [grow],
+            "floor growth must ask the memory valve for room before committing"
+        );
+        Ok(())
     }
 }

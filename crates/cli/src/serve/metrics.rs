@@ -425,6 +425,16 @@ impl MetricsState {
                     "Expert store: cache snapshots written",
                     es.snapshot_saves,
                 ),
+                (
+                    "fwe_expert_store_valve_releases_total",
+                    "Expert store: memory valve batches of slots released",
+                    es.valve_releases,
+                ),
+                (
+                    "fwe_expert_store_valve_rearms_total",
+                    "Expert store: memory valve batches of released slots re-armed",
+                    es.valve_rearms,
+                ),
             ];
             for (name, desc, value) in counters {
                 out.push_str(&format!(
@@ -446,6 +456,11 @@ impl MetricsState {
                     "fwe_expert_store_bank_bytes",
                     "Expert store: bytes of bank records",
                     es.bytes,
+                ),
+                (
+                    "fwe_expert_store_bank_parked_slots",
+                    "Expert store: bank slots the memory valve has released and not re-armed",
+                    es.bank_parked_slots,
                 ),
             ];
             for (name, desc, value) in gauges {
@@ -807,6 +822,9 @@ mod tests {
             resident_records: 100,
             snapshot_restored_records: 88,
             snapshot_saves: 2,
+            bank_parked_slots: 5,
+            valve_releases: 3,
+            valve_rearms: 1,
         }
     }
 
@@ -823,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn with_an_expert_store_the_render_appends_the_ten_expert_series()
+    fn with_an_expert_store_the_render_appends_the_thirteen_expert_series()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut m = MetricsState::default();
         m.init();
@@ -851,6 +869,12 @@ mod tests {
             "# HELP fwe_expert_store_snapshot_saves_total Expert store: cache snapshots written\n",
             "# TYPE fwe_expert_store_snapshot_saves_total counter\n",
             "fwe_expert_store_snapshot_saves_total 2\n",
+            "# HELP fwe_expert_store_valve_releases_total Expert store: memory valve batches of slots released\n",
+            "# TYPE fwe_expert_store_valve_releases_total counter\n",
+            "fwe_expert_store_valve_releases_total 3\n",
+            "# HELP fwe_expert_store_valve_rearms_total Expert store: memory valve batches of released slots re-armed\n",
+            "# TYPE fwe_expert_store_valve_rearms_total counter\n",
+            "fwe_expert_store_valve_rearms_total 1\n",
             "# HELP fwe_expert_store_bank_slots Expert store: bank slots in total\n",
             "# TYPE fwe_expert_store_bank_slots gauge\n",
             "fwe_expert_store_bank_slots 247\n",
@@ -860,10 +884,13 @@ mod tests {
             "# HELP fwe_expert_store_bank_bytes Expert store: bytes of bank records\n",
             "# TYPE fwe_expert_store_bank_bytes gauge\n",
             "fwe_expert_store_bank_bytes 81788928017\n",
+            "# HELP fwe_expert_store_bank_parked_slots Expert store: bank slots the memory valve has released and not re-armed\n",
+            "# TYPE fwe_expert_store_bank_parked_slots gauge\n",
+            "fwe_expert_store_bank_parked_slots 5\n",
         );
         assert!(
             text.contains(expected),
-            "the ten expert series follow the fork's:\n{text}"
+            "the thirteen expert series follow the fork's:\n{text}"
         );
         // The fork's series still render first.
         let fork_at = text

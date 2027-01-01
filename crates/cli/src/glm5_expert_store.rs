@@ -19,7 +19,8 @@ use std::fs::File;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -30,11 +31,14 @@ use fwe_core::glm5::{Glm5Config, Glm5Ffn};
 use fwe_core::glm5_ffn::{FfnError, RoutedExpertSource, SwiGlu};
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use fwe_core::ieee_lane32::IeeeDotWeight;
-use fwe_expert_store::bank::{Lookup, StoreBank, groups_of};
+use fwe_expert_store::bank::{Lookup, StoreBank, ValveRearmReport, ValveReleaseReport, groups_of};
 use fwe_expert_store::error::Error as BankError;
 use fwe_expert_store::file::{IoMode, StoreFile, release_pages};
 use fwe_expert_store::page_size;
 use fwe_expert_store::region::MemoryLock;
+use fwe_expert_store::valve::{
+    MemoryValve, ValveConfig, ValveTarget, ValveTargetRef, read_host_mem_available,
+};
 use fwe_formats::expert_store::{
     ExpertMatrix, ExpertSample, ExpertStore, SnapshotError, StoreError, StoreLayer, StoreLayout,
     read_snapshot_file, release_gguf_pages, sampled, verify_store, write_snapshot_file,
@@ -50,6 +54,8 @@ const POISONED: &str = "the expert bank's lock was poisoned by a panic";
 /// another. (Its second chance only counts under LFU and never picks a victim there.)
 const FORK_HALF_LIFE: u32 = 262_144;
 const HELD: &str = "the bank was asked while one of its layers was handing out an expert";
+/// The reserve `FWE_EXPERT_STORE_VALVE=1` asks for when no `*_RESERVE_MIB` says another.
+const FORK_VALVE_RESERVE_MIB: u64 = 4096;
 
 /// How the bank is sized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,10 +67,11 @@ enum BankSize {
 }
 
 /// The expert store a run reads its routed experts from (`--expert-store`), the size of its
-/// bank and whether the bank uses LRU. The size is never implied: the bank is one region of
-/// memory that can be as large as the model's experts, so a store is opened with a size or not
-/// at all. The policy is the fork's LFU unless LRU is asked for by name.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// bank, whether the bank uses LRU, and how its memory valve is tuned. The size is never
+/// implied: the bank is one region of memory that can be as large as the model's experts, so
+/// a store is opened with a size or not at all. The policy is the fork's LFU unless LRU is
+/// asked for by name, and the valve is off unless a reserve or an on switch asks for it.
+#[derive(Clone)]
 pub(crate) struct ExpertStoreOptions {
     path: PathBuf,
     nvme_p2p_bdf: Option<String>,
@@ -72,11 +79,37 @@ pub(crate) struct ExpertStoreOptions {
     size: BankSize,
     /// `--expert-bank-lru`.
     lru: bool,
+    /// `--expert-lfu-half-life`: the LFU decay half-life, in planned ids.
+    half_life: NonZeroU32,
+    /// `--expert-second-chance`: the LRU reprieves a hit earns.
+    second_chance: u8,
+    /// The memory valve's config, or `None` when the valve is off.
+    valve: Option<ValveConfig>,
+    /// The valve's host-memory probe, or `None` for the host's own `/proc/meminfo`.
+    valve_probe: Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>,
     /// `--expert-snapshot <path>`: the cache snapshot the bank restores warm from at startup
     /// and writes back on exit.
     snapshot_path: Option<PathBuf>,
     /// Seconds between periodic snapshot saves (`0` saves only on exit and shutdown).
     snapshot_every_secs: u64,
+}
+
+impl std::fmt::Debug for ExpertStoreOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExpertStoreOptions")
+            .field("path", &self.path)
+            .field("nvme_p2p_bdf", &self.nvme_p2p_bdf)
+            .field("nvme_p2p_model", &self.nvme_p2p_model)
+            .field("size", &self.size)
+            .field("lru", &self.lru)
+            .field("half_life", &self.half_life)
+            .field("second_chance", &self.second_chance)
+            .field("valve", &self.valve)
+            .field("valve_probe", &self.valve_probe.is_some())
+            .field("snapshot_path", &self.snapshot_path)
+            .field("snapshot_every_secs", &self.snapshot_every_secs)
+            .finish()
+    }
 }
 
 /// Seconds between periodic snapshot saves, unless `--expert-snapshot-every` says another.
@@ -119,9 +152,46 @@ impl ExpertStoreOptions {
             nvme_p2p_model: None,
             size,
             lru,
+            half_life: NonZeroU32::new(FORK_HALF_LIFE).ok_or("the fork's half-life is zero")?,
+            second_chance: 0,
+            valve: None,
+            valve_probe: None,
             snapshot_path: None,
             snapshot_every_secs: DEFAULT_SNAPSHOT_EVERY_SECS,
         })
+    }
+
+    /// Chooses the bank's eviction policy by name: the LFU half-life and the LRU second
+    /// chance the operator flags (or their environment) resolved.
+    pub(crate) fn with_bank_policy(mut self, half_life: NonZeroU32, second_chance: u8) -> Self {
+        self.half_life = half_life;
+        self.second_chance = second_chance;
+        self
+    }
+
+    /// Turns the bank's memory valve on with `config`, probed by `probe` (the host's own
+    /// `/proc/meminfo` when `probe` is `None`).
+    pub(crate) fn with_valve(
+        mut self,
+        config: Option<ValveConfig>,
+        probe: Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>,
+    ) -> Self {
+        self.valve = config;
+        self.valve_probe = probe;
+        self
+    }
+
+    /// The memory valve's config, or `None` when the valve is off.
+    #[must_use]
+    pub(crate) fn valve_config(&self) -> Option<ValveConfig> {
+        self.valve.clone()
+    }
+
+    /// The valve's host-memory probe override, for tests that drive the valve
+    /// deterministically.
+    #[must_use]
+    pub(crate) fn valve_probe(&self) -> Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>> {
+        self.valve_probe.clone()
     }
 
     /// Constructs bank options backed by a dedicated userspace NVMe P2P scratch controller
@@ -191,14 +261,16 @@ impl ExpertStoreOptions {
         self.snapshot_every_secs
     }
 
-    /// The bank's policy: the fork's decaying LFU, or LRU with no second chance when
-    /// `--expert-bank-lru` is given.
+    /// The bank's policy: the fork's decaying LFU with the resolved half-life, or LRU with
+    /// the resolved second chance when `--expert-bank-lru` is given.
     pub(crate) fn policy(&self) -> EvictionPolicy {
         if self.lru {
-            EvictionPolicy::Lru { second_chance: 0 }
+            EvictionPolicy::Lru {
+                second_chance: self.second_chance,
+            }
         } else {
             EvictionPolicy::Lfu {
-                half_life: NonZeroU32::new(FORK_HALF_LIFE).unwrap_or(NonZeroU32::MIN),
+                half_life: self.half_life,
             }
         }
     }
@@ -321,9 +393,214 @@ pub(crate) fn resolve_expert_snapshot_args(
     Ok(path.map(|path| (path, every.unwrap_or(DEFAULT_SNAPSHOT_EVERY_SECS))))
 }
 
-/// A weak handle on the bank a loader built, so the run and the server can save its cache
-/// snapshot after the load without the model carrying the bank around. [`Bank::open`]
-/// registers the bank it built; a handle whose bank is gone saves nothing.
+/// Raw `--expert-*` valve flags resolved by [`resolve_expert_valve_args`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ExpertValveCliFlags {
+    /// `--expert-reserve-mib` (alias `--expert-store-reserve-mib`).
+    pub(crate) reserve_mib: Option<u64>,
+    /// `--expert-valve-floor`.
+    pub(crate) floor: Option<u8>,
+    /// `--expert-valve-interval-ms`.
+    pub(crate) interval_ms: Option<u64>,
+    /// `--expert-valve-regrow-secs`.
+    pub(crate) regrow_secs: Option<u64>,
+}
+
+/// Parses the valve's on/off switch (`FWE_EXPERT_STORE_VALVE` and its `LLAMA_` fallback):
+/// `1`/`true` on, `0`/`false` off, anything else refused.
+fn parse_valve_switch(var: &str, raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        other => Err(format!(
+            "`{var}` takes `1`/`true` or `0`/`false`, not `{other}`"
+        )),
+    }
+}
+
+/// Parses one number out of a flag or an environment variable, naming where it came from.
+fn parse_valve_number<T: std::str::FromStr>(
+    from: &str,
+    raw: &str,
+    what: &str,
+) -> Result<T, String> {
+    raw.trim()
+        .parse::<T>()
+        .map_err(|_| format!("`{from}` takes {what}, not `{}`", raw.trim()))
+}
+
+/// Resolves the memory valve's configuration from `--expert-reserve-mib` (alias
+/// `--expert-store-reserve-mib`) and the `--expert-valve-*` flags with their environment
+/// fallbacks. `FWE_` variables are heard before `LLAMA_` ones, the CLI wins over both, and
+/// malformed numbers fail before the model loads.
+///
+/// The valve is opt-in: it runs when a reserve above zero is asked for, or when
+/// `FWE_EXPERT_STORE_VALVE=1` (or its `LLAMA_` fallback) is set, which uses the fork's
+/// default reserve of 4096 MiB when no `*_RESERVE_MIB` is set. An explicit
+/// `--expert-reserve-mib 0` or `*_VALVE=0`/`false` keeps it off. `Ok(None)` is the valve
+/// off. The flags and the environment are heard only when `--expert-store` is on: a bank
+/// without a store has nothing to release.
+pub(crate) fn resolve_expert_valve_args(
+    flags: ExpertValveCliFlags,
+    expert_store_set: bool,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<Option<ValveConfig>, String> {
+    if !expert_store_set {
+        if flags != ExpertValveCliFlags::default() {
+            return Err(
+                "`--expert-reserve-mib` and `--expert-valve-*` tune the memory valve of `--expert-store`"
+                    .into(),
+            );
+        }
+        return Ok(None);
+    }
+    let env = |name: &str| env_lookup(name).filter(|value| !value.is_empty());
+    // The on/off switch: the environment only, FWE_ before LLAMA_.
+    let switch = ["FWE_EXPERT_STORE_VALVE", "LLAMA_EXPERT_STORE_VALVE"]
+        .into_iter()
+        .find_map(|name| env(name).map(|raw| parse_valve_switch(name, &raw)))
+        .transpose()?;
+    // The reserve: the CLI flag, then FWE_EXPERT_STORE_RESERVE_MIB, then the LLAMA_ one.
+    let reserve_mib = match flags.reserve_mib {
+        Some(mib) => Some(mib),
+        None => [
+            "FWE_EXPERT_STORE_RESERVE_MIB",
+            "LLAMA_EXPERT_STORE_RESERVE_MIB",
+        ]
+        .into_iter()
+        .find_map(|name| env(name).map(|raw| parse_valve_number(name, &raw, "a number of MiB")))
+        .transpose()?,
+    };
+    // An explicit off wins: the switch says so, or the reserve is zero.
+    if switch == Some(false) || reserve_mib == Some(0) {
+        return Ok(None);
+    }
+    let reserve_bytes = match reserve_mib {
+        Some(mib) => mib
+            .checked_mul(1 << 20)
+            .ok_or("`--expert-reserve-mib` is more bytes than a valve can keep")?,
+        // The switch alone turns the valve on with the fork's default reserve.
+        None if switch == Some(true) => FORK_VALVE_RESERVE_MIB << 20,
+        // No reserve and no switch: the valve stays off.
+        None => return Ok(None),
+    };
+    let floor_pct = match flags.floor {
+        Some(floor) => floor,
+        None => [
+            "FWE_EXPERT_STORE_VALVE_FLOOR",
+            "LLAMA_EXPERT_STORE_VALVE_FLOOR",
+        ]
+        .into_iter()
+        .find_map(|name| env(name).map(|raw| parse_valve_number(name, &raw, "a floor of 0..=100")))
+        .transpose()?
+        .unwrap_or(50),
+    };
+    if floor_pct > 100 {
+        return Err(format!(
+            "`--expert-valve-floor` takes a floor of 0..=100, not {floor_pct}"
+        ));
+    }
+    let interval_ms = match flags.interval_ms {
+        Some(ms) => ms,
+        None => [
+            "FWE_EXPERT_STORE_VALVE_INTERVAL_MS",
+            "LLAMA_EXPERT_STORE_VALVE_INTERVAL_MS",
+        ]
+        .into_iter()
+        .find_map(|name| {
+            env(name).map(|raw| parse_valve_number(name, &raw, "a number of milliseconds"))
+        })
+        .transpose()?
+        .unwrap_or(500),
+    };
+    if interval_ms < 10 {
+        return Err("`--expert-valve-interval-ms` must be at least 10".into());
+    }
+    let regrow_secs = match flags.regrow_secs {
+        Some(secs) => secs,
+        None => [
+            "FWE_EXPERT_STORE_VALVE_REGROW_S",
+            "LLAMA_EXPERT_STORE_VALVE_REGROW_S",
+        ]
+        .into_iter()
+        .find_map(|name| env(name).map(|raw| parse_valve_number(name, &raw, "a number of seconds")))
+        .transpose()?
+        .unwrap_or(10),
+    };
+    if regrow_secs < 1 {
+        return Err("`--expert-valve-regrow-secs` must be at least 1".into());
+    }
+    Ok(Some(ValveConfig {
+        reserve_bytes,
+        floor_pct,
+        interval: Duration::from_millis(interval_ms),
+        regrow_calm: Duration::from_secs(regrow_secs),
+        regrow_chunk: 256,
+    }))
+}
+
+/// Resolves the bank's policy arguments: `--expert-lfu-half-life` (environment
+/// `FWE_EXPERT_STORE_LFU_HALF_LIFE`, then `LLAMA_EXPERT_STORE_LFU_HALF_LIFE`) and
+/// `--expert-second-chance` (environment `FWE_EXPERT_STORE_SECOND_CHANCE`, then the `LLAMA_`
+/// one). The half-life is refused when LRU was asked for by name; under LFU the second
+/// chance is validated and ignored, the way the fork's cache treats it. The flags and the
+/// environment are heard when an expert bank (`--expert-store` or `--nvme-p2p`) is on.
+pub(crate) fn resolve_expert_bank_policy_args(
+    lfu_half_life: Option<u32>,
+    second_chance: Option<u8>,
+    expert_bank_lru: bool,
+    expert_store_set: bool,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(NonZeroU32, u8), String> {
+    if !expert_store_set {
+        if lfu_half_life.is_some() || second_chance.is_some() {
+            return Err(
+                "`--expert-lfu-half-life` and `--expert-second-chance` tune the policy of `--expert-store`"
+                    .into(),
+            );
+        }
+        return Ok((
+            NonZeroU32::new(FORK_HALF_LIFE).ok_or("the fork's half-life is zero")?,
+            0,
+        ));
+    }
+    if lfu_half_life.is_some() && expert_bank_lru {
+        return Err(
+            "`--expert-lfu-half-life` tunes the LFU policy, and `--expert-bank-lru` asks for LRU: give one"
+                .into(),
+        );
+    }
+    let env = |name: &str| env_lookup(name).filter(|value| !value.is_empty());
+    let half_life = match lfu_half_life {
+        Some(half_life) => half_life,
+        None => [
+            "FWE_EXPERT_STORE_LFU_HALF_LIFE",
+            "LLAMA_EXPERT_STORE_LFU_HALF_LIFE",
+        ]
+        .into_iter()
+        .find_map(|name| {
+            env(name).map(|raw| parse_valve_number(name, &raw, "a half-life of at least 1"))
+        })
+        .transpose()?
+        .unwrap_or(FORK_HALF_LIFE),
+    };
+    let half_life = NonZeroU32::new(half_life)
+        .ok_or("`--expert-lfu-half-life` takes a half-life of at least 1")?;
+    let second_chance = match second_chance {
+        Some(chance) => chance,
+        None => [
+            "FWE_EXPERT_STORE_SECOND_CHANCE",
+            "LLAMA_EXPERT_STORE_SECOND_CHANCE",
+        ]
+        .into_iter()
+        .find_map(|name| {
+            env(name).map(|raw| parse_valve_number(name, &raw, "a reprieve of 0..=255"))
+        })
+        .transpose()?
+        .unwrap_or(0),
+    };
+    Ok((half_life, second_chance))
+}
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ExpertSnapshotHandle(Arc<Mutex<Option<Weak<Bank>>>>);
 
@@ -470,6 +747,12 @@ pub(crate) struct ExpertStoreStats {
     pub(crate) snapshot_restored_records: u64,
     /// Cache snapshots written so far.
     pub(crate) snapshot_saves: u64,
+    /// Slots the memory valve has released and not re-armed yet.
+    pub(crate) bank_parked_slots: u64,
+    /// Batches the memory valve released so far.
+    pub(crate) valve_releases: u64,
+    /// Batches the memory valve re-armed so far.
+    pub(crate) valve_rearms: u64,
 }
 
 impl ExpertStoreStats {
@@ -545,6 +828,15 @@ struct Bank {
     snapshot_every: Option<NonZeroU64>,
     /// Records the startup restore read back from the cache snapshot.
     snapshot_restored: u64,
+    /// The memory valve, when the run turned it on: the bank holds the valve, the valve
+    /// holds the bank only weakly.
+    valve: OnceLock<Arc<MemoryValve>>,
+    /// Set while a [`BankedLayer`] holds `state` (set after locking, cleared before
+    /// unlocking): a `try_lock` miss with `layer_holding == true` is a re-entrant layer
+    /// hand-out and fails at once with [`HELD`], while a `try_lock` miss with
+    /// `layer_holding == false` means the background valve sampler (or stats/snapshot save)
+    /// holds `state` briefly and the layer safely waits for it.
+    layer_holding: AtomicBool,
 }
 
 impl Bank {
@@ -718,8 +1010,26 @@ impl Bank {
             snapshot_path: checked.options.snapshot_path().map(Path::to_path_buf),
             snapshot_every: NonZeroU64::new(checked.options.snapshot_every_secs()),
             snapshot_restored,
+            valve: OnceLock::new(),
+            layer_holding: AtomicBool::new(false),
         });
         checked.snapshot_handle().register(&bank);
+        if let Some(config) = checked.options.valve_config() {
+            let probe: Arc<dyn Fn() -> Option<u64> + Send + Sync> = checked
+                .options
+                .valve_probe()
+                .unwrap_or_else(|| Arc::new(read_host_mem_available));
+            let weak: Weak<Bank> = Arc::downgrade(&bank);
+            let target: ValveTargetRef = weak;
+            let valve = Arc::new(
+                MemoryValve::new(config, probe, target)
+                    .map_err(|err| format!("`--expert-store {path}`: {err}"))?,
+            );
+            valve
+                .spawn_sampler()
+                .map_err(|err| format!("`--expert-store {path}`: {err}"))?;
+            let _ = bank.valve.set(valve);
+        }
         Ok(bank)
     }
 
@@ -775,6 +1085,138 @@ impl Bank {
         if let Err(err) = Self::save_with_state(&self.snapshot_path, state, why) {
             eprintln!("expert store: writing cache snapshot failed: {err}");
         }
+    }
+
+    /// The memory valve the bank runs, or `None` when the run turned none on.
+    #[must_use]
+    pub(crate) fn memory_valve(&self) -> Option<Arc<MemoryValve>> {
+        self.valve.get().cloned()
+    }
+}
+
+/// Clears [`Bank::layer_holding`] before [`LayerBankGuard::guard`] drops (Rust drops struct
+/// fields in declaration order, so `_reset` runs first while the mutex is still held).
+struct LayerHoldReset<'a>(&'a AtomicBool);
+
+impl Drop for LayerHoldReset<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Guard over [`Bank::state`] held by a [`BankedLayer`] call.
+struct LayerBankGuard<'a> {
+    _reset: LayerHoldReset<'a>,
+    guard: MutexGuard<'a, BankState>,
+}
+
+impl<'a> LayerBankGuard<'a> {
+    fn new(layer_holding: &'a AtomicBool, guard: MutexGuard<'a, BankState>) -> Self {
+        layer_holding.store(true, Ordering::Release);
+        Self {
+            _reset: LayerHoldReset(layer_holding),
+            guard,
+        }
+    }
+}
+
+impl std::ops::Deref for LayerBankGuard<'_> {
+    type Target = BankState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for LayerBankGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+/// The bank as the valve's target: every answer takes the bank's lock from outside a fill —
+/// a plan with its fill is one step under that lock, so a release never lands on a slot a
+/// read is still writing.
+impl ValveTarget for Bank {
+    fn releasable_bytes(&self, floor_pct: u8) -> u64 {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.bank.releasable_bytes(floor_pct).unwrap_or(0)
+    }
+
+    fn parked_slots(&self) -> u64 {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.bank.parked_slots()
+    }
+
+    fn release(&self, want_bytes: u64, floor_pct: u8) -> ValveReleaseReport {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match state.bank.valve_release(want_bytes, floor_pct) {
+            Ok(report) => report,
+            Err(err) => {
+                eprintln!("expert store: memory valve: releasing slots failed: {err}");
+                ValveReleaseReport {
+                    slots_released: 0,
+                    freed_bytes: 0,
+                    dropped_bytes: 0,
+                }
+            }
+        }
+    }
+
+    fn rearm(&self, budget_bytes: u64, max_slots: usize) -> ValveRearmReport {
+        let empty = ValveRearmReport {
+            slots_rearmed: 0,
+            rearmed_bytes: 0,
+        };
+        let claimed = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match state.bank.begin_valve_rearm(budget_bytes, max_slots) {
+                Ok(claimed) => claimed,
+                Err(err) => {
+                    eprintln!("expert store: memory valve: re-arming slots failed: {err}");
+                    return empty;
+                }
+            }
+        };
+        if claimed.is_empty() {
+            return empty;
+        }
+        // Page lock restoration runs outside `Bank::state` while the claimed slots remain
+        // parked, so decode and prefill hand-outs never stall behind `mlock2`/`mlock`.
+        let page_res = claimed.take_pages();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(err) = page_res {
+            let _ = state.bank.abort_valve_rearm(claimed);
+            eprintln!("expert store: memory valve: re-locking re-armed slots failed: {err}");
+            return empty;
+        }
+        match state.bank.finish_valve_rearm(claimed) {
+            Ok(report) => report,
+            Err(err) => {
+                eprintln!("expert store: memory valve: finishing slot re-arm failed: {err}");
+                empty
+            }
+        }
+    }
+
+    fn pin_parked_to_tail(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.bank.pin_parked_to_tail();
+    }
+}
+
+/// The valve as the serving layer's handle: the growth decisions of elastic KV ask these.
+impl crate::engine::ElasticMemoryValve for MemoryValve {
+    fn releasable_bytes(&self) -> u64 {
+        MemoryValve::releasable_bytes(self)
+    }
+
+    fn valve_reserve_bytes(&self) -> u64 {
+        MemoryValve::valve_reserve_bytes(self)
+    }
+
+    fn make_room(&self, bytes: u64) {
+        MemoryValve::make_room(self, bytes);
     }
 }
 
@@ -1005,6 +1447,12 @@ impl BankedLayer {
                 self.layer
             ))
         })?;
+        // The valve's parked slots hold no record and take no plan: a run never unions
+        // more experts than the slots a plan can hand out right now.
+        let capacity = capacity.min(
+            bank.usable_slots(self.layer)
+                .map_err(|err| self.unserved(&err))?,
+        );
         let no_expert = |id: usize| FfnError::NoExpert {
             id,
             experts: self.experts,
@@ -1089,6 +1537,16 @@ impl BankedLayer {
     /// it must not be asked for from inside a hand-out: the load summary asks, after the load,
     /// and the end of the run asks, and nothing else does.
     pub(crate) fn stats(&self) -> ExpertStoreStats {
+        // The valve's answers take the valve's lock and then the bank's: read them before
+        // the bank's lock is taken here, so the two locks never nest the other way round.
+        let valve = self.bank.memory_valve();
+        let (bank_parked_slots, valve_releases, valve_rearms) = valve.map_or((0, 0, 0), |valve| {
+            (
+                valve.parked_slots(),
+                valve.counters().releases,
+                valve.counters().rearms,
+            )
+        });
         let state = self
             .bank
             .state
@@ -1108,6 +1566,9 @@ impl BankedLayer {
             resident_records: state.bank.resident_records(),
             snapshot_restored_records: self.bank.snapshot_restored,
             snapshot_saves: state.snapshot_saves,
+            bank_parked_slots,
+            valve_releases,
+            valve_rearms,
         }
     }
 
@@ -1115,15 +1576,32 @@ impl BankedLayer {
     /// the model, so a lock that is held is held by a hand-out this ask is inside, this layer's
     /// or another layer's over the same bank, and that is an error rather than a wait that never
     /// ends. A lock a panic left behind is named too.
-    fn lock(&self) -> Result<MutexGuard<'_, BankState>, FfnError> {
-        self.bank.state.try_lock().map_err(|held| match held {
-            TryLockError::Poisoned(_) => FfnError::Source(POISONED.to_owned()),
-            TryLockError::WouldBlock => FfnError::Source(HELD.to_owned()),
-        })
+    fn lock(&self) -> Result<LayerBankGuard<'_>, FfnError> {
+        match self.bank.state.try_lock() {
+            Ok(guard) => Ok(LayerBankGuard::new(&self.bank.layer_holding, guard)),
+            Err(TryLockError::Poisoned(_)) => Err(FfnError::Source(POISONED.to_owned())),
+            Err(TryLockError::WouldBlock) if self.bank.layer_holding.load(Ordering::Acquire) => {
+                Err(FfnError::Source(HELD.to_owned()))
+            }
+            // Held briefly by the background valve sampler (or stats/snapshot save), never by
+            // a layer hand-out: wait for it and preserve poisoned-lock reporting.
+            Err(TryLockError::WouldBlock) => self
+                .bank
+                .state
+                .lock()
+                .map(|guard| LayerBankGuard::new(&self.bank.layer_holding, guard))
+                .map_err(|_| FfnError::Source(POISONED.to_owned())),
+        }
     }
 
     fn unserved(&self, err: &BankError) -> FfnError {
         FfnError::Source(format!("layer {}: {err}", self.layer))
+    }
+
+    /// The bank's memory valve, or `None` when the bank runs none.
+    #[must_use]
+    pub(crate) fn memory_valve(&self) -> Option<Arc<MemoryValve>> {
+        self.bank.memory_valve()
     }
 }
 
@@ -1169,6 +1647,12 @@ impl RoutedExpertSource for BankedLayer {
                 self.layer
             ))
         })?;
+        // The valve's parked slots hold no record and take no plan: a run never unions
+        // more experts than the slots a plan can hand out right now.
+        let capacity = capacity.min(
+            bank.usable_slots(self.layer)
+                .map_err(|err| self.unserved(&err))?,
+        );
         let no_expert = |id: usize| FfnError::NoExpert {
             id,
             experts: self.experts,
@@ -1210,8 +1694,8 @@ impl RoutedExpertSource for BankedLayer {
                 self.layer
             )));
         }
-        // Applied before anything plans again: nothing protects these experts, and the plan
-        // is never refused once it fits the group's slots.
+        // Applied before the group's next plan: cross-layer eviction is unconstrained, while
+        // the active run's slots stay pinned against concurrent memory-valve releases.
         bank.lookup(lookup, self.layer, RoutingKind::Applied, union)
             .map_err(|err| self.unserved(&err))?;
         *lookups += u64::try_from(lookup.selected()).unwrap_or(u64::MAX);
@@ -1747,6 +2231,49 @@ mod tests {
     }
 
     #[test]
+    fn valve_release_between_retain_and_expert_preserves_the_active_run() -> TestResult {
+        let (_dir, mut banked) = banked()?;
+        let source = banked.take(3)?;
+        let ids = [0, 1, 2, 3, 4, 5, 6, 7, 1, 2, 3, 4, 5, 6, 7, 8];
+        // Two columns selecting 9 distinct experts fill every slot of layer 3's 9-slot group.
+        let served = source.retain(&ids, 8, 0)?;
+        assert_eq!(served, 2);
+        // A concurrent valve release before `expert()` reads the run releases 1 idle slot
+        // from each of the other 7 groups, while layer 3's active group keeps all 9 slots and
+        // every retained expert `0..9` remains resident.
+        let during_run = ValveTarget::release(&*source.bank, u64::MAX, 0);
+        assert_eq!(during_run.slots_released, 7);
+        let usable_during = source
+            .bank
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bank
+            .usable_slots(source.layer)?;
+        assert_eq!(usable_during, 9);
+        for id in 0..9usize {
+            source.expert(id, &mut |_| true)?;
+        }
+        // Once the next `retain` on layer 3's group selects 8 experts, the 1 slot outside
+        // the new active run is unpinned and releases down to `keep_min` (`n_used = 8`).
+        assert_eq!(source.retain(&[0, 1, 2, 3, 4, 5, 6, 7], 8, 0)?, 1);
+        let after_next = ValveTarget::release(&*source.bank, u64::MAX, 0);
+        assert_eq!(after_next.slots_released, 1);
+        let usable_after = source
+            .bank
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .bank
+            .usable_slots(source.layer)?;
+        assert_eq!(usable_after, 8);
+        for id in 0..8usize {
+            source.expert(id, &mut |_| true)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_panic_inside_a_hand_out_poisons_the_bank_and_the_next_ask_names_it() -> TestResult {
         let (_dir, mut banked) = banked()?;
         let source = banked.take(3)?;
@@ -1975,6 +2502,105 @@ mod tests {
             }
         );
         assert_eq!(policy(true)?, EvictionPolicy::Lru { second_chance: 0 });
+
+        // `with_bank_policy` propagates custom LFU half-life and LRU `second_chance` into
+        // `policy()` for both `--expert-store` and `--nvme-p2p`.
+        let custom_hl = NonZeroU32::new(4096).ok_or("custom half-life")?;
+        let lfu_opts = ExpertStoreOptions::new(store.clone(), None, Some(records(9)?), false)?
+            .with_bank_policy(custom_hl, 3);
+        assert_eq!(
+            lfu_opts.policy(),
+            EvictionPolicy::Lfu {
+                half_life: custom_hl
+            }
+        );
+        let lru_opts = ExpertStoreOptions::new(store, None, Some(records(9)?), true)?
+            .with_bank_policy(custom_hl, 3);
+        assert_eq!(lru_opts.policy(), EvictionPolicy::Lru { second_chance: 3 });
+        let p2p_lru = ExpertStoreOptions::new_nvme_p2p(
+            "0000:02:00.0".to_owned(),
+            None,
+            None,
+            Some(records(9)?),
+            true,
+        )?
+        .with_bank_policy(custom_hl, 5);
+        assert_eq!(p2p_lru.policy(), EvictionPolicy::Lru { second_chance: 5 });
+
+        // Both `generate` and `serve` accept `--expert-second-chance` / `--expert-lfu-half-life`
+        // alongside `--nvme-p2p` (matching `--expert-bank-lru`), while `glm5-next` refuses an
+        // active `--expert-reserve-mib` valve paired with `--gpu-backend hip`.
+        let fixture = fixture()?;
+        for run in [
+            run_generate(&[
+                fixture.gguf.display().to_string(),
+                "--prompt-ids".to_owned(),
+                "7".to_owned(),
+                "--nvme-p2p".to_owned(),
+                "0000:02:00.0".to_owned(),
+                "--expert-bank-records".to_owned(),
+                "9".to_owned(),
+                "--expert-bank-lru".to_owned(),
+                "--expert-second-chance".to_owned(),
+                "3".to_owned(),
+            ])
+            .err()
+            .map(|err| err.to_string()),
+            crate::serve::cmd_serve(&[
+                fixture.gguf.display().to_string(),
+                "--nvme-p2p".to_owned(),
+                "0000:02:00.0".to_owned(),
+                "--expert-bank-records".to_owned(),
+                "9".to_owned(),
+                "--expert-bank-lru".to_owned(),
+                "--expert-second-chance".to_owned(),
+                "3".to_owned(),
+            ])
+            .err()
+            .map(|err| err.to_string()),
+        ] {
+            let err = run.ok_or("expected nvme-p2p loader refusal after CLI policy parse")?;
+            assert!(
+                !err.contains("tune the policy of `--expert-store`"),
+                "CLI must accept policy flags with --nvme-p2p: {err}"
+            );
+        }
+        for run in [
+            run_generate(&[
+                fixture.gguf.display().to_string(),
+                "--prompt-ids".to_owned(),
+                "7".to_owned(),
+                "--expert-store".to_owned(),
+                fixture.store.display().to_string(),
+                "--expert-bank-records".to_owned(),
+                "9".to_owned(),
+                "--expert-reserve-mib".to_owned(),
+                "64".to_owned(),
+                "--gpu-backend".to_owned(),
+                "hip".to_owned(),
+            ])
+            .err()
+            .map(|err| err.to_string()),
+            crate::serve::cmd_serve(&[
+                fixture.gguf.display().to_string(),
+                "--expert-store".to_owned(),
+                fixture.store.display().to_string(),
+                "--expert-bank-records".to_owned(),
+                "9".to_owned(),
+                "--expert-reserve-mib".to_owned(),
+                "64".to_owned(),
+                "--gpu-backend".to_owned(),
+                "hip".to_owned(),
+            ])
+            .err()
+            .map(|err| err.to_string()),
+        ] {
+            let err = run.ok_or("expected --gpu-backend hip + --expert-reserve-mib refusal")?;
+            assert!(
+                err.contains("`--expert-reserve-mib` is not supported with `--gpu-backend hip`"),
+                "{err}"
+            );
+        }
         Ok(())
     }
 
@@ -2141,6 +2767,418 @@ mod tests {
         )?;
         let stats = stats(&through)?;
         assert!(stats.evictions > 0, "{stats:?}");
+        Ok(())
+    }
+
+    fn env(vars: Vec<(&'static str, &'static str)>) -> impl Fn(&str) -> Option<String> {
+        move |name: &str| {
+            vars.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        }
+    }
+
+    fn valve_config(
+        flags: ExpertValveCliFlags,
+        vars: Vec<(&'static str, &'static str)>,
+    ) -> Result<Option<ValveConfig>, String> {
+        resolve_expert_valve_args(flags, true, env(vars))
+    }
+
+    #[test]
+    fn the_valve_is_off_until_a_reserve_or_a_switch_turns_it_on() -> TestResult {
+        // Nothing given: off.
+        assert_eq!(valve_config(ExpertValveCliFlags::default(), vec![])?, None);
+        // A reserve turns it on.
+        let on = valve_config(
+            ExpertValveCliFlags {
+                reserve_mib: Some(2048),
+                ..ExpertValveCliFlags::default()
+            },
+            vec![],
+        )?
+        .ok_or("the reserve turned the valve on")?;
+        assert_eq!(on.reserve_bytes, 2048 << 20);
+        assert_eq!(on.floor_pct, 50);
+        assert_eq!(on.interval, Duration::from_millis(500));
+        assert_eq!(on.regrow_calm, Duration::from_secs(10));
+        assert_eq!(on.regrow_chunk, 256);
+        // The switch alone turns it on with the fork's default reserve.
+        let on = valve_config(
+            ExpertValveCliFlags::default(),
+            vec![("FWE_EXPERT_STORE_VALVE", "1")],
+        )?
+        .ok_or("the switch turned the valve on")?;
+        assert_eq!(on.reserve_bytes, 4096 << 20);
+        // The alias `true` counts, and the LLAMA_ switch is heard when FWE_ is not set.
+        assert!(
+            valve_config(
+                ExpertValveCliFlags::default(),
+                vec![("FWE_EXPERT_STORE_VALVE", "true")],
+            )?
+            .is_some()
+        );
+        assert!(
+            valve_config(
+                ExpertValveCliFlags::default(),
+                vec![("LLAMA_EXPERT_STORE_VALVE", "1")],
+            )?
+            .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_explicit_off_beats_the_switch_and_a_zero_reserve() -> TestResult {
+        // The switch off: off, whatever the reserve says.
+        assert_eq!(
+            valve_config(
+                ExpertValveCliFlags {
+                    reserve_mib: Some(2048),
+                    ..ExpertValveCliFlags::default()
+                },
+                vec![("FWE_EXPERT_STORE_VALVE", "0")],
+            )?,
+            None
+        );
+        assert_eq!(
+            valve_config(
+                ExpertValveCliFlags::default(),
+                vec![
+                    ("FWE_EXPERT_STORE_VALVE", "false"),
+                    ("LLAMA_EXPERT_STORE_VALVE", "1"),
+                ],
+            )?,
+            None
+        );
+        // A zero reserve is an explicit off, on the CLI and in the environment.
+        assert_eq!(
+            valve_config(
+                ExpertValveCliFlags {
+                    reserve_mib: Some(0),
+                    ..ExpertValveCliFlags::default()
+                },
+                vec![("FWE_EXPERT_STORE_VALVE", "1")],
+            )?,
+            None
+        );
+        assert_eq!(
+            valve_config(
+                ExpertValveCliFlags::default(),
+                vec![
+                    ("FWE_EXPERT_STORE_RESERVE_MIB", "0"),
+                    ("LLAMA_EXPERT_STORE_VALVE", "1"),
+                ],
+            )?,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_environment_falls_back_behind_the_cli_flags() -> TestResult {
+        // The CLI reserve wins over both variables.
+        let on = valve_config(
+            ExpertValveCliFlags {
+                reserve_mib: Some(128),
+                ..ExpertValveCliFlags::default()
+            },
+            vec![
+                ("FWE_EXPERT_STORE_RESERVE_MIB", "256"),
+                ("LLAMA_EXPERT_STORE_RESERVE_MIB", "512"),
+            ],
+        )?
+        .ok_or("the CLI reserve turned the valve on")?;
+        assert_eq!(on.reserve_bytes, 128 << 20);
+        // FWE_ before LLAMA_.
+        let on = valve_config(
+            ExpertValveCliFlags::default(),
+            vec![
+                ("FWE_EXPERT_STORE_RESERVE_MIB", "256"),
+                ("LLAMA_EXPERT_STORE_RESERVE_MIB", "512"),
+            ],
+        )?
+        .ok_or("the environment reserve turned the valve on")?;
+        assert_eq!(on.reserve_bytes, 256 << 20);
+        // An empty value counts as unset, so the LLAMA_ one is heard.
+        let on = valve_config(
+            ExpertValveCliFlags::default(),
+            vec![
+                ("FWE_EXPERT_STORE_RESERVE_MIB", ""),
+                ("LLAMA_EXPERT_STORE_RESERVE_MIB", "512"),
+            ],
+        )?
+        .ok_or("the LLAMA_ reserve turned the valve on")?;
+        assert_eq!(on.reserve_bytes, 512 << 20);
+        // The tuning variables follow the same order, the CLI wins over both.
+        let on = valve_config(
+            ExpertValveCliFlags {
+                floor: Some(10),
+                interval_ms: Some(20),
+                regrow_secs: Some(3),
+                reserve_mib: None,
+            },
+            vec![
+                ("FWE_EXPERT_STORE_RESERVE_MIB", "64"),
+                ("FWE_EXPERT_STORE_VALVE_FLOOR", "90"),
+                ("LLAMA_EXPERT_STORE_VALVE_FLOOR", "80"),
+                ("FWE_EXPERT_STORE_VALVE_INTERVAL_MS", "999"),
+                ("FWE_EXPERT_STORE_VALVE_REGROW_S", "99"),
+            ],
+        )?
+        .ok_or("the environment reserve turned the valve on")?;
+        assert_eq!(on.floor_pct, 10);
+        assert_eq!(on.interval, Duration::from_millis(20));
+        assert_eq!(on.regrow_calm, Duration::from_secs(3));
+        let on = valve_config(
+            ExpertValveCliFlags::default(),
+            vec![
+                ("FWE_EXPERT_STORE_RESERVE_MIB", "64"),
+                ("FWE_EXPERT_STORE_VALVE_FLOOR", "90"),
+                ("LLAMA_EXPERT_STORE_VALVE_FLOOR", "80"),
+            ],
+        )?
+        .ok_or("the environment reserve turned the valve on")?;
+        assert_eq!(on.floor_pct, 90);
+        let on = valve_config(
+            ExpertValveCliFlags::default(),
+            vec![
+                ("FWE_EXPERT_STORE_RESERVE_MIB", "64"),
+                ("LLAMA_EXPERT_STORE_VALVE_INTERVAL_MS", "250"),
+                ("LLAMA_EXPERT_STORE_VALVE_REGROW_S", "7"),
+            ],
+        )?
+        .ok_or("the environment reserve turned the valve on")?;
+        assert_eq!(on.interval, Duration::from_millis(250));
+        assert_eq!(on.regrow_calm, Duration::from_secs(7));
+        Ok(())
+    }
+
+    #[test]
+    fn a_valve_out_of_its_ranges_or_malformed_is_refused_before_the_load() -> TestResult {
+        // The flags need the store.
+        assert_eq!(
+            resolve_expert_valve_args(
+                ExpertValveCliFlags {
+                    reserve_mib: Some(64),
+                    ..ExpertValveCliFlags::default()
+                },
+                false,
+                env(vec![]),
+            )
+            .err()
+            .ok_or("a valve without a store is refused")?,
+            "`--expert-reserve-mib` and `--expert-valve-*` tune the memory valve of `--expert-store`"
+        );
+        // Malformed numbers, on the CLI and in the environment alike.
+        for (flags, vars, name) in [
+            (
+                ExpertValveCliFlags {
+                    reserve_mib: Some(0),
+                    ..ExpertValveCliFlags::default()
+                },
+                vec![],
+                "zero reserve is an off, not an error",
+            ),
+            (
+                ExpertValveCliFlags {
+                    reserve_mib: None,
+                    ..ExpertValveCliFlags::default()
+                },
+                vec![("FWE_EXPERT_STORE_RESERVE_MIB", "big")],
+                "FWE_EXPERT_STORE_RESERVE_MIB",
+            ),
+            (
+                ExpertValveCliFlags {
+                    reserve_mib: None,
+                    ..ExpertValveCliFlags::default()
+                },
+                vec![("LLAMA_EXPERT_STORE_RESERVE_MIB", "soon")],
+                "LLAMA_EXPERT_STORE_RESERVE_MIB",
+            ),
+            (
+                ExpertValveCliFlags {
+                    floor: None,
+                    interval_ms: None,
+                    regrow_secs: None,
+                    reserve_mib: Some(64),
+                },
+                vec![("FWE_EXPERT_STORE_VALVE_FLOOR", "many")],
+                "FWE_EXPERT_STORE_VALVE_FLOOR",
+            ),
+            (
+                ExpertValveCliFlags {
+                    floor: None,
+                    interval_ms: None,
+                    regrow_secs: None,
+                    reserve_mib: Some(64),
+                },
+                vec![("FWE_EXPERT_STORE_VALVE_INTERVAL_MS", "fast")],
+                "FWE_EXPERT_STORE_VALVE_INTERVAL_MS",
+            ),
+            (
+                ExpertValveCliFlags {
+                    floor: None,
+                    interval_ms: None,
+                    regrow_secs: None,
+                    reserve_mib: Some(64),
+                },
+                vec![("LLAMA_EXPERT_STORE_VALVE_REGROW_S", "later")],
+                "LLAMA_EXPERT_STORE_VALVE_REGROW_S",
+            ),
+        ] {
+            let got = valve_config(flags, vars);
+            if name == "zero reserve is an off, not an error" {
+                assert_eq!(got?, None, "{name}");
+                continue;
+            }
+            let err = got.err().ok_or(format!("`{name}` was accepted"))?;
+            assert!(err.contains(name), "{name}: {err}");
+        }
+        // The switch takes only on and off.
+        assert!(
+            valve_config(
+                ExpertValveCliFlags::default(),
+                vec![("FWE_EXPERT_STORE_VALVE", "on")],
+            )
+            .is_err()
+        );
+        // Out of range: a floor past every slot, an interval under 10 ms, no regrow.
+        assert!(
+            valve_config(
+                ExpertValveCliFlags {
+                    floor: Some(101),
+                    interval_ms: None,
+                    regrow_secs: None,
+                    reserve_mib: Some(64),
+                },
+                vec![],
+            )
+            .is_err()
+        );
+        assert!(
+            valve_config(
+                ExpertValveCliFlags {
+                    floor: None,
+                    interval_ms: Some(9),
+                    regrow_secs: None,
+                    reserve_mib: Some(64),
+                },
+                vec![],
+            )
+            .is_err()
+        );
+        assert!(
+            valve_config(
+                ExpertValveCliFlags {
+                    floor: None,
+                    interval_ms: None,
+                    regrow_secs: Some(0),
+                    reserve_mib: Some(64),
+                },
+                vec![],
+            )
+            .is_err()
+        );
+        // At the range edges it is accepted.
+        assert!(
+            valve_config(
+                ExpertValveCliFlags {
+                    floor: Some(100),
+                    interval_ms: Some(10),
+                    regrow_secs: Some(1),
+                    reserve_mib: Some(64),
+                },
+                vec![],
+            )?
+            .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_bank_policy_resolves_from_flags_and_environment() -> TestResult {
+        // Defaults: the fork's half-life, no reprieve.
+        let (half_life, chance) =
+            resolve_expert_bank_policy_args(None, None, false, true, env(vec![]))?;
+        assert_eq!(half_life.get(), 262_144);
+        assert_eq!(chance, 0);
+        // The CLI wins over FWE_, FWE_ over LLAMA_, an empty value counts as unset.
+        let (half_life, chance) = resolve_expert_bank_policy_args(
+            Some(1024),
+            Some(7),
+            false,
+            true,
+            env(vec![
+                ("FWE_EXPERT_STORE_LFU_HALF_LIFE", "2048"),
+                ("LLAMA_EXPERT_STORE_LFU_HALF_LIFE", "4096"),
+                ("FWE_EXPERT_STORE_SECOND_CHANCE", "3"),
+            ]),
+        )?;
+        assert_eq!(half_life.get(), 1024);
+        assert_eq!(chance, 7);
+        let (half_life, chance) = resolve_expert_bank_policy_args(
+            None,
+            None,
+            false,
+            true,
+            env(vec![
+                ("FWE_EXPERT_STORE_LFU_HALF_LIFE", "2048"),
+                ("LLAMA_EXPERT_STORE_LFU_HALF_LIFE", "4096"),
+                ("FWE_EXPERT_STORE_SECOND_CHANCE", "3"),
+            ]),
+        )?;
+        assert_eq!(half_life.get(), 2048);
+        assert_eq!(chance, 3);
+        let (half_life, chance) = resolve_expert_bank_policy_args(
+            None,
+            None,
+            false,
+            true,
+            env(vec![
+                ("FWE_EXPERT_STORE_LFU_HALF_LIFE", ""),
+                ("LLAMA_EXPERT_STORE_LFU_HALF_LIFE", "4096"),
+                ("FWE_EXPERT_STORE_SECOND_CHANCE", ""),
+                ("LLAMA_EXPERT_STORE_SECOND_CHANCE", "5"),
+            ]),
+        )?;
+        assert_eq!(half_life.get(), 4096);
+        assert_eq!(chance, 5);
+        // The half-life is refused when LRU was asked for by name; under LFU the second
+        // chance is validated and ignored.
+        assert!(
+            resolve_expert_bank_policy_args(Some(1024), None, true, true, env(vec![])).is_err()
+        );
+        let (half_life, chance) =
+            resolve_expert_bank_policy_args(None, Some(9), true, true, env(vec![]))?;
+        assert_eq!(half_life.get(), 262_144, "LRU ignores the LFU half-life");
+        assert_eq!(chance, 9);
+        // A zero half-life is refused, and malformed numbers are refused with the variable
+        // named.
+        assert!(resolve_expert_bank_policy_args(Some(0), None, false, true, env(vec![])).is_err());
+        assert!(
+            resolve_expert_bank_policy_args(
+                None,
+                None,
+                false,
+                true,
+                env(vec![("FWE_EXPERT_STORE_LFU_HALF_LIFE", "often")]),
+            )
+            .is_err()
+        );
+        // A second chance past a byte is refused at the parse, before the resolver runs.
+        assert!("300".parse::<u8>().is_err());
+        // Without the store the flags are refused and the environment is not heard.
+        assert_eq!(
+            resolve_expert_bank_policy_args(Some(1024), None, false, false, env(vec![]))
+                .err()
+                .ok_or("a policy without a store is refused")?,
+            "`--expert-lfu-half-life` and `--expert-second-chance` tune the policy of `--expert-store`"
+        );
+        assert_eq!(
+            resolve_expert_bank_policy_args(None, None, false, false, env(vec![]))?,
+            (NonZeroU32::new(262_144).ok_or("the fork's half-life")?, 0)
+        );
         Ok(())
     }
 

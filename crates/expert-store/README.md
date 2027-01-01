@@ -30,7 +30,8 @@ free.
 | `region` | `RegionLayout` (where each group's slots sit) and `BankRegion` (one page-aligned allocation; `MemoryLock::Locked` is validated by the allocation, not by the caller). Memory and nothing else |
 | `file` | `StoreFile`, opened read-only and read in whole records through the page cache (`IoMode::Buffered`) or with direct I/O (`IoMode::Direct`); `RecordSource`, the seam every read comes through |
 | `pool` | `ReadPool`, a fixed pool of read workers: no unbounded queue, no allocation and no lock on the way, every job reported exactly once |
-| `bank` | `StoreBank`: `lookup` turns a routing into resident slots and misses with their file offsets; `fill` reads the misses into their slots and lands each record in the core bank as its read completes |
+| `bank` | `StoreBank`: `lookup` turns a routing into resident slots and misses with their file offsets; `fill` reads the misses into their slots and lands each record in the core bank as its read completes. The valve's page work lives here too: `valve_release` gives the released slots' whole pages back to the kernel, `valve_rearm` takes them back |
+| `valve` | the memory valve over an injectable host-memory probe and a `ValveTarget` (the store bank): it keeps the host's `MemAvailable` above a reserve by releasing the bank's least recently used resident slots and re-arms them after the host has been calm; a sampler thread wakes early on a PSI memory trigger and falls back to the timer |
 | `rng` | `SplitMix64` and `SyntheticRoutings`, for driving a bank when no routing trace is at hand |
 
 The crate needs Linux.
@@ -80,8 +81,31 @@ that gives a group fewer records than a token selects is refused. The bank uses 
 decaying LFU with a half-life of 262144 planned ids (the fork's second chance only counts under
 LFU and never picks a victim). `fwe generate` applies each plan before it plans again, so its
 plans protect nothing and none is refused once it fits the group's slots. `--expert-bank-lru` asks
-for LRU with no second chance instead. The run ends with one line on what it did through the bank: runs made resident, records
+for LRU with no second chance instead (`--expert-lfu-half-life` and `--expert-second-chance`
+tune both, from flags or `FWE_EXPERT_STORE_*`/`LLAMA_EXPERT_STORE_*` variables). The run ends
+with one line on what it did through the bank: runs made resident, records
 read, records evicted.
+
+## Memory valve
+
+```
+fwe generate <model.gguf> --expert-store <store.k3xs> --expert-bank-records N --expert-reserve-mib R ...
+```
+
+The valve keeps the host's `MemAvailable` above a reserve so the bank's locked anonymous
+memory never starves the rest of the machine. It is off unless a reserve above zero is asked
+for (`--expert-reserve-mib`, alias `--expert-store-reserve-mib`) or
+`FWE_EXPERT_STORE_VALVE=1` turns it on with the fork's default reserve of 4096 MiB; an
+explicit `--expert-reserve-mib 0` or `FWE_EXPERT_STORE_VALVE=0` keeps it off. Under the
+reserve the valve releases the least recently used resident slots down to a floor
+(`--expert-valve-floor`, 50% of every group's slots, never fewer than a token's experts),
+giving their whole pages back to the kernel through `madvise(MADV_DONTNEED)`; the mapping
+stays and the experts become misses. Above the reserve plus two hysteresis bands the released
+slots are re-armed a chunk at a time after `--expert-valve-regrow-secs` of calm. A release
+whose pages did not go back latches the valve off: releasing more would only empty the cache.
+A sampler thread samples every `--expert-valve-interval-ms` (default 500) and wakes early on a
+PSI memory trigger when `/proc/pressure/memory` is writable. Lossless either way: a record is
+only ever dropped whole, never changed.
 
 ## `fwe bench-store`
 

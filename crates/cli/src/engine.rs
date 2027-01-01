@@ -8,6 +8,7 @@
 use std::fmt;
 use std::marker::PhantomData;
 use std::path::Path;
+use std::sync::Arc;
 
 use fwe_core::attention::KvPrecision;
 use fwe_core::tensor::MAX_DECODE_COLUMNS;
@@ -95,6 +96,11 @@ pub(crate) trait LoadedModel<W: ?Sized> {
     /// What the run did through the expert store's bank so far, or `None` when the routed
     /// experts are the checkpoint's own.
     fn expert_store_stats(&self) -> Option<ExpertStoreStats> {
+        None
+    }
+
+    /// The expert bank's memory valve, or `None` when the bank runs none.
+    fn expert_memory_valve(&self) -> Option<Arc<dyn ElasticMemoryValve>> {
         None
     }
 }
@@ -370,6 +376,24 @@ impl EngineCheckpoint {
     }
 }
 
+/// The expert bank's memory valve, exposed to the serving layer so an elastic KV growth
+/// asks the bank to release before the host takes new bytes, and counts the bank's
+/// releasable bytes in its admission decisions. A valve the bank does not run answers
+/// nothing: the engine hands back `None`.
+pub(crate) trait ElasticMemoryValve: Send + Sync {
+    /// Host bytes the bank could still free, down to the valve's floor: an upper bound,
+    /// since protected and busy slots are counted too. Zero once a release failed to give
+    /// its pages back and the valve stopped.
+    fn releasable_bytes(&self) -> u64;
+
+    /// Bytes the valve keeps free besides a request: the reserve plus its hysteresis band.
+    fn valve_reserve_bytes(&self) -> u64;
+
+    /// Releases bank slots now so that `bytes` can be taken without going under the
+    /// reserve. A no-op when the valve is broken or the host's memory cannot be read.
+    fn make_room(&self, bytes: u64);
+}
+
 /// Object-safe runtime handle used by `fwe generate` and `fwe serve`.
 pub(crate) trait EngineHandle {
     fn arch_label(&self) -> &'static str;
@@ -435,6 +459,12 @@ pub(crate) trait EngineHandle {
     /// What the run did through the expert store's bank so far, or `None` when the routed
     /// experts are the checkpoint's own.
     fn expert_store_stats(&self) -> Option<ExpertStoreStats> {
+        None
+    }
+
+    /// The expert bank's memory valve, or `None` when the bank runs none (`--expert-store`
+    /// without `--expert-reserve-mib`).
+    fn expert_memory_valve(&self) -> Option<Arc<dyn ElasticMemoryValve>> {
         None
     }
 
@@ -814,6 +844,10 @@ where
 
     fn expert_store_stats(&self) -> Option<ExpertStoreStats> {
         self.model.expert_store_stats()
+    }
+
+    fn expert_memory_valve(&self) -> Option<Arc<dyn ElasticMemoryValve>> {
+        self.model.expert_memory_valve()
     }
 
     fn bind_expert_snapshot(&mut self, handle: ExpertSnapshotHandle) {
@@ -1894,6 +1928,13 @@ pub(crate) trait ModelLoader: fmt::Debug + Send + Sync {
         false
     }
 
+    /// Whether this architecture's expert-store bank runs the host memory valve
+    /// (`--expert-reserve-mib` / `--expert-valve-*`). The registry refuses the flags for a
+    /// loader that does not.
+    fn supports_expert_memory_valve(&self) -> bool {
+        false
+    }
+
     /// Loads the tokenizer and initialized [`EngineHandle`] from `checkpoint`, plus
     /// where the loader placed the compute ([`ComputePlacement`]).
     fn load(
@@ -2124,6 +2165,11 @@ impl LoadedModel<dyn Glm5WeightProvider> for Glm5GgufModel {
     fn expert_store_stats(&self) -> Option<ExpertStoreStats> {
         self.bank_stats()
     }
+
+    fn expert_memory_valve(&self) -> Option<Arc<dyn ElasticMemoryValve>> {
+        let valve: Arc<dyn ElasticMemoryValve> = self.bank_valve()?;
+        Some(valve)
+    }
 }
 
 impl RunnerTelemetry<Glm5GgufModel> for Glm5Runner {
@@ -2195,6 +2241,10 @@ impl ModelLoader for Glm5Loader {
         true
     }
 
+    fn supports_expert_memory_valve(&self) -> bool {
+        true
+    }
+
     fn default_kv_precision(&self) -> KvPrecision {
         KvPrecision::F16
     }
@@ -2258,6 +2308,17 @@ impl ModelLoader for Glm5Loader {
                     )?;
                     let engine = Engine::without_draft_head(model, runner, args.use_speculative)?;
                     return Ok((tokenizer, Box::new(engine), ComputePlacement::SingleCpu));
+                }
+
+                if effective_backend == GpuBackendChoice::Hip
+                    && args
+                        .expert_store
+                        .is_some_and(|store| store.options().valve_config().is_some())
+                {
+                    return Err(
+                        "`--expert-reserve-mib` is not supported with `--gpu-backend hip`: HIP host-bank registration pins physical pages in GTT, so `MADV_DONTNEED` cannot release them (pass `--expert-reserve-mib 0` or `FWE_EXPERT_STORE_VALVE=0`)"
+                            .into(),
+                    );
                 }
 
                 let host = match args.expert_store {
@@ -2521,6 +2582,13 @@ impl ModelLoaderRegistry {
                 if options.snapshot_path().is_some() && !loader.supports_expert_snapshot() {
                     return Err(format!(
                         "`--expert-snapshot` is not supported for architecture `{}`",
+                        loader.architecture()
+                    )
+                    .into());
+                }
+                if options.valve_config().is_some() && !loader.supports_expert_memory_valve() {
+                    return Err(format!(
+                        "`--expert-reserve-mib` is not supported for architecture `{}`",
                         loader.architecture()
                     )
                     .into());
@@ -3568,6 +3636,38 @@ pub(crate) mod tests {
         assert_eq!(
             snap_refused,
             "`--expert-snapshot` is not supported for architecture `qwen3next`"
+        );
+        let with_valve = options.clone().with_valve(
+            Some(fwe_expert_store::valve::ValveConfig {
+                reserve_bytes: 64 << 20,
+                ..fwe_expert_store::valve::ValveConfig::default()
+            }),
+            None,
+        );
+        let valve_refused = match ModelLoaderRegistry::builtin()?.load_path(
+            &qnext_path,
+            EngineLoadOptions {
+                threads: 1,
+                max_seq_len: 16,
+                kv_precision: None,
+                gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: Some(&with_valve),
+                allocator: None,
+            },
+        ) {
+            Ok(_) => "loaded".to_owned(),
+            Err(err) => err.to_string(),
+        };
+        assert_eq!(
+            valve_refused,
+            "`--expert-reserve-mib` is not supported for architecture `qwen3next`"
         );
         Ok(())
     }

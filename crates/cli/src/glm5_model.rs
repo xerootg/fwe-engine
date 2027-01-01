@@ -21,6 +21,7 @@
 
 use std::fmt;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -1307,6 +1308,19 @@ impl Glm5GgufModel {
     #[must_use]
     pub fn bank_summary(&self) -> Option<String> {
         self.bank_stats().map(|stats| stats.describe_bank())
+    }
+
+    /// The bank's memory valve, or `None` when the routed experts are the GGUF's or the bank
+    /// runs none.
+    #[must_use]
+    pub fn bank_valve(&self) -> Option<Arc<fwe_expert_store::valve::MemoryValve>> {
+        self.store.layers.iter().find_map(|layer| match &layer.ffn {
+            MappedFfn::Moe {
+                experts: MoeExperts::FromStore(source),
+                ..
+            } => source.memory_valve(),
+            _ => None,
+        })
     }
 
     #[must_use]
