@@ -3692,6 +3692,165 @@ fn cmd_verify_fpga(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         "  Live CPU+FPGA SplitMatMulScheduler ({fpga_n} FPGA + {} CPU rows, K=3): PASS bit-exact",
         rows - fpga_n
     );
+
+    // 3. Close `FpgaBackend`'s async XDMA worker before opening `UramBarEngine` (never open
+    //    `/dev/xdma0_*` twice concurrently!), then verify `BAR4` Dual-Port UltraRAM and — when an
+    //    `M9` `100G` QSFP28 remote peer card is linked — concurrent 2-card DDR4 + zero-MIG `100G`
+    //    UltraRAM forwarding bit-exactness across all `MAX_VERIFY_COLUMNS` activation columns.
+    drop(fpga);
+    if let Ok(bdf) = fwe_backend_fpga::resolve_xdma_pci_bdf(&dev_prefix) {
+        match fwe_backend_fpga::UramBarEngine::open(&dev_prefix, &bdf) {
+            Err(
+                fwe_backend_fpga::UramBarError::MissingUramCapability { .. }
+                | fwe_backend_fpga::UramBarError::InvalidBar4Resource(_),
+            ) => {
+                println!(
+                    "  BAR4 UltraRAM / 100G Pool: skipped (bitstream on {bdf} has no 2 MiB BAR4 UltraRAM)"
+                );
+            }
+            Err(err) => return Err(err.into()),
+            Ok(mut uram_eng) => {
+                let rem_n = rows - fpga_n;
+                let loc_ddr_slice = uram_eng
+                    .try_upload_ddr4_slice(fpga_w, sb, fpga_n)?
+                    .ok_or("local Card #0 DDR4 slice upload returned None")?;
+                let mut loc_out = vec![0.0_f32; fpga_n];
+
+                if uram_eng.has_remote_peer() {
+                    let rem_ddr_slice = uram_eng
+                        .try_upload_remote_ddr4_slice(cpu_w, sb, rem_n)?
+                        .ok_or("remote 100G Card #1 DDR4 slice upload returned None")?;
+                    let mut rem_out = vec![0.0_f32; rem_n];
+
+                    for c in 0..MAX_VERIFY_COLUMNS {
+                        let a_col = &acts[c * sb..(c + 1) * sb];
+                        loc_out.fill(f32::NAN);
+                        rem_out.fill(f32::NAN);
+                        uram_eng.execute_dual_k1_slices(
+                            &[loc_ddr_slice],
+                            a_col,
+                            &[rem_ddr_slice],
+                            a_col,
+                            sb,
+                            false,
+                            &mut loc_out,
+                            &mut rem_out,
+                        )?;
+                        for r in 0..fpga_n {
+                            let e = expected[c * rows + r];
+                            let a = loc_out[r];
+                            if e.to_bits() != a.to_bits() {
+                                return Err(format!(
+                                    "Dual-FPGA 100G Local DDR4 mismatch at col={c}, row={r}: expected 0x{:08x}, got 0x{:08x}",
+                                    e.to_bits(),
+                                    a.to_bits()
+                                )
+                                .into());
+                            }
+                        }
+                        for r in 0..rem_n {
+                            let e = expected[c * rows + fpga_n + r];
+                            let a = rem_out[r];
+                            if e.to_bits() != a.to_bits() {
+                                return Err(format!(
+                                    "Dual-FPGA 100G Remote DDR4 mismatch at col={c}, row={}: expected 0x{:08x}, got 0x{:08x}",
+                                    fpga_n + r,
+                                    e.to_bits(),
+                                    a.to_bits()
+                                )
+                                .into());
+                            }
+                        }
+                    }
+
+                    // Also verify zero-MIG BAR4 UltraRAM -> 100G fiber -> Remote UltraRAM forward
+                    // and concurrent UltraRAM execution when the slice fits in `URAM_STREAM_WEIGHT_BYTES`.
+                    let uram_burst_len = fwe_backend_fpga::burst_weight_byte_len(sb, fpga_n)?;
+                    if uram_burst_len <= fwe_backend_fpga::URAM_STREAM_WEIGHT_BYTES {
+                        let mut burst_bytes = vec![0u8; uram_burst_len];
+                        fwe_backend_fpga::repack_iq4_xs_burst_4row(
+                            fpga_w,
+                            sb,
+                            fpga_n,
+                            &mut burst_bytes,
+                        )?;
+                        uram_eng.write_bar4_fenced(0, &burst_bytes)?;
+                        uram_eng.forward_bar4_uram_to_remote(uram_burst_len)?;
+                        let loc_uram_slice =
+                            fwe_backend_fpga::EngineWeightSlice::in_uram(0, fpga_n, sb)?;
+                        let rem_uram_slice =
+                            fwe_backend_fpga::EngineWeightSlice::in_remote_uram(0, fpga_n, sb)?;
+                        let mut rem_uram_out = vec![0.0_f32; fpga_n];
+                        loc_out.fill(f32::NAN);
+                        uram_eng.execute_dual_k1_slices(
+                            &[loc_uram_slice],
+                            &acts[..sb],
+                            &[rem_uram_slice],
+                            &acts[..sb],
+                            sb,
+                            false,
+                            &mut loc_out,
+                            &mut rem_uram_out,
+                        )?;
+                        for r in 0..fpga_n {
+                            let e = expected[r];
+                            if loc_out[r].to_bits() != e.to_bits()
+                                || rem_uram_out[r].to_bits() != e.to_bits()
+                            {
+                                return Err(format!(
+                                    "Dual-FPGA 100G UltraRAM forward mismatch at row={r}: expected 0x{:08x}, loc=0x{:08x}, rem=0x{:08x}",
+                                    e.to_bits(),
+                                    loc_out[r].to_bits(),
+                                    rem_uram_out[r].to_bits()
+                                )
+                                .into());
+                            }
+                        }
+                    }
+
+                    let st = uram_eng.stats();
+                    let qsfp = uram_eng.qsfp_link_status();
+                    println!(
+                        "  Live BAR4 UltraRAM + 100G Dual-FPGA Pool (2 cards on {bdf}, wc={}, qsfp={qsfp:x?}, loc_batches={}, rem_batches={}, rem_retries={}): PASS bit-exact",
+                        uram_eng.bar4_write_combining(),
+                        st.batches,
+                        st.remote_batches,
+                        st.remote_retries,
+                    );
+                } else {
+                    for c in 0..MAX_VERIFY_COLUMNS {
+                        let a_col = &acts[c * sb..(c + 1) * sb];
+                        loc_out.fill(f32::NAN);
+                        uram_eng.execute_k1_slices(
+                            &[loc_ddr_slice],
+                            a_col,
+                            sb,
+                            false,
+                            &mut loc_out,
+                        )?;
+                        for r in 0..fpga_n {
+                            let e = expected[c * rows + r];
+                            let a = loc_out[r];
+                            if e.to_bits() != a.to_bits() {
+                                return Err(format!(
+                                    "BAR4 UltraRAM queue mismatch at col={c}, row={r}: expected 0x{:08x}, got 0x{:08x}",
+                                    e.to_bits(),
+                                    a.to_bits()
+                                )
+                                .into());
+                            }
+                        }
+                    }
+                    let st = uram_eng.stats();
+                    println!(
+                        "  Live BAR4 UltraRAM Queue (1 card on {bdf}, wc={}, batches={}): PASS bit-exact",
+                        uram_eng.bar4_write_combining(),
+                        st.batches,
+                    );
+                }
+            }
+        }
+    }
     Ok(())
 }
 
