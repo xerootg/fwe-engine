@@ -3448,8 +3448,8 @@ fn extract_glm5v_mmproj_from<'a>(
             actual: gate_info.dims().to_vec(),
         });
     }
-    let merger_ffn_length = u32::try_from(gate_info.dims()[1])
-        .map_err(|_| GgufError::InvalidTensorDims)?;
+    let merger_ffn_length =
+        u32::try_from(gate_info.dims()[1]).map_err(|_| GgufError::InvalidTensorDims)?;
     if merger_ffn_length == 0 {
         return Err(GgufError::InvalidTensorDims);
     }

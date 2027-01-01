@@ -700,7 +700,8 @@ fn merge_block_positions(
     let n = usize::try_from(n_patches).map_err(|_| Glm5VisionError::GeometryOverflow("patches"))?;
     let mut positions = vec![
         0i32;
-        usize::try_from(total).map_err(|_| Glm5VisionError::GeometryOverflow("position count"))?
+        usize::try_from(total)
+            .map_err(|_| Glm5VisionError::GeometryOverflow("position count"))?
     ];
     let mut ptr = 0usize;
     for ty in 0..n_patches_y / merge {
