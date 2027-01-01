@@ -11,7 +11,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use fwe_backend_gpu_kernels::{REQUIRED_WARP_LANES as HIP_WAVE32_LANES, SharedGpuKernelBundle};
@@ -309,12 +309,20 @@ impl DeviceCodeCompiler for HiprtcCompiler {
     }
 }
 
-const HIPRTC_ELF_CACHE_MAGIC: &[u8] = b"fwe-hiprtc-elf-cache-v1\0";
+const HIPRTC_ELF_CACHE_MAGIC: &[u8] = b"fwe-hiprtc-elf-cache-v2\0";
 const HIPRTC_CACHE_FILE_MAGIC: &[u8; 4] = b"FWEH";
 const HIPRTC_CACHE_HEADER_BYTES: usize = 4 + 32;
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 const MIN_ELF_BYTES: usize = 64;
+/// Upper bound on one cached code object; larger cache files are treated as corrupt.
+const MAX_CACHED_ELF_BYTES: u64 = 64 * 1024 * 1024;
 const CACHE_SUBDIR_NAME: &str = "fwe-hiprtc";
+/// hipRTC appends the value of this variable to every compile's options.
+const HIPRTC_OPTIONS_APPEND_ENV: &str = "HIPRTC_COMPILE_OPTIONS_APPEND";
+/// File-name prefixes of the libraries that together decide the emitted code: hipRTC itself, its
+/// builtin headers, and the comgr compiler it loads on first compile.
+const COMPILER_LIBRARY_PREFIXES: [&str; 3] =
+    ["libhiprtc.so", "libhiprtc-builtins.so", "libamd_comgr.so"];
 
 static CACHE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -327,8 +335,94 @@ fn is_valid_elf_code_object(bytes: &[u8]) -> bool {
     bytes.len() >= MIN_ELF_BYTES && bytes.starts_with(ELF_MAGIC)
 }
 
+/// Bytes that change whenever the installed hipRTC compiler changes, or `None` when the compiler
+/// cannot be identified (which disables the disk cache).
+///
+/// `hiprtcVersion` reports only `major.minor`, so a patch-level ROCm upgrade would otherwise reuse
+/// stale code objects. Every hipRTC, hipRTC-builtins and comgr library in the directory of the
+/// loaded `libhiprtc` contributes its canonical path, length, inode and modification time.
+fn compiler_identity_from_dir(lib_dir: &Path) -> Option<Vec<u8>> {
+    let mut libs: Vec<(PathBuf, PathBuf, fs::Metadata)> = Vec::new();
+    for entry in fs::read_dir(lib_dir).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !COMPILER_LIBRARY_PREFIXES
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+        {
+            continue;
+        }
+        let canonical = fs::canonicalize(entry.path()).ok()?;
+        let meta = fs::metadata(&canonical).ok()?;
+        libs.push((entry.path(), canonical, meta));
+    }
+    if !libs
+        .iter()
+        .any(|(path, _, _)| path_file_name_starts_with(path, COMPILER_LIBRARY_PREFIXES[0]))
+    {
+        return None;
+    }
+    libs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut identity = Vec::new();
+    for (path, canonical, meta) in &libs {
+        let canonical = canonical.as_os_str().as_encoded_bytes();
+        let name = path.as_os_str().as_encoded_bytes();
+        let modified = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        for field in [name, canonical] {
+            identity.extend_from_slice(&(field.len() as u64).to_le_bytes());
+            identity.extend_from_slice(field);
+        }
+        identity.extend_from_slice(&meta.len().to_le_bytes());
+        identity.extend_from_slice(&file_inode(meta).to_le_bytes());
+        identity.extend_from_slice(&modified.as_secs().to_le_bytes());
+        identity.extend_from_slice(&modified.subsec_nanos().to_le_bytes());
+    }
+    Some(identity)
+}
+
+fn path_file_name_starts_with(path: &Path, prefix: &str) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.starts_with(prefix))
+}
+
+#[cfg(unix)]
+fn file_inode(meta: &fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::ino(meta)
+}
+
+#[cfg(not(unix))]
+fn file_inode(_meta: &fs::Metadata) -> u64 {
+    0
+}
+
+/// Directory of the `libhiprtc` mapped into this process, read from `/proc/self/maps`.
+#[cfg(target_os = "linux")]
+fn loaded_hiprtc_dir() -> Option<PathBuf> {
+    let maps = fs::read_to_string("/proc/self/maps").ok()?;
+    maps.lines()
+        .filter_map(|line| line.split_ascii_whitespace().nth(5))
+        .map(Path::new)
+        .find(|path| path_file_name_starts_with(path, COMPILER_LIBRARY_PREFIXES[0]))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn loaded_hiprtc_dir() -> Option<PathBuf> {
+    None
+}
+
 fn compute_cache_key_hex(
     hiprtc_ver: (u32, u32),
+    compiler_identity: &[u8],
+    options_append: Option<&OsStr>,
     options: &HipOptions,
     unit_name: &str,
     prelude: &str,
@@ -338,6 +432,19 @@ fn compute_cache_key_hex(
     hasher.update(HIPRTC_ELF_CACHE_MAGIC);
     hasher.update(&hiprtc_ver.0.to_le_bytes());
     hasher.update(&hiprtc_ver.1.to_le_bytes());
+    hasher.update(&(compiler_identity.len() as u64).to_le_bytes());
+    hasher.update(compiler_identity);
+    match options_append {
+        None => {
+            hasher.update(&[0u8]);
+        }
+        Some(value) => {
+            let value = value.as_encoded_bytes();
+            hasher.update(&[1u8]);
+            hasher.update(&(value.len() as u64).to_le_bytes());
+            hasher.update(value);
+        }
+    }
 
     let flags = options.compiler_flags();
     hasher.update(&(flags.len() as u64).to_le_bytes());
@@ -417,7 +524,16 @@ fn resolve_cache_dir() -> Option<PathBuf> {
 
 fn read_cached_elf(cache_dir: &Path, key_hex: &str) -> Option<Vec<u8>> {
     let path = cache_dir.join(format!("{key_hex}.hsaco"));
-    let raw = fs::read(path).ok()?;
+    let file = fs::File::open(path).ok()?;
+    let max_file_bytes = MAX_CACHED_ELF_BYTES + HIPRTC_CACHE_HEADER_BYTES as u64;
+    if file.metadata().ok()?.len() > max_file_bytes {
+        return None;
+    }
+    let mut raw = Vec::new();
+    file.take(max_file_bytes + 1).read_to_end(&mut raw).ok()?;
+    if raw.len() as u64 > max_file_bytes {
+        return None;
+    }
     if raw.len() < HIPRTC_CACHE_HEADER_BYTES + MIN_ELF_BYTES
         || !raw.starts_with(HIPRTC_CACHE_FILE_MAGIC)
     {
@@ -435,7 +551,7 @@ fn read_cached_elf(cache_dir: &Path, key_hex: &str) -> Option<Vec<u8>> {
 }
 
 fn write_cached_elf(cache_dir: &Path, key_hex: &str, bytes: &[u8]) {
-    if !is_valid_elf_code_object(bytes) {
+    if !is_valid_elf_code_object(bytes) || bytes.len() as u64 > MAX_CACHED_ELF_BYTES {
         return;
     }
     if fs::create_dir_all(cache_dir).is_err() {
@@ -478,7 +594,17 @@ fn compile_source_to_code_object(
 ) -> Result<Vec<u8>, BackendError> {
     let cache_slot = resolve_cache_dir().and_then(|dir| {
         let ver = imp::hiprtc_version().ok()?;
-        let key_hex = compute_cache_key_hex(ver, options, unit_name, prelude, unit_source);
+        let identity = compiler_identity_from_dir(&loaded_hiprtc_dir()?)?;
+        let options_append = std::env::var_os(HIPRTC_OPTIONS_APPEND_ENV);
+        let key_hex = compute_cache_key_hex(
+            ver,
+            &identity,
+            options_append.as_deref(),
+            options,
+            unit_name,
+            prelude,
+            unit_source,
+        );
         Some((dir, key_hex))
     });
 
@@ -771,38 +897,185 @@ mod tests {
         let opts_wgp = HipOptions::engine(arch1.clone());
         let opts_cu = HipOptions::engine(arch1).with_scheduling_mode(CuSchedulingMode::Cu);
         let opts_arch2 = HipOptions::engine(arch2);
+        let id_a: &[u8] = b"compiler-a";
+        let key = |ver: (u32, u32),
+                   id: &[u8],
+                   append: Option<&str>,
+                   opts: &HipOptions,
+                   unit: &str,
+                   prelude: &str,
+                   source: &str| {
+            compute_cache_key_hex(ver, id, append.map(OsStr::new), opts, unit, prelude, source)
+        };
 
-        let base = compute_cache_key_hex((7, 1), &opts_wgp, "unit_a", "prelude_a", "source_a");
-        let repeat = compute_cache_key_hex((7, 1), &opts_wgp, "unit_a", "prelude_a", "source_a");
+        let base = key(
+            (7, 1),
+            id_a,
+            None,
+            &opts_wgp,
+            "unit_a",
+            "prelude_a",
+            "source_a",
+        );
+        let repeat = key(
+            (7, 1),
+            id_a,
+            None,
+            &opts_wgp,
+            "unit_a",
+            "prelude_a",
+            "source_a",
+        );
         assert_eq!(base, repeat);
         assert_eq!(base.len(), 64);
 
-        let diff_ver_major =
-            compute_cache_key_hex((8, 1), &opts_wgp, "unit_a", "prelude_a", "source_a");
-        let diff_ver_minor =
-            compute_cache_key_hex((7, 2), &opts_wgp, "unit_a", "prelude_a", "source_a");
-        let diff_arch =
-            compute_cache_key_hex((7, 1), &opts_arch2, "unit_a", "prelude_a", "source_a");
-        let diff_sched = compute_cache_key_hex((7, 1), &opts_cu, "unit_a", "prelude_a", "source_a");
-        let diff_unit = compute_cache_key_hex((7, 1), &opts_wgp, "unit_b", "prelude_a", "source_a");
-        let diff_prelude =
-            compute_cache_key_hex((7, 1), &opts_wgp, "unit_a", "prelude_b", "source_a");
-        let diff_source =
-            compute_cache_key_hex((7, 1), &opts_wgp, "unit_a", "prelude_a", "source_b");
-        let diff_boundary =
-            compute_cache_key_hex((7, 1), &opts_wgp, "unit_a", "prelude_", "asource_a");
-
         for other in [
-            diff_ver_major,
-            diff_ver_minor,
-            diff_arch,
-            diff_sched,
-            diff_unit,
-            diff_prelude,
-            diff_source,
-            diff_boundary,
+            key(
+                (8, 1),
+                id_a,
+                None,
+                &opts_wgp,
+                "unit_a",
+                "prelude_a",
+                "source_a",
+            ),
+            key(
+                (7, 2),
+                id_a,
+                None,
+                &opts_wgp,
+                "unit_a",
+                "prelude_a",
+                "source_a",
+            ),
+            key(
+                (7, 1),
+                b"compiler-b",
+                None,
+                &opts_wgp,
+                "unit_a",
+                "prelude_a",
+                "source_a",
+            ),
+            key(
+                (7, 1),
+                id_a,
+                Some(""),
+                &opts_wgp,
+                "unit_a",
+                "prelude_a",
+                "source_a",
+            ),
+            key(
+                (7, 1),
+                id_a,
+                Some("-O0"),
+                &opts_wgp,
+                "unit_a",
+                "prelude_a",
+                "source_a",
+            ),
+            key(
+                (7, 1),
+                id_a,
+                None,
+                &opts_arch2,
+                "unit_a",
+                "prelude_a",
+                "source_a",
+            ),
+            key(
+                (7, 1),
+                id_a,
+                None,
+                &opts_cu,
+                "unit_a",
+                "prelude_a",
+                "source_a",
+            ),
+            key(
+                (7, 1),
+                id_a,
+                None,
+                &opts_wgp,
+                "unit_b",
+                "prelude_a",
+                "source_a",
+            ),
+            key(
+                (7, 1),
+                id_a,
+                None,
+                &opts_wgp,
+                "unit_a",
+                "prelude_b",
+                "source_a",
+            ),
+            key(
+                (7, 1),
+                id_a,
+                None,
+                &opts_wgp,
+                "unit_a",
+                "prelude_a",
+                "source_b",
+            ),
+            key(
+                (7, 1),
+                id_a,
+                None,
+                &opts_wgp,
+                "unit_a",
+                "prelude_",
+                "asource_a",
+            ),
         ] {
             assert_ne!(base, other);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compiler_identity_tracks_every_compiler_library() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        assert!(compiler_identity_from_dir(dir.path()).is_none());
+
+        fs::write(dir.path().join("libamd_comgr.so.3"), b"comgr")?;
+        fs::write(dir.path().join("libunrelated.so"), b"other")?;
+        assert!(
+            compiler_identity_from_dir(dir.path()).is_none(),
+            "a directory without libhiprtc must disable the cache"
+        );
+
+        fs::write(dir.path().join("libhiprtc.so.7"), b"hiprtc")?;
+        fs::write(dir.path().join("libhiprtc-builtins.so.7"), b"builtins")?;
+        let first = compiler_identity_from_dir(dir.path()).ok_or("identity")?;
+        assert_eq!(
+            compiler_identity_from_dir(dir.path()).as_deref(),
+            Some(&first[..])
+        );
+
+        fs::write(
+            dir.path().join("libunrelated.so"),
+            b"other library, rebuilt",
+        )?;
+        assert_eq!(
+            compiler_identity_from_dir(dir.path()).as_deref(),
+            Some(&first[..])
+        );
+
+        for lib in [
+            "libamd_comgr.so.3",
+            "libhiprtc-builtins.so.7",
+            "libhiprtc.so.7",
+        ] {
+            let before = compiler_identity_from_dir(dir.path()).ok_or("identity")?;
+            fs::write(dir.path().join(lib), b"upgraded library contents")?;
+            let after = compiler_identity_from_dir(dir.path()).ok_or("identity")?;
+            assert_ne!(
+                before, after,
+                "replacing {lib} must change the compiler identity"
+            );
         }
         Ok(())
     }
@@ -814,6 +1087,8 @@ mod tests {
         let arch = GfxArch::parse("gfx1151")?;
         let key = compute_cache_key_hex(
             (7, 0),
+            b"compiler",
+            None,
             &HipOptions::engine(arch),
             "glm_small",
             "// prelude",
