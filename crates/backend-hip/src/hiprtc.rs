@@ -13,6 +13,8 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, SystemTime};
 
 use fwe_backend_gpu_kernels::{REQUIRED_WARP_LANES as HIP_WAVE32_LANES, SharedGpuKernelBundle};
 pub use fwe_core::backend::KernelUnit;
@@ -248,17 +250,26 @@ impl KernelBundle for HipKernelBundle {
 }
 
 /// `hipRTC` runtime [`DeviceCodeCompiler`] front-end requiring only `libhiprtc.so.7` (no GPU).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct HiprtcCompiler {
     scheduling_mode: Option<CuSchedulingMode>,
+    disk_cache: bool,
+}
+
+impl Default for HiprtcCompiler {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HiprtcCompiler {
-    /// Compiler configured with the engine's default `Wgp` (`-mno-cumode`) scheduling mode.
+    /// Compiler configured with the engine's default `Wgp` (`-mno-cumode`) scheduling mode. Code
+    /// objects are reused from the on-disk ELF cache (`FWE_HIPRTC_CACHE_DIR`) when it is enabled.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             scheduling_mode: None,
+            disk_cache: true,
         }
     }
 
@@ -267,7 +278,16 @@ impl HiprtcCompiler {
     pub const fn with_scheduling_mode(mode: CuSchedulingMode) -> Self {
         Self {
             scheduling_mode: Some(mode),
+            disk_cache: true,
         }
+    }
+
+    /// Same compiler, but every `compile` runs hipRTC and neither reads nor writes the disk
+    /// cache. Compile gates use this so a pass means the compiler really accepted the source.
+    #[must_use]
+    pub const fn without_disk_cache(mut self) -> Self {
+        self.disk_cache = false;
+        self
     }
 
     /// Returns the resolved [`HipOptions`] profile for `arch`.
@@ -303,8 +323,13 @@ impl DeviceCodeCompiler for HiprtcCompiler {
         }
         let arch = GfxArch::parse(target)?;
         let hip_opts = self.options_for(arch);
-        let code =
-            compile_source_to_code_object(unit.name(), unit.source(), opts.prelude(), &hip_opts)?;
+        let code = compile_source_to_code_object(
+            unit.name(),
+            unit.source(),
+            opts.prelude(),
+            &hip_opts,
+            self.disk_cache,
+        )?;
         CompiledModule::new(unit.name(), hip_opts.arch().to_string(), code)
     }
 }
@@ -320,7 +345,7 @@ const CACHE_SUBDIR_NAME: &str = "fwe-hiprtc";
 /// hipRTC appends the value of this variable to every compile's options.
 const HIPRTC_OPTIONS_APPEND_ENV: &str = "HIPRTC_COMPILE_OPTIONS_APPEND";
 /// File-name prefixes of the libraries that together decide the emitted code: hipRTC itself, its
-/// builtin headers, and the comgr compiler it loads on first compile.
+/// builtin headers, and the comgr compiler the HIP runtime loads on first compile.
 const COMPILER_LIBRARY_PREFIXES: [&str; 3] =
     ["libhiprtc.so", "libhiprtc-builtins.so", "libamd_comgr.so"];
 
@@ -335,51 +360,59 @@ fn is_valid_elf_code_object(bytes: &[u8]) -> bool {
     bytes.len() >= MIN_ELF_BYTES && bytes.starts_with(ELF_MAGIC)
 }
 
-/// Bytes that change whenever the installed hipRTC compiler changes, or `None` when the compiler
-/// cannot be identified (which disables the disk cache).
+/// Identity of the compiler libraries mapped into this process (from `/proc/self/maps` text), or
+/// `None` when hipRTC or comgr is not mapped, or a mapped library was replaced on disk (which
+/// disables the disk cache).
 ///
 /// `hiprtcVersion` reports only `major.minor`, so a patch-level ROCm upgrade would otherwise reuse
-/// stale code objects. Every hipRTC, hipRTC-builtins and comgr library in the directory of the
-/// loaded `libhiprtc` contributes its canonical path, length, inode and modification time.
-fn compiler_identity_from_dir(lib_dir: &Path) -> Option<Vec<u8>> {
-    let mut libs: Vec<(PathBuf, PathBuf, fs::Metadata)> = Vec::new();
-    for entry in fs::read_dir(lib_dir).ok()? {
-        let entry = entry.ok()?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
+/// stale code objects. comgr is loaded by the HIP runtime through its own library search, so it
+/// is identified from the copy actually mapped, wherever it came from. Every mapped hipRTC,
+/// hipRTC-builtins and comgr library contributes its path, canonical path, length, inode and
+/// modification time.
+fn compiler_identity_from_maps(maps: &str) -> Option<Vec<u8>> {
+    let mut libs: Vec<PathBuf> = Vec::new();
+    for line in maps.lines() {
+        let mut fields = line.split_ascii_whitespace().skip(5);
+        let Some(path) = fields.next() else { continue };
+        let path = Path::new(path);
         if !COMPILER_LIBRARY_PREFIXES
             .iter()
-            .any(|prefix| name.starts_with(prefix))
+            .any(|prefix| path_file_name_starts_with(path, prefix))
         {
             continue;
         }
-        let canonical = fs::canonicalize(entry.path()).ok()?;
-        let meta = fs::metadata(&canonical).ok()?;
-        libs.push((entry.path(), canonical, meta));
+        if fields.next().is_some() {
+            // `(deleted)`: the file on disk is no longer the code that is running.
+            return None;
+        }
+        libs.push(path.to_path_buf());
     }
-    if !libs
-        .iter()
-        .any(|(path, _, _)| path_file_name_starts_with(path, COMPILER_LIBRARY_PREFIXES[0]))
-    {
-        return None;
+    libs.sort();
+    libs.dedup();
+    for required in [COMPILER_LIBRARY_PREFIXES[0], COMPILER_LIBRARY_PREFIXES[2]] {
+        if !libs.iter().any(|p| path_file_name_starts_with(p, required)) {
+            return None;
+        }
     }
-    libs.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut identity = Vec::new();
-    for (path, canonical, meta) in &libs {
-        let canonical = canonical.as_os_str().as_encoded_bytes();
-        let name = path.as_os_str().as_encoded_bytes();
+    for path in &libs {
+        let canonical = fs::canonicalize(path).ok()?;
+        let meta = fs::metadata(&canonical).ok()?;
         let modified = meta
             .modified()
             .ok()?
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?;
-        for field in [name, canonical] {
+        for field in [
+            path.as_os_str().as_encoded_bytes(),
+            canonical.as_os_str().as_encoded_bytes(),
+        ] {
             identity.extend_from_slice(&(field.len() as u64).to_le_bytes());
             identity.extend_from_slice(field);
         }
         identity.extend_from_slice(&meta.len().to_le_bytes());
-        identity.extend_from_slice(&file_inode(meta).to_le_bytes());
+        identity.extend_from_slice(&file_inode(&meta).to_le_bytes());
         identity.extend_from_slice(&modified.as_secs().to_le_bytes());
         identity.extend_from_slice(&modified.subsec_nanos().to_le_bytes());
     }
@@ -402,21 +435,24 @@ fn file_inode(_meta: &fs::Metadata) -> u64 {
     0
 }
 
-/// Directory of the `libhiprtc` mapped into this process, read from `/proc/self/maps`.
-#[cfg(target_os = "linux")]
-fn loaded_hiprtc_dir() -> Option<PathBuf> {
-    let maps = fs::read_to_string("/proc/self/maps").ok()?;
-    maps.lines()
-        .filter_map(|line| line.split_ascii_whitespace().nth(5))
-        .map(Path::new)
-        .find(|path| path_file_name_starts_with(path, COMPILER_LIBRARY_PREFIXES[0]))
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-}
+/// Source compiled once per process so hipRTC maps the compiler libraries it will use.
+const IDENTITY_PROBE_SOURCE: &str = "extern \"C\" __global__ void fwe_hiprtc_identity_probe() {}\n";
 
-#[cfg(not(target_os = "linux"))]
-fn loaded_hiprtc_dir() -> Option<PathBuf> {
-    None
+/// Compiler identity for this process, computed once: compiles an empty probe unit (which makes
+/// the HIP runtime load comgr) and then reads the mapped libraries from `/proc/self/maps`.
+fn process_compiler_identity(options: &HipOptions) -> Option<Vec<u8>> {
+    static IDENTITY: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    IDENTITY
+        .get_or_init(|| {
+            imp::compile_to_code(
+                "fwe_hiprtc_identity_probe.cu",
+                IDENTITY_PROBE_SOURCE,
+                options,
+            )
+            .ok()?;
+            compiler_identity_from_maps(&fs::read_to_string("/proc/self/maps").ok()?)
+        })
+        .clone()
 }
 
 fn compute_cache_key_hex(
@@ -522,15 +558,108 @@ fn resolve_cache_dir() -> Option<PathBuf> {
     )
 }
 
+/// Temp files older than this are leftovers of a crashed writer and are removed.
+const STALE_TMP_AGE: Duration = Duration::from_secs(3600);
+/// Total size of cached code objects kept; the least recently used are removed beyond it.
+const MAX_CACHE_DIR_BYTES: u64 = 512 * 1024 * 1024;
+
+/// `true` when `meta` belongs to the current user and no one else can write it.
+#[cfg(unix)]
+fn private_to_current_user(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    meta.uid() == euid && meta.mode() & 0o022 == 0
+}
+
+/// Creates the cache directory with mode `0700` when missing, then accepts it only if it is a
+/// directory owned by this user and not writable by group or others. Anyone who can write the
+/// cache can make this process load their GPU code, so a shared directory disables the cache.
+#[cfg(unix)]
+fn open_private_cache_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::DirBuilderExt as _;
+    if fs::metadata(dir).is_err() {
+        let _ = fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir);
+    }
+    fs::metadata(dir).is_ok_and(|meta| meta.is_dir() && private_to_current_user(&meta))
+}
+
+#[cfg(not(unix))]
+fn open_private_cache_dir(_dir: &Path) -> bool {
+    false
+}
+
+/// Removes stale `.tmp-*` files and trims cached code objects to `MAX_CACHE_DIR_BYTES`, oldest
+/// modification time first (cache hits refresh it). Runs once per process per directory.
+fn prune_cache_dir(cache_dir: &Path, now: SystemTime, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut objects: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(now);
+        if name.starts_with(".tmp-") {
+            if now.duration_since(modified).unwrap_or_default() > STALE_TMP_AGE {
+                let _ = fs::remove_file(entry.path());
+            }
+        } else if name.ends_with(".hsaco") {
+            objects.push((modified, meta.len(), entry.path()));
+        }
+    }
+    let mut total: u64 = objects.iter().map(|(_, len, _)| *len).sum();
+    objects.sort();
+    for (_, len, path) in objects {
+        if total <= max_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+/// Cache directory ready for use: private to this user and pruned once per process.
+fn usable_cache_dir(dir: PathBuf) -> Option<PathBuf> {
+    static PRUNED: OnceLock<std::sync::Mutex<Vec<PathBuf>>> = OnceLock::new();
+    if !open_private_cache_dir(&dir) {
+        return None;
+    }
+    let pruned = PRUNED.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut seen) = pruned.lock()
+        && !seen.contains(&dir)
+    {
+        prune_cache_dir(&dir, SystemTime::now(), MAX_CACHE_DIR_BYTES);
+        seen.push(dir.clone());
+    }
+    Some(dir)
+}
+
 fn read_cached_elf(cache_dir: &Path, key_hex: &str) -> Option<Vec<u8>> {
     let path = cache_dir.join(format!("{key_hex}.hsaco"));
     let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    #[cfg(unix)]
+    if !private_to_current_user(&meta) {
+        return None;
+    }
     let max_file_bytes = MAX_CACHED_ELF_BYTES + HIPRTC_CACHE_HEADER_BYTES as u64;
-    if file.metadata().ok()?.len() > max_file_bytes {
+    if !meta.is_file() || meta.len() > max_file_bytes {
         return None;
     }
     let mut raw = Vec::new();
-    file.take(max_file_bytes + 1).read_to_end(&mut raw).ok()?;
+    (&file)
+        .take(max_file_bytes + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
     if raw.len() as u64 > max_file_bytes {
         return None;
     }
@@ -547,14 +676,13 @@ fn read_cached_elf(cache_dir: &Path, key_hex: &str) -> Option<Vec<u8>> {
     if blake3::hash(payload).as_bytes() != stored_digest {
         return None;
     }
+    // Refresh the modification time so pruning removes least recently used entries first.
+    let _ = file.set_modified(SystemTime::now());
     Some(payload.to_vec())
 }
 
 fn write_cached_elf(cache_dir: &Path, key_hex: &str, bytes: &[u8]) {
     if !is_valid_elf_code_object(bytes) || bytes.len() as u64 > MAX_CACHED_ELF_BYTES {
-        return;
-    }
-    if fs::create_dir_all(cache_dir).is_err() {
         return;
     }
 
@@ -566,10 +694,11 @@ fn write_cached_elf(cache_dir: &Path, key_hex: &str, bytes: &[u8]) {
     let digest = blake3::hash(bytes);
 
     let write_ok = (|| -> std::io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&tmp_path)?;
         file.write_all(HIPRTC_CACHE_FILE_MAGIC)?;
         file.write_all(digest.as_bytes())?;
         file.write_all(bytes)?;
@@ -591,10 +720,17 @@ fn compile_source_to_code_object(
     unit_source: &str,
     prelude: &str,
     options: &HipOptions,
+    disk_cache: bool,
 ) -> Result<Vec<u8>, BackendError> {
-    let cache_slot = resolve_cache_dir().and_then(|dir| {
+    let cache_dir = if disk_cache {
+        resolve_cache_dir()
+    } else {
+        None
+    };
+    let cache_slot = cache_dir.and_then(|dir| {
+        let dir = usable_cache_dir(dir)?;
         let ver = imp::hiprtc_version().ok()?;
-        let identity = compiler_identity_from_dir(&loaded_hiprtc_dir()?)?;
+        let identity = process_compiler_identity(options)?;
         let options_append = std::env::var_os(HIPRTC_OPTIONS_APPEND_ENV);
         let key_hex = compute_cache_key_hex(
             ver,
@@ -1035,48 +1171,169 @@ mod tests {
         Ok(())
     }
 
+    fn fake_maps(libs: &[&Path]) -> String {
+        let mut maps = String::from(
+            "7f0000000000-7f0000001000 r-xp 00000000 00:00 0 [vdso]\n\
+             7f0000001000-7f0000002000 r--p 00000000 08:01 11 /usr/lib/libunrelated.so\n",
+        );
+        for lib in libs {
+            maps.push_str(&format!(
+                "7f0000002000-7f0000003000 r-xp 00000000 08:01 12 {}\n",
+                lib.display()
+            ));
+        }
+        maps
+    }
+
     #[test]
     fn compiler_identity_tracks_every_compiler_library() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        assert!(compiler_identity_from_dir(dir.path()).is_none());
-
-        fs::write(dir.path().join("libamd_comgr.so.3"), b"comgr")?;
-        fs::write(dir.path().join("libunrelated.so"), b"other")?;
-        assert!(
-            compiler_identity_from_dir(dir.path()).is_none(),
-            "a directory without libhiprtc must disable the cache"
-        );
-
-        fs::write(dir.path().join("libhiprtc.so.7"), b"hiprtc")?;
-        fs::write(dir.path().join("libhiprtc-builtins.so.7"), b"builtins")?;
-        let first = compiler_identity_from_dir(dir.path()).ok_or("identity")?;
-        assert_eq!(
-            compiler_identity_from_dir(dir.path()).as_deref(),
-            Some(&first[..])
-        );
-
-        fs::write(
-            dir.path().join("libunrelated.so"),
-            b"other library, rebuilt",
-        )?;
-        assert_eq!(
-            compiler_identity_from_dir(dir.path()).as_deref(),
-            Some(&first[..])
-        );
-
-        for lib in [
-            "libamd_comgr.so.3",
-            "libhiprtc-builtins.so.7",
-            "libhiprtc.so.7",
+        let hiprtc = dir.path().join("libhiprtc.so.7");
+        let builtins = dir.path().join("libhiprtc-builtins.so.7");
+        let comgr = dir.path().join("libamd_comgr.so.3");
+        let unrelated = dir.path().join("libunrelated.so");
+        for (path, body) in [
+            (&hiprtc, &b"hiprtc"[..]),
+            (&builtins, b"builtins"),
+            (&comgr, b"comgr"),
+            (&unrelated, b"other"),
         ] {
-            let before = compiler_identity_from_dir(dir.path()).ok_or("identity")?;
-            fs::write(dir.path().join(lib), b"upgraded library contents")?;
-            let after = compiler_identity_from_dir(dir.path()).ok_or("identity")?;
+            fs::write(path, body)?;
+        }
+
+        assert!(compiler_identity_from_maps("").is_none());
+        assert!(
+            compiler_identity_from_maps(&fake_maps(&[&comgr])).is_none(),
+            "comgr without hipRTC must disable the cache"
+        );
+        assert!(
+            compiler_identity_from_maps(&fake_maps(&[&hiprtc, &builtins])).is_none(),
+            "hipRTC before comgr is mapped must disable the cache"
+        );
+        let deleted = format!(
+            "{}7f0000004000-7f0000005000 r-xp 00000000 08:01 13 {} (deleted)\n",
+            fake_maps(&[&hiprtc, &builtins]),
+            comgr.display()
+        );
+        assert!(
+            compiler_identity_from_maps(&deleted).is_none(),
+            "a compiler library replaced on disk must disable the cache"
+        );
+
+        // comgr may be loaded from a different directory than hipRTC.
+        let other_dir = tempfile::tempdir()?;
+        let comgr_elsewhere = other_dir.path().join("libamd_comgr.so.2");
+        fs::write(&comgr_elsewhere, b"comgr")?;
+        let maps = fake_maps(&[&hiprtc, &builtins, &comgr, &unrelated]);
+        let first = compiler_identity_from_maps(&maps).ok_or("identity")?;
+        assert_eq!(
+            compiler_identity_from_maps(&maps).as_deref(),
+            Some(&first[..])
+        );
+        assert_ne!(
+            compiler_identity_from_maps(&fake_maps(&[&hiprtc, &builtins, &comgr_elsewhere])),
+            Some(first.clone()),
+            "the comgr actually mapped decides the identity"
+        );
+
+        fs::write(&unrelated, b"other library, rebuilt")?;
+        assert_eq!(
+            compiler_identity_from_maps(&maps).as_deref(),
+            Some(&first[..])
+        );
+
+        for lib in [&comgr, &builtins, &hiprtc] {
+            let before = compiler_identity_from_maps(&maps).ok_or("identity")?;
+            fs::write(lib, b"upgraded library contents")?;
+            let after = compiler_identity_from_maps(&maps).ok_or("identity")?;
             assert_ne!(
-                before, after,
-                "replacing {lib} must change the compiler identity"
+                before,
+                after,
+                "replacing {} must change the compiler identity",
+                lib.display()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn prune_removes_stale_temp_files_and_oldest_objects() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let now = SystemTime::now();
+        let set_age = |name: &str, age_secs: u64| -> std::io::Result<()> {
+            fs::File::options()
+                .write(true)
+                .open(dir.path().join(name))?
+                .set_modified(now - Duration::from_secs(age_secs))
+        };
+        for (name, len, age) in [
+            (".tmp-1-0-stale.hsaco", 10usize, 2 * 3600u64),
+            (".tmp-1-1-fresh.hsaco", 10, 60),
+            ("oldest.hsaco", 100, 300),
+            ("middle.hsaco", 100, 200),
+            ("newest.hsaco", 100, 100),
+            ("notes.txt", 1000, 400),
+        ] {
+            fs::write(dir.path().join(name), vec![0u8; len])?;
+            set_age(name, age)?;
+        }
+
+        prune_cache_dir(dir.path(), now, 250);
+
+        let mut left: Vec<String> = fs::read_dir(dir.path())?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                ".tmp-1-1-fresh.hsaco",
+                "middle.hsaco",
+                "newest.hsaco",
+                "notes.txt"
+            ]
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_dir_must_be_private_to_the_current_user() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir()?;
+        let created = root.path().join("a/b/hiprtc");
+        assert!(open_private_cache_dir(&created));
+        assert_eq!(fs::metadata(&created)?.permissions().mode() & 0o777, 0o700);
+
+        fs::set_permissions(&created, fs::Permissions::from_mode(0o777))?;
+        assert!(
+            !open_private_cache_dir(&created),
+            "a world-writable cache directory must disable the cache"
+        );
+
+        let file = root.path().join("file");
+        fs::write(&file, b"x")?;
+        assert!(!open_private_cache_dir(&file));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_entries_writable_by_others_are_ignored() -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir()?;
+        let mut valid_elf = vec![0u8; 128];
+        valid_elf[..4].copy_from_slice(b"\x7fELF");
+        write_cached_elf(dir.path(), "k", &valid_elf);
+        let path = dir.path().join("k.hsaco");
+        assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            read_cached_elf(dir.path(), "k").as_deref(),
+            Some(&valid_elf[..])
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
+        assert!(read_cached_elf(dir.path(), "k").is_none());
         Ok(())
     }
 
