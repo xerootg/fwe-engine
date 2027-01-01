@@ -1233,6 +1233,94 @@ impl RegTaint {
     }
 }
 
+/// Dense O(1)-read register/local-param taint vector paired with a sparse active-slot list so
+/// CFG label joins only store and merge slots with non-default provenance instead of allocating
+/// `O(num_labels * num_virtual_registers)` dense matrices on large unrolled PTX kernels.
+///
+/// Intentionally omits `DerefMut` so every mutation goes through [`Self::set`], [`Self::merge_at`],
+/// [`Self::reset_with_stack_ptrs`], or [`Self::load_from_label`] and cannot desynchronize
+/// `active_ids`.
+struct SparseRegState {
+    slots: Vec<RegTaint>,
+    active_ids: Vec<usize>,
+    is_active: Vec<bool>,
+}
+
+impl SparseRegState {
+    fn new(total_slots: usize) -> Self {
+        Self {
+            slots: vec![RegTaint::default(); total_slots],
+            active_ids: Vec::new(),
+            is_active: vec![false; total_slots],
+        }
+    }
+
+    fn clear(&mut self) {
+        for &id in &self.active_ids {
+            self.slots[id] = RegTaint::default();
+            self.is_active[id] = false;
+        }
+        self.active_ids.clear();
+    }
+
+    fn reset_with_stack_ptrs(&mut self) {
+        self.clear();
+        for id in 0..self.slots.len().min(4) {
+            self.slots[id].non_global_addr = true;
+            self.is_active[id] = true;
+            self.active_ids.push(id);
+        }
+    }
+
+    fn set(&mut self, id: usize, val: RegTaint) {
+        self.slots[id] = val;
+        if val != RegTaint::default() && !self.is_active[id] {
+            self.is_active[id] = true;
+            self.active_ids.push(id);
+        }
+    }
+
+    fn merge_at(&mut self, id: usize, val: RegTaint) {
+        if val != RegTaint::default() {
+            let _ = self.slots[id].merge(val);
+            if !self.is_active[id] {
+                self.is_active[id] = true;
+                self.active_ids.push(id);
+            }
+        }
+    }
+
+    fn merge_into_label(&self, label_map: &mut HashMap<usize, RegTaint>) -> bool {
+        let mut changed = false;
+        for &id in &self.active_ids {
+            let src = self.slots[id];
+            if src != RegTaint::default() {
+                changed |= label_map.entry(id).or_default().merge(src);
+            }
+        }
+        changed
+    }
+
+    fn load_from_label(&mut self, label_map: &HashMap<usize, RegTaint>) {
+        self.clear();
+        for (&id, &t) in label_map {
+            if t != RegTaint::default() {
+                self.slots[id] = t;
+                self.is_active[id] = true;
+                self.active_ids.push(id);
+            }
+        }
+    }
+}
+
+impl core::ops::Deref for SparseRegState {
+    type Target = [RegTaint];
+
+    fn deref(&self) -> &Self::Target {
+        &self.slots
+    }
+}
+
 fn is_stack_ptr_reg(name: &str) -> bool {
     matches!(name, "%SP" | "%SPL" | "%sp" | "%spl")
 }
@@ -1583,39 +1671,40 @@ fn analyze_entry_body(
     let num_local_params = local_param_ids.len();
     let total_slots = num_regs + num_local_params;
 
-    let assign_dst_regs = |regs: &mut [RegTaint], dst_op: &str, val: RegTaint, predicated: bool| {
-        let (primary_dst, pred_dst) = match dst_op.split_once('|') {
-            Some((a, b)) => (a, Some(b)),
-            None => (dst_op, None),
-        };
-        for dst_r in extract_registers(primary_dst) {
-            if is_stack_ptr_reg(dst_r) {
-                continue;
-            }
-            if let Some(&id) = reg_ids.get(dst_r) {
-                if predicated {
-                    let _ = regs[id].merge(val);
-                } else {
-                    regs[id] = val;
-                }
-            }
-        }
-        // In PTX `d|p` syntax (e.g. `shfl.sync %r3|%p1`, `setp %p1|%p2`, `ld.global %f1|%p1`),
-        // any register after `|` is a 1-bit boolean predicate and carries zero pointer/integer
-        // provenance.
-        if let Some(p_part) = pred_dst {
-            for pred_r in extract_registers(p_part) {
-                if is_stack_ptr_reg(pred_r) {
+    let assign_dst_regs =
+        |regs: &mut SparseRegState, dst_op: &str, val: RegTaint, predicated: bool| {
+            let (primary_dst, pred_dst) = match dst_op.split_once('|') {
+                Some((a, b)) => (a, Some(b)),
+                None => (dst_op, None),
+            };
+            for dst_r in extract_registers(primary_dst) {
+                if is_stack_ptr_reg(dst_r) {
                     continue;
                 }
-                if let Some(&id) = reg_ids.get(pred_r)
-                    && !predicated
-                {
-                    regs[id] = RegTaint::default();
+                if let Some(&id) = reg_ids.get(dst_r) {
+                    if predicated {
+                        regs.merge_at(id, val);
+                    } else {
+                        regs.set(id, val);
+                    }
                 }
             }
-        }
-    };
+            // In PTX `d|p` syntax (e.g. `shfl.sync %r3|%p1`, `setp %p1|%p2`, `ld.global %f1|%p1`),
+            // any register after `|` is a 1-bit boolean predicate and carries zero pointer/integer
+            // provenance.
+            if let Some(p_part) = pred_dst {
+                for pred_r in extract_registers(p_part) {
+                    if is_stack_ptr_reg(pred_r) {
+                        continue;
+                    }
+                    if let Some(&id) = reg_ids.get(pred_r)
+                        && !predicated
+                    {
+                        regs.set(id, RegTaint::default());
+                    }
+                }
+            }
+        };
 
     let mut param_loaded = vec![false; n];
     let mut param_is_ptr: Vec<bool> = params.iter().map(|p| p.has_explicit_ptr).collect();
@@ -1647,13 +1736,13 @@ fn analyze_entry_body(
             }
         }
 
-        let mut label_in: HashMap<usize, Vec<RegTaint>> = all_labeled_stmts
+        let mut label_in: HashMap<usize, HashMap<usize, RegTaint>> = all_labeled_stmts
             .iter()
-            .map(|&idx| (idx, vec![RegTaint::default(); total_slots]))
+            .map(|&idx| (idx, HashMap::new()))
             .collect();
         let mut label_reachable: HashMap<usize, bool> =
             all_labeled_stmts.iter().map(|&idx| (idx, false)).collect();
-        let mut regs = vec![RegTaint::default(); total_slots];
+        let mut regs = SparseRegState::new(total_slots);
         let mut local_shared_mem = RegTaint::default();
         let mut local_param_overflow_mem = RegTaint::default();
         // `(known_ptr_taint, base64_taint)` for 64-bit values written into global memory.
@@ -1721,10 +1810,7 @@ fn analyze_entry_body(
 
         for _ in 0..max_inner_iters {
             let mut changed = false;
-            regs.fill(RegTaint::default());
-            for sp_reg in regs.iter_mut().take(4) {
-                sp_reg.non_global_addr = true;
-            }
+            regs.reset_with_stack_ptrs();
             let mut reachable = true;
 
             for (sidx, stmt) in stmts.iter().enumerate() {
@@ -1736,15 +1822,13 @@ fn analyze_entry_body(
                             *rflag = true;
                             changed = true;
                         }
-                        if let Some(in_vec) = label_in.get_mut(&sidx) {
-                            for (dst, &src) in in_vec.iter_mut().zip(regs.iter()) {
-                                changed |= dst.merge(src);
-                            }
+                        if let Some(in_map) = label_in.get_mut(&sidx) {
+                            changed |= regs.merge_into_label(in_map);
                         }
                     }
                     reachable = label_reachable.get(&sidx).copied().unwrap_or(false);
-                    if reachable && let Some(in_vec) = label_in.get(&sidx) {
-                        regs.copy_from_slice(in_vec);
+                    if reachable && let Some(in_map) = label_in.get(&sidx) {
+                        regs.load_from_label(in_map);
                     }
                 }
                 if !reachable {
@@ -1755,7 +1839,7 @@ fn analyze_entry_body(
                 // reused NVRTC call-parameter symbols (`param0`, `retval0`, ...) for the new scope.
                 for &decl_sym in &stmt.local_param_decls {
                     if let Some(&lp_id) = local_param_ids.get(decl_sym) {
-                        regs[num_regs + lp_id] = RegTaint::default();
+                        regs.set(num_regs + lp_id, RegTaint::default());
                     }
                 }
 
@@ -1778,10 +1862,8 @@ fn analyze_entry_body(
                             *rflag = true;
                             changed = true;
                         }
-                        if let Some(in_vec) = label_in.get_mut(&t_idx) {
-                            for (dst, &src) in in_vec.iter_mut().zip(regs.iter()) {
-                                changed |= dst.merge(src);
-                            }
+                        if let Some(in_map) = label_in.get_mut(&t_idx) {
+                            changed |= regs.merge_into_label(in_map);
                         }
                     }
                     if !stmt.predicated {
@@ -1798,10 +1880,8 @@ fn analyze_entry_body(
                             *rflag = true;
                             changed = true;
                         }
-                        if let Some(in_vec) = label_in.get_mut(&t_idx) {
-                            for (dst, &src) in in_vec.iter_mut().zip(regs.iter()) {
-                                changed |= dst.merge(src);
-                            }
+                        if let Some(in_map) = label_in.get_mut(&t_idx) {
+                            changed |= regs.merge_into_label(in_map);
                         }
                     }
                     if !stmt.predicated {
@@ -1872,14 +1952,14 @@ fn analyze_entry_body(
                         let addr_t = eval_expr_taint(inner, &reg_ids, &regs);
                         for sym in extract_symbol_identifiers(inner) {
                             if let Some(&lp_id) = local_param_ids.get(sym) {
-                                let _ = regs[num_regs + lp_id].merge(val_t);
+                                regs.merge_at(num_regs + lp_id, val_t);
                             }
                         }
                         let mut lp_bits = addr_t.local_param_addr;
                         while lp_bits != 0 {
                             let bit = lp_bits.trailing_zeros() as usize;
                             if bit < num_local_params {
-                                let _ = regs[num_regs + bit].merge(val_t);
+                                regs.merge_at(num_regs + bit, val_t);
                             }
                             lp_bits &= lp_bits - 1;
                         }
@@ -2102,9 +2182,9 @@ fn analyze_entry_body(
                         for sym in extract_symbol_identifiers(rets) {
                             if let Some(&lp_id) = local_param_ids.get(sym) {
                                 if stmt.predicated {
-                                    let _ = regs[num_regs + lp_id].merge(ret_t);
+                                    regs.merge_at(num_regs + lp_id, ret_t);
                                 } else {
-                                    regs[num_regs + lp_id] = ret_t;
+                                    regs.set(num_regs + lp_id, ret_t);
                                 }
                             }
                         }
@@ -2205,7 +2285,7 @@ fn analyze_entry_body(
                             while lp_bits != 0 {
                                 let bit = lp_bits.trailing_zeros() as usize;
                                 if bit < num_local_params {
-                                    let _ = regs[num_regs + bit].merge(combined_val);
+                                    regs.merge_at(num_regs + bit, combined_val);
                                 }
                                 lp_bits &= lp_bits - 1;
                             }
@@ -3304,6 +3384,48 @@ mod tests {
 }
 ";
         assert!(parse_ptx_kernels(nanosleep_forge32_ptx).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_cfg_handles_thousands_of_labels_and_untainted_ssa_regs_without_blowup()
+    -> Result<(), BackendError> {
+        let mut ptx = String::from(
+            ".version 8.5\n.target sm_89\n.address_size 64\n\
+             .visible .entry big_unrolled(\n\
+             \t.param .u64 p_ro,\n\
+             \t.param .u64 p_rw,\n\
+             \t.param .u32 p_n\n\
+             )\n{\n\
+             \tld.param.u64 %rd1, [p_ro];\n\
+             \tld.param.u64 %rd2, [p_rw];\n\
+             \tld.param.u32 %r0, [p_n];\n",
+        );
+        for blk in 0..400usize {
+            let r_base = blk * 20 + 10;
+            ptx.push_str(&format!("$L_BB_{blk}:\n"));
+            for k in 0..20usize {
+                let r = r_base + k;
+                ptx.push_str(&format!("\tfma.rn.f32 %f{r}, %f1, %f2, %f3;\n"));
+            }
+            ptx.push_str(&format!("\tld.global.f32 %f1, [%rd1+{blk}];\n"));
+            if blk + 1 < 400 {
+                ptx.push_str(&format!("\t@%p1 bra $L_BB_{};\n", blk + 1));
+            }
+        }
+        ptx.push_str("\t@%p2 bra $L_BB_0;\n\tst.global.f32 [%rd2], %f1;\n\tret;\n}\n");
+        let parsed = parse_ptx_kernels(ptx.as_bytes())?;
+        assert_eq!(
+            parsed.get("big_unrolled").map(Vec::as_slice),
+            Some(
+                [
+                    CudaParamKind::Pointer { writable: false },
+                    CudaParamKind::Pointer { writable: true },
+                    CudaParamKind::Scalar,
+                ]
+                .as_slice()
+            )
+        );
         Ok(())
     }
 }

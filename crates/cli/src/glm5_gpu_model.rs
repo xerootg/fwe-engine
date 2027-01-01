@@ -19,17 +19,19 @@ use fwe_core::backend::{DeviceCapabilities, MemoryTopology};
 use fwe_core::backend::{DevicePtr, GpuDeviceBackend};
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use fwe_core::ggml_dot::DotMatrix;
+#[cfg(any(feature = "cuda", feature = "hip", test))]
+use fwe_core::glm5::Glm5Config;
 #[cfg(any(feature = "cuda", feature = "hip"))]
-use fwe_core::glm5::{Glm5Config, HC_STREAMS};
+use fwe_core::glm5::HC_STREAMS;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use fwe_core::ieee_lane32::IeeeDotWeight;
 #[cfg(any(feature = "cuda", feature = "hip", test))]
-use fwe_core::tensor::DeviceKind;
-#[cfg(any(feature = "cuda", feature = "hip"))]
-use fwe_core::tensor::MAX_DECODE_COLUMNS;
+use fwe_core::tensor::{DeviceKind, MAX_DECODE_COLUMNS};
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use fwe_formats::gguf::RegisteredGgufShards;
 use fwe_formats::gguf::ShardedGgufFile;
+#[cfg(any(feature = "cuda", feature = "hip", test))]
+use fwe_runtime::glm5_gpu::estimate_glm5_gpu_scratch_bytes;
 #[cfg(any(feature = "cuda", feature = "hip"))]
 use fwe_runtime::glm5_gpu::{
     Glm5GpuBankResolver, Glm5GpuDsaWeights, Glm5GpuExecutor, Glm5GpuFfnWeights, Glm5GpuKdaWeights,
@@ -318,6 +320,12 @@ impl<B: GpuDeviceBackend> Glm5GpuModel<B> {
         weight_arena_bytes: Option<PreconfiguredWeightPlacement>,
         policy: Glm5GpuPrefillPolicy,
     ) -> Result<Self, String> {
+        let device_cap = dev.capabilities().memory_bytes();
+        let effective_budget = if explicit_vram_budget > 0 {
+            explicit_vram_budget
+        } else {
+            (device_cap / 10).saturating_mul(8)
+        };
         let (mut pre_registered, weight_budget_bytes) = match weight_arena_bytes {
             Some(PreconfiguredWeightPlacement::ZeroCopyRegisteredShards { registered }) => {
                 (Some(registered), 0)
@@ -326,14 +334,20 @@ impl<B: GpuDeviceBackend> Glm5GpuModel<B> {
                 (None, arena_cap_bytes)
             }
             None => {
-                let device_cap = dev.capabilities().memory_bytes();
-                let effective_budget = if explicit_vram_budget > 0 {
-                    explicit_vram_budget
-                } else {
-                    (device_cap / 10).saturating_mul(8)
-                };
-                let state_and_scratch_reserve =
-                    estimate_arena_and_scratch_bytes(host.config(), max_seq_len, initial_slots);
+                let reserve_cols = max_seq_len.clamp(
+                    MAX_DECODE_COLUMNS,
+                    if effective_budget >= 32 * 1024 * 1024 * 1024 {
+                        2048
+                    } else {
+                        512
+                    },
+                );
+                let state_and_scratch_reserve = estimate_arena_and_scratch_bytes(
+                    host.config(),
+                    max_seq_len,
+                    initial_slots,
+                    reserve_cols,
+                );
                 (
                     None,
                     effective_budget.saturating_sub(state_and_scratch_reserve),
@@ -782,7 +796,18 @@ impl<B: GpuDeviceBackend> Glm5GpuModel<B> {
                 None
             };
 
-        let max_scratch_cols = max_seq_len.clamp(MAX_DECODE_COLUMNS, 512);
+        let registered_bank_bytes = registered_bank_ptr.map_or(0, |ptr| ptr.byte_len() as u64);
+        let weights_in_pool_bytes = match dev.capabilities().memory_topology() {
+            MemoryTopology::Discrete => vram_weight_bytes,
+            MemoryTopology::UnifiedFlat
+            | MemoryTopology::UnifiedWithCarveOut
+            | MemoryTopology::TwoTierNuma => vram_weight_bytes
+                .saturating_add(registered_weight_bytes)
+                .saturating_add(registered_bank_bytes),
+        };
+        let free_pool_bytes = effective_budget.saturating_sub(weights_in_pool_bytes);
+        let max_scratch_cols =
+            choose_max_scratch_cols(&config, max_seq_len, initial_slots, free_pool_bytes);
         let executor = match Glm5GpuExecutor::new(
             dev,
             config,
@@ -825,8 +850,8 @@ impl<B: GpuDeviceBackend> Glm5GpuModel<B> {
     }
 }
 
-#[cfg(any(feature = "cuda", feature = "hip"))]
-fn estimate_arena_and_scratch_bytes(
+#[cfg(any(feature = "cuda", feature = "hip", test))]
+fn estimate_state_arena_bytes(
     config: &Glm5Config,
     max_seq_len: usize,
     initial_slots: usize,
@@ -842,15 +867,52 @@ fn estimate_arena_and_scratch_bytes(
         + (4 * 2 * idx.head_dim())
         + ((max_seq_len / 4).max(1) * idx.head_dim())) as u64
         * 2;
-    let arena_bytes = slots.saturating_mul(
+    slots.saturating_mul(
         kda_layers
             .saturating_mul(kda_slot)
             .saturating_add(dsa_layers.saturating_mul(dsa_slot)),
-    );
-    // Proportional scratch headroom for up to 512 batched columns.
-    let scratch_reserve =
-        ((config.hidden() as u64) * 32_768).clamp(4 * 1024 * 1024, 192 * 1024 * 1024);
-    arena_bytes.saturating_add(scratch_reserve)
+    )
+}
+
+#[cfg(any(feature = "cuda", feature = "hip", test))]
+fn estimate_arena_and_scratch_bytes(
+    config: &Glm5Config,
+    max_seq_len: usize,
+    initial_slots: usize,
+    max_cols: usize,
+) -> u64 {
+    let arena_bytes = estimate_state_arena_bytes(config, max_seq_len, initial_slots);
+    let scratch_bytes =
+        estimate_glm5_gpu_scratch_bytes(config, max_seq_len, max_cols).unwrap_or(u64::MAX);
+    arena_bytes.saturating_add(scratch_bytes)
+}
+
+#[cfg(any(feature = "cuda", feature = "hip", test))]
+const SCRATCH_COL_CANDIDATES: [usize; 5] = [2048, 1024, 512, 256, 64];
+
+/// Picks the widest scratch batch size from `[2048, 1024, 512, 256, 64]` (clamped to
+/// `max_seq_len.max(MAX_DECODE_COLUMNS)`) whose combined state arena + exact aliased scratch fits
+/// within 50% of `free_pool_bytes`.
+#[cfg(any(feature = "cuda", feature = "hip", test))]
+fn choose_max_scratch_cols(
+    config: &Glm5Config,
+    max_seq_len: usize,
+    initial_slots: usize,
+    free_pool_bytes: u64,
+) -> usize {
+    let cap = max_seq_len.max(MAX_DECODE_COLUMNS);
+    let headroom_limit = free_pool_bytes / 2;
+    for &cand in &SCRATCH_COL_CANDIDATES {
+        let cols = cand.min(cap).max(MAX_DECODE_COLUMNS);
+        if estimate_arena_and_scratch_bytes(config, max_seq_len, initial_slots, cols)
+            <= headroom_limit
+        {
+            return cols;
+        }
+    }
+    SCRATCH_COL_CANDIDATES[SCRATCH_COL_CANDIDATES.len() - 1]
+        .min(cap)
+        .max(MAX_DECODE_COLUMNS)
 }
 
 #[cfg(any(feature = "cuda", feature = "hip"))]
@@ -1062,7 +1124,13 @@ pub(crate) fn init_hip_for_glm5(
 
     let mut placement = None;
     if hip.capabilities().memory_topology() == MemoryTopology::UnifiedWithCarveOut {
-        let reserve = estimate_arena_and_scratch_bytes(host.config(), max_seq_len, initial_slots);
+        let min_reserve_cols = max_seq_len.clamp(MAX_DECODE_COLUMNS, 64);
+        let reserve = estimate_arena_and_scratch_bytes(
+            host.config(),
+            max_seq_len,
+            initial_slots,
+            min_reserve_cols,
+        );
         let mapped_bytes = host.mapped_weight_bytes();
         let f32_bytes = host.f32_island_bytes() as u64;
         let avail = hip.memory_plan().budget_bytes().saturating_sub(reserve);
@@ -1710,6 +1778,39 @@ mod tests {
                 .ok_or("non-coherent host-bank registration must refuse active memory valve")?;
             assert!(err.contains("--expert-reserve-mib"), "{err}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn choose_max_scratch_cols_scales_from_2048_down_to_64_by_headroom()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let gguf = dir.path().join("tiny_glm5_scratch.gguf");
+        std::fs::write(&gguf, tiny_glm5_gguf()?)?;
+        let host = Glm5GgufModel::from_sharded_gguf(ShardedGgufFile::open(&gguf)?, 1)?;
+        let cfg = host.config();
+        let max_seq_len = 4096;
+        let slots = 4;
+
+        let need_2048 = estimate_arena_and_scratch_bytes(cfg, max_seq_len, slots, 2048);
+        let need_512 = estimate_arena_and_scratch_bytes(cfg, max_seq_len, slots, 512);
+        let need_256 = estimate_arena_and_scratch_bytes(cfg, max_seq_len, slots, 256);
+        assert!(need_2048 > need_512 && need_512 > need_256);
+
+        // Ample headroom picks 2048.
+        assert_eq!(
+            choose_max_scratch_cols(cfg, max_seq_len, slots, need_2048 * 2),
+            2048
+        );
+        // Clamped by `max_seq_len` when shorter than 2048.
+        assert_eq!(choose_max_scratch_cols(cfg, 160, slots, need_2048 * 2), 160);
+        // Headroom fitting 512 but not 1024 steps down cleanly to 512.
+        assert_eq!(
+            choose_max_scratch_cols(cfg, max_seq_len, slots, need_512 * 2),
+            512
+        );
+        // Tight headroom falls back to 64.
+        assert_eq!(choose_max_scratch_cols(cfg, max_seq_len, slots, 0), 64);
         Ok(())
     }
 

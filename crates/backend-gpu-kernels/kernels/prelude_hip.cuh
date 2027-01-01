@@ -13,6 +13,11 @@
 #define __align__(n) __attribute__((aligned(n)))
 #endif
 
+#if !defined(__CUDACC_RTC__) && !defined(__CUDACC__) && !defined(__HIP_DEVICE_COMPILE__) && \
+    !defined(__HIPCC__) && !defined(__HIPCC_RTC__) && !defined(__launch_bounds__)
+#define __launch_bounds__(...)
+#endif
+
 #if defined(__gfx950__) || defined(__gfx942__) || defined(__gfx90a__) || defined(__gfx908__)
 #define FWE_AMD_CDNA 1
 #endif
@@ -54,6 +59,100 @@ constexpr fwe_lane_mask_t FWE_FULL_MASK = 0xffffffffffffffffull;
 template <typename T>
 __device__ __forceinline__ T fwe_ldg(const T* p) {
     return *p;
+}
+
+__device__ __forceinline__ u16 fwe_load_u16_align2(const u8* p) {
+#if defined(__CUDACC_RTC__) || defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return fwe_ldg((const u16*)p);
+#else
+    return (u16)p[0] | ((u16)p[1] << 8);
+#endif
+}
+
+__device__ __forceinline__ u32 fwe_load_u32_align4(const u8* p) {
+#if defined(__CUDACC_RTC__) || defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return fwe_ldg((const u32*)p);
+#else
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+#endif
+}
+
+__device__ __forceinline__ u32 fwe_load_u32_align2(const u8* p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    typedef u32 fwe_u32_a2 __attribute__((aligned(2)));
+    return *(const fwe_u32_a2*)p;
+#elif defined(__CUDACC_RTC__) || defined(__CUDA_ARCH__)
+    return (u32)fwe_load_u16_align2(p) | ((u32)fwe_load_u16_align2(p + 2u) << 16);
+#else
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+#endif
+}
+
+__device__ __forceinline__ u64 fwe_load_u64_align2(const u8* p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    typedef u64 fwe_u64_a2 __attribute__((aligned(2)));
+    return *(const fwe_u64_a2*)p;
+#else
+    return (u64)fwe_load_u32_align2(p) | ((u64)fwe_load_u32_align2(p + 4u) << 32);
+#endif
+}
+
+// Branchless 6-op SWAR byte-wise sign negation: negates byte `k` of `g4` iff `(s4 >> k) & 1`.
+__device__ __forceinline__ int fwe_apply_signs4(u32 g4, u8 s4) {
+    const u32 t = ((u32)(s4 & 0x0fu) * 0x10204080u) & 0x80808080u;
+    const u32 sign_ones = t >> 7u;
+    const u32 sign_mask = (t - sign_ones) | t;
+    const u32 x = g4 ^ sign_mask;
+    return (int)(((x & 0x7f7f7f7fu) + sign_ones) ^ (x & 0x80808080u));
+}
+
+static __device__ __constant__ i8 FWE_KVALUES_IQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
+
+// Unpacks 4 packed nibble bytes (`q4`) into 4 low-nibble (`*out_lo`) and 4 high-nibble (`*out_hi`)
+// signed `i8` `KVALUES_IQ4NL` values.
+__device__ __forceinline__ void fwe_unpack_iq4nl_x8(u32 q4, int* out_lo, int* out_hi) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(FWE_AMD_RDNA3) || defined(FWE_AMD_RDNA3_5) || defined(FWE_AMD_RDNA4))
+    constexpr u32 LUT_LO0 = 0xbfad9881u;
+    constexpr u32 LUT_LO1 = 0xf6eaddcfu;
+    constexpr u32 LUT_HI0 = 0x26190d01u;
+    constexpr u32 LUT_HI1 = 0x71594535u;
+
+    const u32 n_lo = q4 & 0x0f0f0f0fu;
+    const u32 s_lo = n_lo & 0x07070707u;
+    const u32 lo_a = __builtin_amdgcn_perm(LUT_LO1, LUT_LO0, s_lo);
+    const u32 lo_b = __builtin_amdgcn_perm(LUT_HI1, LUT_HI0, s_lo);
+    *out_lo = (int)__builtin_amdgcn_perm(
+        lo_b, lo_a, 0x03020100u | ((n_lo & 0x08080808u) >> 1u)
+    );
+
+    const u32 n_hi = (q4 >> 4u) & 0x0f0f0f0fu;
+    const u32 s_hi = n_hi & 0x07070707u;
+    const u32 hi_a = __builtin_amdgcn_perm(LUT_LO1, LUT_LO0, s_hi);
+    const u32 hi_b = __builtin_amdgcn_perm(LUT_HI1, LUT_HI0, s_hi);
+    *out_hi = (int)__builtin_amdgcn_perm(
+        hi_b, hi_a, 0x03020100u | ((n_hi & 0x08080808u) >> 1u)
+    );
+#else
+    const u32 b0 = q4 & 0xffu;
+    const u32 b1 = (q4 >> 8u) & 0xffu;
+    const u32 b2 = (q4 >> 16u) & 0xffu;
+    const u32 b3 = (q4 >> 24u) & 0xffu;
+    *out_lo = (int)(
+        ((u32)(u8)FWE_KVALUES_IQ4NL[b0 & 0x0fu])
+        | (((u32)(u8)FWE_KVALUES_IQ4NL[b1 & 0x0fu]) << 8u)
+        | (((u32)(u8)FWE_KVALUES_IQ4NL[b2 & 0x0fu]) << 16u)
+        | (((u32)(u8)FWE_KVALUES_IQ4NL[b3 & 0x0fu]) << 24u)
+    );
+    *out_hi = (int)(
+        ((u32)(u8)FWE_KVALUES_IQ4NL[b0 >> 4u])
+        | (((u32)(u8)FWE_KVALUES_IQ4NL[b1 >> 4u]) << 8u)
+        | (((u32)(u8)FWE_KVALUES_IQ4NL[b2 >> 4u]) << 16u)
+        | (((u32)(u8)FWE_KVALUES_IQ4NL[b3 >> 4u]) << 24u)
+    );
+#endif
 }
 
 template <typename T>
@@ -430,10 +529,21 @@ __device__ __forceinline__ void fwe_mma_i32_16x16x32_s8(
     const u32 hw = lane / 16u;
     const int* ap = sm_a + idx16 * a_stride_i32;
     const int* bp = sm_b + idx16 * b_stride_i32;
-    const fwe_i32x2_t a0 = { ap[2u * hw + 0u], ap[2u * hw + 1u] };
-    const fwe_i32x2_t b0 = { bp[2u * hw + 0u], bp[2u * hw + 1u] };
-    const fwe_i32x2_t a1 = { ap[4u + 2u * hw + 0u], ap[4u + 2u * hw + 1u] };
-    const fwe_i32x2_t b1 = { bp[4u + 2u * hw + 0u], bp[4u + 2u * hw + 1u] };
+    fwe_i32x2_t a0, a1, b0, b1;
+    if ((a_stride_i32 & 3u) == 0u) {
+        a0 = *(const fwe_i32x2_t*)(ap + 2u * hw);
+        a1 = *(const fwe_i32x2_t*)(ap + 4u + 2u * hw);
+    } else {
+        a0 = fwe_i32x2_t{ ap[2u * hw + 0u], ap[2u * hw + 1u] };
+        a1 = fwe_i32x2_t{ ap[4u + 2u * hw + 0u], ap[4u + 2u * hw + 1u] };
+    }
+    if ((b_stride_i32 & 3u) == 0u) {
+        b0 = *(const fwe_i32x2_t*)(bp + 2u * hw);
+        b1 = *(const fwe_i32x2_t*)(bp + 4u + 2u * hw);
+    } else {
+        b0 = fwe_i32x2_t{ bp[2u * hw + 0u], bp[2u * hw + 1u] };
+        b1 = fwe_i32x2_t{ bp[4u + 2u * hw + 0u], bp[4u + 2u * hw + 1u] };
+    }
     fwe_i32x8_t d = {0, 0, 0, 0, 0, 0, 0, 0};
     d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, d, false);
     d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, d, false);
@@ -445,10 +555,21 @@ __device__ __forceinline__ void fwe_mma_i32_16x16x32_s8(
     const u32 idx16 = lane % 16u;
     const int* ap = sm_a + idx16 * a_stride_i32;
     const int* bp = sm_b + idx16 * b_stride_i32;
-    const fwe_i32x4_t a0 = { ap[0], ap[1], ap[2], ap[3] };
-    const fwe_i32x4_t b0 = { bp[0], bp[1], bp[2], bp[3] };
-    const fwe_i32x4_t a1 = { ap[4], ap[5], ap[6], ap[7] };
-    const fwe_i32x4_t b1 = { bp[4], bp[5], bp[6], bp[7] };
+    fwe_i32x4_t a0, a1, b0, b1;
+    if ((a_stride_i32 & 3u) == 0u) {
+        a0 = *(const fwe_i32x4_t*)(ap + 0);
+        a1 = *(const fwe_i32x4_t*)(ap + 4);
+    } else {
+        a0 = fwe_i32x4_t{ ap[0], ap[1], ap[2], ap[3] };
+        a1 = fwe_i32x4_t{ ap[4], ap[5], ap[6], ap[7] };
+    }
+    if ((b_stride_i32 & 3u) == 0u) {
+        b0 = *(const fwe_i32x4_t*)(bp + 0);
+        b1 = *(const fwe_i32x4_t*)(bp + 4);
+    } else {
+        b0 = fwe_i32x4_t{ bp[0], bp[1], bp[2], bp[3] };
+        b1 = fwe_i32x4_t{ bp[4], bp[5], bp[6], bp[7] };
+    }
     fwe_i32x8_t d = {0, 0, 0, 0, 0, 0, 0, 0};
     d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, d, false);
     d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a1, true, b1, d, false);
@@ -488,8 +609,17 @@ __device__ __forceinline__ void fwe_mma_i32_16x16x16_s8(
     const u32 hw = lane / 16u;
     const int* ap = sm_a + idx16 * a_stride_i32;
     const int* bp = sm_b + idx16 * b_stride_i32;
-    const fwe_i32x2_t a0 = { ap[2u * hw + 0u], ap[2u * hw + 1u] };
-    const fwe_i32x2_t b0 = { bp[2u * hw + 0u], bp[2u * hw + 1u] };
+    fwe_i32x2_t a0, b0;
+    if ((a_stride_i32 & 3u) == 0u) {
+        a0 = *(const fwe_i32x2_t*)(ap + 2u * hw);
+    } else {
+        a0 = fwe_i32x2_t{ ap[2u * hw + 0u], ap[2u * hw + 1u] };
+    }
+    if ((b_stride_i32 & 3u) == 0u) {
+        b0 = *(const fwe_i32x2_t*)(bp + 2u * hw);
+    } else {
+        b0 = fwe_i32x2_t{ bp[2u * hw + 0u], bp[2u * hw + 1u] };
+    }
     fwe_i32x8_t d = {0, 0, 0, 0, 0, 0, 0, 0};
     d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, d, false);
     #pragma unroll
@@ -500,8 +630,17 @@ __device__ __forceinline__ void fwe_mma_i32_16x16x16_s8(
     const u32 idx16 = lane % 16u;
     const int* ap = sm_a + idx16 * a_stride_i32;
     const int* bp = sm_b + idx16 * b_stride_i32;
-    const fwe_i32x4_t a0 = { ap[0], ap[1], ap[2], ap[3] };
-    const fwe_i32x4_t b0 = { bp[0], bp[1], bp[2], bp[3] };
+    fwe_i32x4_t a0, b0;
+    if ((a_stride_i32 & 3u) == 0u) {
+        a0 = *(const fwe_i32x4_t*)(ap + 0);
+    } else {
+        a0 = fwe_i32x4_t{ ap[0], ap[1], ap[2], ap[3] };
+    }
+    if ((b_stride_i32 & 3u) == 0u) {
+        b0 = *(const fwe_i32x4_t*)(bp + 0);
+    } else {
+        b0 = fwe_i32x4_t{ bp[0], bp[1], bp[2], bp[3] };
+    }
     fwe_i32x8_t d = {0, 0, 0, 0, 0, 0, 0, 0};
     d = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a0, true, b0, d, false);
     #pragma unroll

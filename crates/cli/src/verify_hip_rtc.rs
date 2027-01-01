@@ -47,10 +47,14 @@ fn parse_args(args: &[String]) -> Result<Vec<GfxArch>, Box<dyn std::error::Error
 fn expected_readonly_weight_param_indices(kernel_name: &str) -> &'static [usize] {
     if kernel_name.starts_with("fwe_glm_multi_gemv_") {
         &[0, 3, 6, 9, 12, 15]
-    } else if kernel_name.starts_with("fwe_glm_moe_gemv_gate_up_") {
+    } else if kernel_name.starts_with("fwe_glm_moe_gemv_gate_up_")
+        || kernel_name.starts_with("fwe_glm_moe_gate_up_swiglu_q8_1_")
+    {
         &[0, 1]
     } else if kernel_name.starts_with("fwe_glm_gemv_")
+        || kernel_name == "fwe_glm_gemm_f32_scaled_tiled"
         || kernel_name.starts_with("fwe_glm_moe_gemv_")
+        || kernel_name.starts_with("fwe_glm_moe_down_accum_")
         || kernel_name.starts_with("fwe_glm_head_gemv_")
         || kernel_name.starts_with("fwe_glm_int8_tile_")
         || kernel_name.starts_with("fwe_glm_head_int8_tile_")

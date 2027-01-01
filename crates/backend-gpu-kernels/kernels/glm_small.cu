@@ -888,12 +888,141 @@ extern "C" __global__ void fwe_glm_gemv_f32_scaled(
     const float* w_row = weights + row * (u64)in_dim;
     const float* x_col = x + col * (u64)in_dim;
     float acc = 0.0f;
+    #pragma unroll 4
     for (u32 i = lane; i < in_dim; i += FWE_WARP) {
         acc = fwe_fma_f32(fwe_ldg(w_row + i), fwe_ldg(x_col + i), acc);
     }
     const float sum = fwe_warp_reduce_sum_xor_f32(acc);
     if (lane == 0u) {
         out[col * (u64)out_dim + row] = fwe_ieee_mul_f32(sum, scale);
+    }
+}
+
+// ---------- Tiled Scaled F32 GEMM (`16 x 8` CTA tile, fast `cols == 1` path) ----------
+// Launch: block = (32, 4, 1), grid = (ceil_div(out_dim, 16), ceil_div(cols, 8), 1).
+
+extern "C" __global__ __launch_bounds__(128) void fwe_glm_gemm_f32_scaled_tiled(
+    const float* __restrict__ weights,
+    const float* __restrict__ x,
+    float* __restrict__ out,
+    u32 in_dim,
+    u32 out_dim,
+    u32 cols,
+    float scale
+) {
+    if (blockDim.x != FWE_WARP || blockDim.y != 4u || blockDim.z != 1u) return;
+    if (in_dim == 0u || out_dim == 0u || cols == 0u) return;
+
+    const u32 cta_row0 = blockIdx.x * 16u;
+    const u32 col0 = blockIdx.y * 8u;
+    if (cta_row0 >= out_dim || col0 >= cols) return;
+
+    const u32 lane = threadIdx.x;
+    const u32 warp = threadIdx.y;
+    const u32 row0 = cta_row0 + warp * 4u;
+    const u32 n_c = ((cols - col0) < 8u) ? (cols - col0) : 8u;
+
+    __shared__ float sm_x[8][128];
+
+    if (col0 == 0u && cols == 1u) {
+        if (row0 >= out_dim) return;
+        const u32 n_r = ((out_dim - row0) < 4u) ? (out_dim - row0) : 4u;
+        const float* w0 = weights + (u64)(row0 + 0u) * (u64)in_dim;
+        const float* w1 = (n_r > 1u) ? (weights + (u64)(row0 + 1u) * (u64)in_dim) : w0;
+        const float* w2 = (n_r > 2u) ? (weights + (u64)(row0 + 2u) * (u64)in_dim) : w0;
+        const float* w3 = (n_r > 3u) ? (weights + (u64)(row0 + 3u) * (u64)in_dim) : w0;
+
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll 4
+        for (u32 i = lane; i < in_dim; i += FWE_WARP) {
+            const float xv = fwe_ldg(x + i);
+            acc[0] = fwe_fma_f32(fwe_ldg(w0 + i), xv, acc[0]);
+            if (n_r > 1u) acc[1] = fwe_fma_f32(fwe_ldg(w1 + i), xv, acc[1]);
+            if (n_r > 2u) acc[2] = fwe_fma_f32(fwe_ldg(w2 + i), xv, acc[2]);
+            if (n_r > 3u) acc[3] = fwe_fma_f32(fwe_ldg(w3 + i), xv, acc[3]);
+        }
+
+        #pragma unroll
+        for (u32 r = 0u; r < 4u; ++r) {
+            if (r < n_r) {
+                const float sum = fwe_warp_reduce_sum_xor_f32(acc[r]);
+                if (lane == 0u) {
+                    out[(u64)(row0 + r)] = fwe_ieee_mul_f32(sum, scale);
+                }
+            }
+        }
+        return;
+    }
+
+    const u32 tid = warp * FWE_WARP + lane;
+    const bool warp_active = (row0 < out_dim);
+    const u32 n_r = warp_active ? (((out_dim - row0) < 4u) ? (out_dim - row0) : 4u) : 0u;
+
+    float acc[4][8];
+    #pragma unroll
+    for (u32 r = 0u; r < 4u; ++r) {
+        #pragma unroll
+        for (u32 c = 0u; c < 8u; ++c) {
+            acc[r][c] = 0.0f;
+        }
+    }
+
+    for (u32 base = 0u; base < in_dim; base += 128u) {
+        const u32 tile_k = ((in_dim - base) < 128u) ? (in_dim - base) : 128u;
+        if (tid < tile_k) {
+            for (u32 c = 0u; c < n_c; ++c) {
+                sm_x[c][tid] = fwe_ldg(x + (u64)(col0 + c) * (u64)in_dim + (u64)(base + tid));
+            }
+        }
+        __syncthreads();
+
+        if (warp_active) {
+            #pragma unroll 4
+            for (u32 off = lane; off < tile_k; off += FWE_WARP) {
+                const u64 k_idx = (u64)base + (u64)off;
+                const float w0 = fwe_ldg(weights + (u64)(row0 + 0u) * (u64)in_dim + k_idx);
+                const float w1 = (n_r > 1u)
+                    ? fwe_ldg(weights + (u64)(row0 + 1u) * (u64)in_dim + k_idx)
+                    : 0.0f;
+                const float w2 = (n_r > 2u)
+                    ? fwe_ldg(weights + (u64)(row0 + 2u) * (u64)in_dim + k_idx)
+                    : 0.0f;
+                const float w3 = (n_r > 3u)
+                    ? fwe_ldg(weights + (u64)(row0 + 3u) * (u64)in_dim + k_idx)
+                    : 0.0f;
+
+                #pragma unroll
+                for (u32 c = 0u; c < 8u; ++c) {
+                    if (c < n_c) {
+                        const float xv = sm_x[c][off];
+                        acc[0][c] = fwe_fma_f32(w0, xv, acc[0][c]);
+                        if (n_r > 1u) acc[1][c] = fwe_fma_f32(w1, xv, acc[1][c]);
+                        if (n_r > 2u) acc[2][c] = fwe_fma_f32(w2, xv, acc[2][c]);
+                        if (n_r > 3u) acc[3][c] = fwe_fma_f32(w3, xv, acc[3][c]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp_active) {
+        #pragma unroll
+        for (u32 r = 0u; r < 4u; ++r) {
+            if (r < n_r) {
+                const u64 row = (u64)(row0 + r);
+                #pragma unroll
+                for (u32 c = 0u; c < 8u; ++c) {
+                    if (c < n_c) {
+                        const float sum = fwe_warp_reduce_sum_xor_f32(acc[r][c]);
+                        if (lane == 0u) {
+                            out[(u64)(col0 + c) * (u64)out_dim + row] =
+                                fwe_ieee_mul_f32(sum, scale);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1081,4 +1210,179 @@ extern "C" __global__ void fwe_glm_swiglu_clamp_q8_1(
     const float u = (u_in < neg_limit) ? neg_limit : ((limit < u_in) ? limit : u_in);
     const float v = fwe_ieee_mul_f32(glm_silu_f32(g), u);
     glm_quantize_q8_1_warp(v, y_q8_1 + warp_idx * 36ull, lane);
+}
+
+// ---------- 1-Warp-Per-Row Barrier-Free Fused RMSNorm + Q8_1 (prefill `n_rows >= 64`) ----------
+// Launch: block = (32, 4, 1), grid = (ceil_div(n_rows, 4), 1, 1). `n` is a positive multiple of 32.
+
+extern "C" __global__ __launch_bounds__(128) void fwe_glm_rms_norm_q8_1_warp(
+    const float* __restrict__ x,
+    const float* __restrict__ weight,
+    float* __restrict__ normed_out,
+    u8* __restrict__ y_q8_1,
+    u32 n,
+    u32 n_rows,
+    float eps,
+    u32 has_weight,
+    u32 write_normed
+) {
+    const u64 row = (u64)blockIdx.x * (u64)blockDim.y + (u64)threadIdx.y;
+    const u32 lane = threadIdx.x;
+    if (row >= (u64)n_rows || n == 0u || lane >= FWE_WARP) return;
+
+    const float* x_row = x + row * (u64)n;
+    const float sum_sq = glm_sum_squares_row_f32(x_row, n, lane);
+    const float inv_n = fwe_ieee_rcp_f32((float)n);
+    const float mean = fwe_ieee_mul_f32(sum_sq, inv_n);
+    const float scale = fwe_ieee_rsqrt_f32(fwe_ieee_add_f32(mean, eps));
+
+    const u32 nb = n / 32u;
+    u8* y_row = y_q8_1 + row * (u64)nb * 36ull;
+    float* normed_row = (write_normed != 0u) ? (normed_out + row * (u64)n) : nullptr;
+    for (u32 blk = 0u; blk < nb; ++blk) {
+        const u32 i = blk * 32u + lane;
+        float v = fwe_ieee_mul_f32(fwe_ldg(x_row + i), scale);
+        if (has_weight != 0u) {
+            v = fwe_ieee_mul_f32(v, fwe_ldg(weight + i));
+        }
+        if (write_normed != 0u) {
+            normed_row[i] = v;
+        }
+        glm_quantize_q8_1_warp(v, y_row + (u64)blk * 36ull, lane);
+    }
+}
+
+// ---------- Fused mHC Combine + Next Sublayer Unweighted RMSNorm + Q8_1 ----------
+// Launch: block = (32, 8, 1), grid = (cols, 1, 1). `hidden` is a positive multiple of 32.
+
+extern "C" __global__ __launch_bounds__(256) void fwe_glm_hc_combine_rms_norm_q8_1(
+    const float* __restrict__ y,
+    const float* __restrict__ residual,
+    const float* __restrict__ post,
+    const float* __restrict__ comb,
+    float* __restrict__ streams_out,
+    u8* __restrict__ y_q8_1,
+    u32 hidden,
+    u32 cols,
+    float rms_eps
+) {
+    const u64 col = (u64)blockIdx.x;
+    const u32 lane = threadIdx.x;
+    const u32 warp = threadIdx.y;
+    if (col >= (u64)cols || hidden == 0u) return;
+
+    __shared__ float sm_tile[2048];
+    __shared__ float sm_scale;
+
+    const u32 tid = warp * FWE_WARP + lane;
+    const u32 stride = blockDim.y * FWE_WARP;
+    const u32 hc_dim = GLM_HC_STREAMS * hidden;
+    const u64 stream_col_base = col * (u64)hc_dim;
+    const float* y_col = y + col * (u64)hidden;
+    const float* res_col = residual + stream_col_base;
+    const float* post_col = post + col * (u64)GLM_HC_STREAMS;
+    const float* comb_col = comb + col * (u64)(GLM_HC_STREAMS * GLM_HC_STREAMS);
+    float* out_col = streams_out + stream_col_base;
+
+    float p[GLM_HC_STREAMS];
+    #pragma unroll
+    for (u32 d = 0u; d < GLM_HC_STREAMS; ++d) {
+        p[d] = fwe_ldg(post_col + d);
+    }
+    float cmat[GLM_HC_STREAMS * GLM_HC_STREAMS];
+    #pragma unroll
+    for (u32 idx = 0u; idx < GLM_HC_STREAMS * GLM_HC_STREAMS; ++idx) {
+        cmat[idx] = fwe_ldg(comb_col + idx);
+    }
+
+    // Step 1: 4-stream mHC combine into `streams_out`.
+    for (u32 elem = tid; elem < hidden; elem += stride) {
+        const float yi = fwe_ldg(y_col + elem);
+        float r[GLM_HC_STREAMS];
+        #pragma unroll
+        for (u32 s = 0u; s < GLM_HC_STREAMS; ++s) {
+            r[s] = fwe_ldg(res_col + (u64)s * (u64)hidden + (u64)elem);
+        }
+        #pragma unroll
+        for (u32 d = 0u; d < GLM_HC_STREAMS; ++d) {
+            float sum = fwe_ieee_mul_f32(yi, p[d]);
+            #pragma unroll
+            for (u32 s = 0u; s < GLM_HC_STREAMS; ++s) {
+                sum = fwe_fma_f32(r[s], cmat[s * GLM_HC_STREAMS + d], sum);
+            }
+            out_col[(u64)d * (u64)hidden + (u64)elem] = sum;
+        }
+    }
+    __syncthreads();
+
+    // Step 2: Unweighted RMSNorm + Q8_1 on `streams_out` (plain loads for intra-CTA coherence).
+    float acc = 0.0f;
+    for (u32 base = 0u; base < hc_dim; base += 2048u) {
+        const u32 tile_len = ((hc_dim - base) < 2048u) ? (hc_dim - base) : 2048u;
+        #pragma unroll 8
+        for (u32 off = tid; off < tile_len; off += stride) {
+            sm_tile[off] = out_col[base + off];
+        }
+        __syncthreads();
+        if (warp == 0u) {
+            #pragma unroll 8
+            for (u32 off = lane; off < tile_len; off += FWE_WARP) {
+                const float v = sm_tile[off];
+                acc = fwe_fma_f32(v, v, acc);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp == 0u) {
+        const float sum_sq = fwe_warp_reduce_sum_xor_f32(acc);
+        const float inv_n = fwe_ieee_rcp_f32((float)hc_dim);
+        const float mean = fwe_ieee_mul_f32(sum_sq, inv_n);
+        const float scale = fwe_ieee_rsqrt_f32(fwe_ieee_add_f32(mean, rms_eps));
+        if (lane == 0u) sm_scale = scale;
+    }
+    __syncthreads();
+
+    const float scale = sm_scale;
+    const u32 nb = hc_dim / 32u;
+    u8* y_row = y_q8_1 + col * (u64)nb * 36ull;
+    for (u32 blk = warp; blk < nb; blk += blockDim.y) {
+        const u32 i = blk * 32u + lane;
+        const float v = fwe_ieee_mul_f32(out_col[i], scale);
+        glm_quantize_q8_1_warp(v, y_row + (u64)blk * 36ull, lane);
+    }
+}
+
+// ---------- Fused Dual-Tensor Q8_1 Quantization (KDA `f_low` + `g_low`) ----------
+// Launch: block = (32, 4, 1), grid = (ceil_div(((dim0 + dim1) / 32) * k, 4), 1, 1).
+
+extern "C" __global__ __launch_bounds__(128) void fwe_glm_quantize_two_q8_1(
+    const float* __restrict__ x0,
+    u8* __restrict__ y0_q8_1,
+    u32 dim0,
+    const float* __restrict__ x1,
+    u8* __restrict__ y1_q8_1,
+    u32 dim1,
+    u32 k
+) {
+    const u32 nb0 = dim0 / 32u;
+    const u32 nb1 = dim1 / 32u;
+    const u64 tot0 = (u64)nb0 * (u64)k;
+    const u64 tot = tot0 + (u64)nb1 * (u64)k;
+    const u64 warp_idx = (u64)blockIdx.x * (u64)blockDim.y + (u64)threadIdx.y;
+    const u32 lane = threadIdx.x;
+    if (warp_idx >= tot || lane >= FWE_WARP) return;
+
+    if (warp_idx < tot0) {
+        const u64 col = warp_idx / (u64)nb0;
+        const u64 blk = warp_idx - col * (u64)nb0;
+        const float v = fwe_ldg(x0 + col * (u64)dim0 + blk * 32ull + (u64)lane);
+        glm_quantize_q8_1_warp(v, y0_q8_1 + warp_idx * 36ull, lane);
+    } else {
+        const u64 w1 = warp_idx - tot0;
+        const u64 col = w1 / (u64)nb1;
+        const u64 blk = w1 - col * (u64)nb1;
+        const float v = fwe_ldg(x1 + col * (u64)dim1 + blk * 32ull + (u64)lane);
+        glm_quantize_q8_1_warp(v, y1_q8_1 + w1 * 36ull, lane);
+    }
 }
