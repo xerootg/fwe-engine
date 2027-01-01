@@ -1702,8 +1702,9 @@ where
 }
 
 /// Verifies `GLM_KDA_UNIT` (`fwe_glm_kda_step_batch` across `k = 4` shuffled slots
-/// `[2, 0, 3, 1]` with `head_dim = 128`, solo `k = 1` batch invariance, and
-/// `fwe_glm_kda_prefill_seq` across `T = 5` tokens) bit-for-bit against [`fwe_core::ieee_kda`].
+/// `[2, 0, 3, 1]` with `head_dim = 128`, solo `k = 1` batch invariance, the fused Q8_1 step, and
+/// the 3-stage single-slot prefill across `T = 5` tokens) bit-for-bit against
+/// [`fwe_core::ieee_kda`].
 #[allow(clippy::too_many_lines)]
 pub fn verify_glm_kda_device_kernels<B, C>(
     backend: &mut B,
@@ -1728,12 +1729,6 @@ where
         .map_err(|e| e.to_string())?;
     let f_step_q8_1 = backend
         .function(module, c"fwe_glm_kda_step_batch_q8_1")
-        .map_err(|e| e.to_string())?;
-    let f_prefill = backend
-        .function(module, c"fwe_glm_kda_prefill_seq")
-        .map_err(|e| e.to_string())?;
-    let f_prefill_q8_1 = backend
-        .function(module, c"fwe_glm_kda_prefill_seq_q8_1")
         .map_err(|e| e.to_string())?;
     let f_prefill_prep = backend
         .function(module, c"fwe_glm_kda_prefill_prep")
@@ -1984,90 +1979,7 @@ where
             &got_state[3 * s_len..4 * s_len],
         )?;
 
-        // Part C: `fwe_glm_kda_prefill_seq` with `T = 5` tokens on `slot_id = 1`.
-        let (b_pre_conv, p_pre_conv) = alloc_zeroed(backend, host_kind, &mut pool, conv_total * 4)?;
-        let (b_pre_state, p_pre_state) =
-            alloc_zeroed(backend, host_kind, &mut pool, state_total * 4)?;
-        let (_, p_pq) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.0)?;
-        let (_, p_pk) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.1)?;
-        let (_, p_pv) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.2)?;
-        let (_, p_pf) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.3)?;
-        let (_, p_pb) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.4)?;
-        let (_, p_pg) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.5)?;
-        let (b_pout, p_pout) =
-            alloc_zeroed(backend, host_kind, &mut pool, prefill_tokens * inner * 4)?;
-
-        let prefill_grid = [heads as u32, 1, 1];
-        let prefill_blk = [32, 8, 1];
-        backend
-            .launch(
-                f_prefill,
-                prefill_grid,
-                prefill_blk,
-                0,
-                &[
-                    KernelArg::DevPtr(p_pre_conv),
-                    KernelArg::DevPtr(p_pre_state),
-                    KernelArg::U32(1),
-                    KernelArg::DevPtr(p_pq),
-                    KernelArg::DevPtr(p_pk),
-                    KernelArg::DevPtr(p_pv),
-                    KernelArg::DevPtr(p_pf),
-                    KernelArg::DevPtr(p_pb),
-                    KernelArg::DevPtr(p_pg),
-                    KernelArg::DevPtr(p_q_cw),
-                    KernelArg::DevPtr(p_k_cw),
-                    KernelArg::DevPtr(p_v_cw),
-                    KernelArg::DevPtr(p_dt),
-                    KernelArg::DevPtr(p_a),
-                    KernelArg::DevPtr(p_nw),
-                    KernelArg::DevPtr(p_pout),
-                    KernelArg::U32(heads as u32),
-                    KernelArg::U32(head_dim as u32),
-                    KernelArg::U32(prefill_tokens as u32),
-                    KernelArg::F32(gate_bound),
-                    KernelArg::F32(rms_eps),
-                ],
-                StreamHandle::DEFAULT,
-            )
-            .map_err(|e| e.to_string())?;
-        backend
-            .synchronize(StreamHandle::DEFAULT)
-            .map_err(|e| e.to_string())?;
-
-        let mut ref_pre_arena =
-            IeeeKdaArena::new_boxed(spec, num_slots).map_err(|e| e.to_string())?;
-        let mut ref_pre_out = vec![0.0_f32; prefill_tokens * inner];
-        let pre_inputs = IeeeKdaProjectedInputs {
-            q_proj: &prefill_in.0,
-            k_proj: &prefill_in.1,
-            v_proj: &prefill_in.2,
-            f_proj: &prefill_in.3,
-            beta_proj: &prefill_in.4,
-            out_gate_proj: &prefill_in.5,
-        };
-        ref_pre_arena
-            .prefill_projected_slot(1, &params, &pre_inputs, prefill_tokens, &mut ref_pre_out)
-            .map_err(|e| e.to_string())?;
-
-        assert_f32_bits_eq(
-            "kda_prefill_seq_out",
-            &read_f32(backend, b_pout, ref_pre_out.len())?,
-            &ref_pre_out,
-        )?;
-        assert_f32_bits_eq(
-            "kda_prefill_seq_conv",
-            &read_f32(backend, b_pre_conv, conv_total)?,
-            ref_pre_arena.conv_arena(),
-        )?;
-        assert_f32_bits_eq(
-            "kda_prefill_seq_state",
-            &read_f32(backend, b_pre_state, state_total)?,
-            ref_pre_arena.state_arena(),
-        )?;
-
-        // Part D: Fused Q8_1 KDA kernels (`fwe_glm_kda_step_batch_q8_1` &
-        // `fwe_glm_kda_prefill_seq_q8_1`).
+        // Part C: Fused Q8_1 decode step (`fwe_glm_kda_step_batch_q8_1`).
         let y_inner_row_bytes = q8_1_row_bytes(inner).map_err(|e| e.to_string())?;
         let (b_sq8_conv, p_sq8_conv) = alloc_zeroed(backend, host_kind, &mut pool, conv_total * 4)?;
         let (b_sq8_state, p_sq8_state) =
@@ -2163,85 +2075,23 @@ where
             ref_sq8_arena.state_arena(),
         )?;
 
-        let (b_pq8_conv, p_pq8_conv) = alloc_zeroed(backend, host_kind, &mut pool, conv_total * 4)?;
-        let (b_pq8_state, p_pq8_state) =
-            alloc_zeroed(backend, host_kind, &mut pool, state_total * 4)?;
-        let (b_pq8_out, p_pq8_out) =
-            alloc_zeroed(backend, host_kind, &mut pool, prefill_tokens * inner * 4)?;
-        let (b_pq8_y, p_pq8_y) = alloc_zeroed(
-            backend,
-            host_kind,
-            &mut pool,
-            prefill_tokens * y_inner_row_bytes,
-        )?;
-        backend
-            .launch(
-                f_prefill_q8_1,
-                prefill_grid,
-                prefill_blk,
-                0,
-                &[
-                    KernelArg::DevPtr(p_pq8_conv),
-                    KernelArg::DevPtr(p_pq8_state),
-                    KernelArg::U32(1),
-                    KernelArg::DevPtr(p_pq),
-                    KernelArg::DevPtr(p_pk),
-                    KernelArg::DevPtr(p_pv),
-                    KernelArg::DevPtr(p_pf),
-                    KernelArg::DevPtr(p_pb),
-                    KernelArg::DevPtr(p_pg),
-                    KernelArg::DevPtr(p_q_cw),
-                    KernelArg::DevPtr(p_k_cw),
-                    KernelArg::DevPtr(p_v_cw),
-                    KernelArg::DevPtr(p_dt),
-                    KernelArg::DevPtr(p_a),
-                    KernelArg::DevPtr(p_nw),
-                    KernelArg::DevPtr(p_pq8_out),
-                    KernelArg::DevPtr(p_pq8_y),
-                    KernelArg::U32(heads as u32),
-                    KernelArg::U32(head_dim as u32),
-                    KernelArg::U32(prefill_tokens as u32),
-                    KernelArg::F32(gate_bound),
-                    KernelArg::F32(rms_eps),
-                ],
-                StreamHandle::DEFAULT,
-            )
-            .map_err(|e| e.to_string())?;
-        backend
-            .synchronize(StreamHandle::DEFAULT)
-            .map_err(|e| e.to_string())?;
-        let mut ref_pq8_y = vec![0u8; prefill_tokens * y_inner_row_bytes];
-        for t in 0..prefill_tokens {
-            quantize_q8_1_row(
-                &ref_pre_out[t * inner..(t + 1) * inner],
-                &mut ref_pq8_y[t * y_inner_row_bytes..(t + 1) * y_inner_row_bytes],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        assert_f32_bits_eq(
-            "kda_prefill_seq_q8_1_out",
-            &read_f32(backend, b_pq8_out, ref_pre_out.len())?,
-            &ref_pre_out,
-        )?;
-        assert_u8_eq(
-            "kda_prefill_seq_q8_1_y",
-            &read_u8(backend, b_pq8_y, ref_pq8_y.len())?,
-            &ref_pq8_y,
-        )?;
-        assert_f32_bits_eq(
-            "kda_prefill_seq_q8_1_conv",
-            &read_f32(backend, b_pq8_conv, conv_total)?,
-            ref_pre_arena.conv_arena(),
-        )?;
-        assert_f32_bits_eq(
-            "kda_prefill_seq_q8_1_state",
-            &read_f32(backend, b_pq8_state, state_total)?,
-            ref_pre_arena.state_arena(),
-        )?;
-
-        // Part E: 3-stage parallel KDA prefill (`fwe_glm_kda_prefill_prep` ->
+        // Part D: 3-stage single-slot KDA prefill (`fwe_glm_kda_prefill_prep` ->
         // `fwe_glm_kda_prefill_recurrence` -> `fwe_glm_kda_prefill_out_q8_1`, `T = 5` tokens,
         // non-zero initial `conv_arena` & `state_arena`, both `write_q8_1 = 1` and `0`).
+        let (_, p_pq) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.0)?;
+        let (_, p_pk) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.1)?;
+        let (_, p_pv) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.2)?;
+        let (_, p_pf) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.3)?;
+        let (_, p_pb) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.4)?;
+        let (_, p_pg) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.5)?;
+        let pre_inputs = IeeeKdaProjectedInputs {
+            q_proj: &prefill_in.0,
+            k_proj: &prefill_in.1,
+            v_proj: &prefill_in.2,
+            f_proj: &prefill_in.3,
+            beta_proj: &prefill_in.4,
+            out_gate_proj: &prefill_in.5,
+        };
         let init_conv: Vec<f32> = (0..conv_total).map(|_| next_f32(&mut rng, 1.1)).collect();
         let init_state: Vec<f32> = (0..state_total).map(|_| next_f32(&mut rng, 0.7)).collect();
         let mut ref_p3_arena =
@@ -2492,9 +2342,6 @@ where
         .map_err(|e| e.to_string())?;
     let f_attend = backend
         .function(module, c"fwe_glm_mla_attend")
-        .map_err(|e| e.to_string())?;
-    let f_attend_cta_q8_1 = backend
-        .function(module, c"fwe_glm_mla_attend_cta_q8_1")
         .map_err(|e| e.to_string())?;
     let f_dsa_norms = backend
         .function(module, c"fwe_glm_dsa_norms_q8_1")
@@ -3178,7 +3025,6 @@ where
         //    - `fwe_glm_indexer_cache_push_and_fold_seq` (slot 2's 35 tokens split across
         //      `start_pos = 0, n = 19` + `start_pos = 19, n = 16` to test mid-pool start_pos)
         //    - `fwe_glm_indexer_score_pools_x4`
-        //    - `fwe_glm_mla_attend_cta_q8_1` (`write_q8_1 = 1` and `write_q8_1 = 0`)
         let slot2_prefix_off = (slot_lens[0] - 1) + (slot_lens[1] - 1);
         let slot2_len = slot_lens[2]; // 35
         let mut slot2_keys = Vec::with_capacity(slot2_len * idx_dim);
@@ -3280,76 +3126,6 @@ where
             .map_err(|e| e.to_string())?;
 
         let y_lat_row_bytes = q8_1_row_bytes(latent).map_err(|e| e.to_string())?;
-        let (b_cta_out, p_cta_out) = alloc_zeroed(
-            backend,
-            host_kind,
-            &mut pool,
-            n_slots * mla_heads * latent * 4,
-        )?;
-        let (b_cta_y, p_cta_y) = alloc_zeroed(
-            backend,
-            host_kind,
-            &mut pool,
-            n_slots * mla_heads * y_lat_row_bytes,
-        )?;
-        let (b_cta_out_noq, p_cta_out_noq) = alloc_zeroed(
-            backend,
-            host_kind,
-            &mut pool,
-            n_slots * mla_heads * latent * 4,
-        )?;
-        backend
-            .launch(
-                f_attend_cta_q8_1,
-                [(mla_heads as u32).div_ceil(8), n_slots as u32, 1],
-                [32, 8, 1],
-                0,
-                &[
-                    KernelArg::DevPtr(p_mla_q),
-                    KernelArg::DevPtr(p_latent_cache),
-                    KernelArg::DevPtr(p_final_slots),
-                    KernelArg::DevPtr(p_final_pos),
-                    KernelArg::DevPtr(p_sel_toks),
-                    KernelArg::DevPtr(p_sel_cnt),
-                    KernelArg::DevPtr(p_cta_out),
-                    KernelArg::DevPtr(p_cta_y),
-                    KernelArg::U32(mla_heads as u32),
-                    KernelArg::U32(latent as u32),
-                    KernelArg::U32(slot_max_tokens as u32),
-                    KernelArg::U32(max_sel_stride as u32),
-                    KernelArg::F32(kq_scale),
-                    KernelArg::U32(n_slots as u32),
-                    KernelArg::U32(1),
-                ],
-                StreamHandle::DEFAULT,
-            )
-            .map_err(|e| e.to_string())?;
-        backend
-            .launch(
-                f_attend_cta_q8_1,
-                [(mla_heads as u32).div_ceil(8), n_slots as u32, 1],
-                [32, 8, 1],
-                0,
-                &[
-                    KernelArg::DevPtr(p_mla_q),
-                    KernelArg::DevPtr(p_latent_cache),
-                    KernelArg::DevPtr(p_final_slots),
-                    KernelArg::DevPtr(p_final_pos),
-                    KernelArg::DevPtr(p_sel_toks),
-                    KernelArg::DevPtr(p_sel_cnt),
-                    KernelArg::DevPtr(p_cta_out_noq),
-                    KernelArg::DevPtr(p_cta_y),
-                    KernelArg::U32(mla_heads as u32),
-                    KernelArg::U32(latent as u32),
-                    KernelArg::U32(slot_max_tokens as u32),
-                    KernelArg::U32(max_sel_stride as u32),
-                    KernelArg::F32(kq_scale),
-                    KernelArg::U32(n_slots as u32),
-                    KernelArg::U32(0),
-                ],
-                StreamHandle::DEFAULT,
-            )
-            .map_err(|e| e.to_string())?;
         backend
             .synchronize(StreamHandle::DEFAULT)
             .map_err(|e| e.to_string())?;
@@ -3380,31 +3156,16 @@ where
             )?;
         }
 
-        let mut ref_cta_y = vec![0u8; n_slots * mla_heads * y_lat_row_bytes];
+        let mut ref_mla_y = vec![0u8; n_slots * mla_heads * y_lat_row_bytes];
         for r in 0..(n_slots * mla_heads) {
             quantize_q8_1_row(
                 &ref_mla_out[r * latent..(r + 1) * latent],
-                &mut ref_cta_y[r * y_lat_row_bytes..(r + 1) * y_lat_row_bytes],
+                &mut ref_mla_y[r * y_lat_row_bytes..(r + 1) * y_lat_row_bytes],
             )
             .map_err(|e| e.to_string())?;
         }
-        assert_f32_bits_eq(
-            "mla_attend_cta_q8_1_out",
-            &read_f32(backend, b_cta_out, ref_mla_out.len())?,
-            &ref_mla_out,
-        )?;
-        assert_u8_eq(
-            "mla_attend_cta_q8_1_y",
-            &read_u8(backend, b_cta_y, ref_cta_y.len())?,
-            &ref_cta_y,
-        )?;
-        assert_f32_bits_eq(
-            "mla_attend_cta_q8_1_noq_out",
-            &read_f32(backend, b_cta_out_noq, ref_mla_out.len())?,
-            &ref_mla_out,
-        )?;
 
-        // 6. Verify 2-stage parallel MLA attention (`fwe_glm_mla_scores_f32` ->
+        // 6. Verify 2-stage MLA attention (`fwe_glm_mla_scores_f32` ->
         //    `fwe_glm_mla_combine_q8_1` with `write_q8_1 = 1` and `write_q8_1 = 0`).
         let max_sel_active = final_positions_u32
             .iter()
@@ -3532,8 +3293,8 @@ where
         )?;
         assert_u8_eq(
             "mla_2stage_y_q1",
-            &read_u8(backend, b_mla2_y_q1, ref_cta_y.len())?,
-            &ref_cta_y,
+            &read_u8(backend, b_mla2_y_q1, ref_mla_y.len())?,
+            &ref_mla_y,
         )?;
         assert_f32_bits_eq(
             "mla_2stage_out_q0",

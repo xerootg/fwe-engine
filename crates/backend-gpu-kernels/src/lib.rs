@@ -278,7 +278,7 @@ pub fn verify_device_probe_readback(
 }
 
 /// Every `extern "C" __global__` entry point exported across [`SHARED_KERNEL_UNITS`].
-pub const SHARED_ENTRY_POINTS: [&CStr; 189] = [
+pub const SHARED_ENTRY_POINTS: [&CStr; 186] = [
     c"fwe_gemv_f32_k_col",
     c"fwe_gemv_q8_0_k_col",
     c"fwe_gemv_iq4_nl_k_col",
@@ -366,9 +366,7 @@ pub const SHARED_ENTRY_POINTS: [&CStr; 189] = [
     c"fwe_glm_hc_combine_rms_norm_q8_1",
     c"fwe_glm_quantize_two_q8_1",
     c"fwe_glm_kda_step_batch",
-    c"fwe_glm_kda_prefill_seq",
     c"fwe_glm_kda_step_batch_q8_1",
-    c"fwe_glm_kda_prefill_seq_q8_1",
     c"fwe_glm_kda_prefill_prep",
     c"fwe_glm_kda_prefill_recurrence",
     c"fwe_glm_kda_prefill_out_q8_1",
@@ -382,7 +380,6 @@ pub const SHARED_ENTRY_POINTS: [&CStr; 189] = [
     c"fwe_glm_indexer_topk_select",
     c"fwe_glm_indexer_topk_select_accum",
     c"fwe_glm_mla_attend",
-    c"fwe_glm_mla_attend_cta_q8_1",
     c"fwe_glm_dsa_norms_q8_1",
     c"fwe_glm_mla_scores_f32",
     c"fwe_glm_mla_combine_q8_1",
@@ -3284,7 +3281,7 @@ static void run_lane_fiber() {
                 __syncthreads();
             }
         }
-    } else if (ctx.mode == 3u) {
+    } else {
         const u32 prep_grid_x = (ctx.k_or_tokens * ctx.heads + 3u) / 4u;
         for (u32 bx = 0u; bx < prep_grid_x; ++bx) {
             if (tid == 0u) g_blockIdx = {bx, 0u, 0u};
@@ -3373,36 +3370,6 @@ static void run_lane_fiber() {
             );
             __syncthreads();
         }
-    } else {
-        const u32 grid_x = ctx.heads;
-        for (u32 bx = 0u; bx < grid_x; ++bx) {
-            if (tid == 0u) g_blockIdx = {bx, 0u, 0u};
-            __syncthreads();
-            fwe_glm_kda_prefill_seq(
-                ctx.conv_arena->data(),
-                ctx.state_arena->data(),
-                ctx.slot_id_prefill,
-                ctx.q_proj->data(),
-                ctx.k_proj->data(),
-                ctx.v_proj->data(),
-                ctx.f_proj->data(),
-                ctx.beta_proj->data(),
-                ctx.out_gate_proj->data(),
-                ctx.q_conv_w->data(),
-                ctx.k_conv_w->data(),
-                ctx.v_conv_w->data(),
-                ctx.dt_bias->data(),
-                ctx.ssm_a->data(),
-                ctx.norm_w->data(),
-                ctx.gated_out->data(),
-                ctx.heads,
-                ctx.head_dim,
-                ctx.k_or_tokens,
-                ctx.gate_bound,
-                ctx.rms_eps
-            );
-            __syncthreads();
-        }
     }
     if (tid + 1u < total) {
         g_tid = tid + 1u;
@@ -3428,6 +3395,7 @@ int main(int argc, char** argv) {
     const u32 slot_id_prefill = hdr[6];
     const float gate_bound = fwe_uint_as_float(hdr[7]);
     const float rms_eps = fwe_uint_as_float(hdr[8]);
+    if (mode > 1u) { fclose(fin); return 9; }
 
     const size_t inner = (size_t)heads * (size_t)head_dim;
     const size_t conv_slot = 3u * inner * 3u;
@@ -3455,14 +3423,14 @@ int main(int argc, char** argv) {
     std::vector<float> beta_proj(total_rows * (size_t)heads);
     std::vector<float> out_gate_proj(total_rows * inner);
     std::vector<float> gated_out(total_rows * inner, 0.0f);
-    std::vector<float> gated_out_noq(mode == 3u ? total_rows * inner : 0u, 0.0f);
-    std::vector<float> q_prep(mode == 3u ? total_rows * inner : 0u, 0.0f);
-    std::vector<float> k_prep(mode == 3u ? total_rows * inner : 0u, 0.0f);
-    std::vector<float> v_prep(mode == 3u ? total_rows * inner : 0u, 0.0f);
-    std::vector<float> decay_prep(mode == 3u ? total_rows * inner : 0u, 0.0f);
-    std::vector<float> beta_prep(mode == 3u ? total_rows * (size_t)heads : 0u, 0.0f);
-    std::vector<float> o_scratch(mode == 3u ? total_rows * inner : 0u, 0.0f);
-    const size_t y_q8_bytes = (mode == 3u && (head_dim & 31u) == 0u)
+    std::vector<float> gated_out_noq(mode == 1u ? total_rows * inner : 0u, 0.0f);
+    std::vector<float> q_prep(mode == 1u ? total_rows * inner : 0u, 0.0f);
+    std::vector<float> k_prep(mode == 1u ? total_rows * inner : 0u, 0.0f);
+    std::vector<float> v_prep(mode == 1u ? total_rows * inner : 0u, 0.0f);
+    std::vector<float> decay_prep(mode == 1u ? total_rows * inner : 0u, 0.0f);
+    std::vector<float> beta_prep(mode == 1u ? total_rows * (size_t)heads : 0u, 0.0f);
+    std::vector<float> o_scratch(mode == 1u ? total_rows * inner : 0u, 0.0f);
+    const size_t y_q8_bytes = (mode == 1u && (head_dim & 31u) == 0u)
         ? (total_rows * (inner / 32u) * 36u)
         : 0u;
     std::vector<u8> y_q8_1_out(y_q8_bytes, 0x5au);
@@ -3496,11 +3464,9 @@ int main(int argc, char** argv) {
     };
     g_run_ctx = &ctx;
 
-    // mode 0: step_batch (8 warps/CTA); mode 1: prefill_seq on-chip fast path (8 warps/CTA,
-    // exercising both `s_reg` rows 0..63 and `sm_s_hi` rows 64..127 at `head_dim = 128`);
-    // mode 2: prefill_seq 1-warp CTA (exercising streaming fallback at `head_dim >= 48`);
-    // mode 3: 3-stage parallel prefill (prep -> recurrence -> out_q8_1, 4 warps/CTA).
-    g_n_warps = (mode == 0u || mode == 1u) ? 8u : ((mode == 3u) ? 4u : 1u);
+    // mode 0: step_batch (8 warps/CTA); mode 1: 3-stage single-slot prefill
+    // (prep -> recurrence -> out_q8_1, 4 warps/CTA).
+    g_n_warps = (mode == 0u) ? 8u : 4u;
     g_blockDim = {32u, g_n_warps, 1u};
     const u32 total_threads = g_n_warps * 32u;
 
@@ -3521,11 +3487,11 @@ int main(int argc, char** argv) {
     FILE* fout = fopen(argv[2], "wb");
     if (!fout) return 7;
     if (!write_exact(fout, gated_out.data(), gated_out.size() * sizeof(float)) ||
-        (mode == 3u && !write_exact(fout, gated_out_noq.data(), gated_out_noq.size() * sizeof(float))) ||
+        (mode == 1u && !write_exact(fout, gated_out_noq.data(), gated_out_noq.size() * sizeof(float))) ||
         !write_exact(fout, conv_arena.data(), conv_arena.size() * sizeof(float)) ||
         !write_exact(fout, state_arena.data(), state_arena.size() * sizeof(float)) ||
-        (mode == 3u && y_q8_bytes > 0u && !write_exact(fout, y_q8_1_out.data(), y_q8_bytes)) ||
-        (mode == 3u && y_q8_bytes > 0u && !write_exact(fout, y_q8_1_noq.data(), y_q8_bytes))) {
+        (mode == 1u && y_q8_bytes > 0u && !write_exact(fout, y_q8_1_out.data(), y_q8_bytes)) ||
+        (mode == 1u && y_q8_bytes > 0u && !write_exact(fout, y_q8_1_noq.data(), y_q8_bytes))) {
         fclose(fout);
         return 8;
     }
@@ -3863,8 +3829,8 @@ int main(int argc, char** argv) {
                     "{label} solo k=1 vs batch k=4 state_arena drifted for head_dim={head_dim}"
                 );
 
-                // --- Test B: Multi-token prefill (`t_prefill`) on slot 1 of a 2-slot arena vs Rust
-                //     `prefill_projected_slot` AND sequential GPU single-token decode steps ---
+                // --- Test B: 3-stage multi-token prefill (`t_prefill`) on slot 1 of a zeroed 2-slot
+                //     arena vs Rust `prefill_projected_slot` AND sequential GPU decode steps ---
                 let prefill_slots = 2usize;
                 let target_slot = 1u32;
                 let pq = det_vec(&mut rng, t_prefill * inner, 2.0);
@@ -3927,19 +3893,29 @@ int main(int argc, char** argv) {
                 push_f32s(&mut prefill_payload, &pb);
                 push_f32s(&mut prefill_payload, &pg);
 
-                let got_prefill = run_emu(&prefill_payload)?;
+                let raw_prefill = run_emu_raw(&prefill_payload)?;
                 let p_out_len = t_prefill * inner;
-                assert_eq!(got_prefill.len(), p_out_len + p_conv_total + p_state_total);
-
-                // Also verify the `blockDim.y = 1` streaming fallback path on `prefill_seq`
-                // matches the `blockDim.y = 8` on-chip (`s_reg` + `sm_s_hi`) path bit-for-bit.
-                let mut fallback_prefill_payload = prefill_payload.clone();
-                fallback_prefill_payload[0..4].copy_from_slice(&2u32.to_le_bytes());
-                let got_prefill_fallback = run_emu(&fallback_prefill_payload)?;
+                let p_y_bytes = if head_dim.is_multiple_of(32) {
+                    2 * t_prefill * q8_1_row_bytes(inner).map_err(|e| e.to_string())?
+                } else {
+                    0
+                };
                 assert_eq!(
-                    got_prefill_fallback, got_prefill,
-                    "{label} prefill_seq fallback (blockDim.y=1) vs on-chip (blockDim.y=8) bit mismatch for head_dim={head_dim}"
+                    raw_prefill.len(),
+                    4 * (2 * p_out_len + p_conv_total + p_state_total) + p_y_bytes
                 );
+                let got_all = parse_f32_bits(&raw_prefill[..raw_prefill.len() - p_y_bytes])?;
+                assert_eq!(
+                    &got_all[..p_out_len],
+                    &got_all[p_out_len..2 * p_out_len],
+                    "{label} 3-stage prefill gated_out depends on write_q8_1 for head_dim={head_dim}"
+                );
+                // `[gated_out | conv_arena | state_arena]`, the layout `step_batch` writes.
+                let got_prefill: Vec<u32> = got_all[..p_out_len]
+                    .iter()
+                    .chain(&got_all[2 * p_out_len..])
+                    .copied()
+                    .collect();
 
                 // Also run the same 5 tokens as 5 single-token decode steps via `step_batch`.
                 let mut seq_decode_payload = Vec::new();
@@ -3976,7 +3952,7 @@ int main(int argc, char** argv) {
                 let got_seq_decode = run_emu(&seq_decode_payload)?;
                 assert_eq!(
                     got_prefill, got_seq_decode,
-                    "{label} prefill_seq (T=5) vs 5x step_batch (k=1) bit mismatch for head_dim={head_dim}"
+                    "{label} 3-stage prefill (T=5) vs 5x step_batch (k=1) bit mismatch for head_dim={head_dim}"
                 );
 
                 let want_p_out: Vec<u32> = ref_prefill_out.iter().map(|v| v.to_bits()).collect();
@@ -3993,17 +3969,17 @@ int main(int argc, char** argv) {
                 assert_eq!(
                     &got_prefill[..p_out_len],
                     want_p_out.as_slice(),
-                    "{label} prefill_seq output vs Rust mismatch for head_dim={head_dim}"
+                    "{label} 3-stage prefill output vs Rust mismatch for head_dim={head_dim}"
                 );
                 assert_eq!(
                     &got_prefill[p_out_len..p_out_len + p_conv_total],
                     want_p_conv.as_slice(),
-                    "{label} prefill_seq conv_arena vs Rust mismatch for head_dim={head_dim}"
+                    "{label} 3-stage prefill conv_arena vs Rust mismatch for head_dim={head_dim}"
                 );
                 assert_eq!(
                     &got_prefill[p_out_len + p_conv_total..],
                     want_p_state.as_slice(),
-                    "{label} prefill_seq state_arena vs Rust mismatch for head_dim={head_dim}"
+                    "{label} 3-stage prefill state_arena vs Rust mismatch for head_dim={head_dim}"
                 );
 
                 // --- Test C: 3-stage parallel KDA prefill pipeline (`prep` -> `recurrence` ->
@@ -4048,7 +4024,7 @@ int main(int argc, char** argv) {
                         push_u32s(
                             &mut stage_payload,
                             &[
-                                3u32,
+                                1u32,
                                 heads as u32,
                                 head_dim as u32,
                                 prefill_slots as u32,

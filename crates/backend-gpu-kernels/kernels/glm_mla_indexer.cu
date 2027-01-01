@@ -17,9 +17,8 @@
 //   9.  `fwe_glm_dsa_norms_q8_1`                   — Fused q_a norm+Q8_1, kv_a norm+cache, indexer k_norm
 //   10. `fwe_glm_indexer_cache_push_and_fold_seq`  — Single-launch sequence open-pool push + APE fold
 //   11. `fwe_glm_indexer_score_pools_x4`           — 4-pool/warp ReLU-weighted head scoring
-//   12. `fwe_glm_mla_attend_cta_q8_1`              — 8-head cooperative LDS MLA attend + optional Q8_1
-//   13. `fwe_glm_mla_scores_f32`                   — Stage 1 parallel 8x8 LDS MLA score matrix
-//   14. `fwe_glm_mla_combine_q8_1`                 — Stage 2 barrier-free 16-warp MLA combine + Q8_1
+//   12. `fwe_glm_mla_scores_f32`                   — Stage 1 parallel 8x8 LDS MLA score matrix
+//   13. `fwe_glm_mla_combine_q8_1`                 — Stage 2 barrier-free 16-warp MLA combine + Q8_1
 
 __device__ __forceinline__ u32 glm_visible_kpools(u32 pos) {
     return (pos >> 2) + (((pos & 3u) == 3u) ? 1u : 0u);
@@ -1095,147 +1094,7 @@ extern "C" __global__ __launch_bounds__(128) void fwe_glm_indexer_score_pools_x4
     }
 }
 
-// ---------- 12. 8-head cooperative LDS MLA attention + optional register Q8_1 output ----------
-// Launch: grid = (ceil_div(n_heads, 8), k_cols, 1), block = (32, 8, 1).
-extern "C" __global__ __launch_bounds__(256) void fwe_glm_mla_attend_cta_q8_1(
-    const float* __restrict__ queries,
-    const u16* __restrict__ latent_cache,
-    const u32* __restrict__ slot_ids,
-    const u32* __restrict__ query_positions,
-    const u32* __restrict__ selected_tokens,
-    const u32* __restrict__ selected_counts,
-    float* __restrict__ out,
-    u8* __restrict__ y_q8_1_out,
-    u32 n_heads,
-    u32 latent,
-    u32 slot_max_tokens,
-    u32 max_sel_stride,
-    float kq_scale,
-    u32 k_cols,
-    u32 write_q8_1
-) {
-    if (blockDim.x != FWE_WARP || blockDim.y != 8u || blockDim.z != 1u) return;
-    if (latent == 0u || latent > 512u || ((latent & (FWE_WARP - 1u)) != 0u)) return;
-
-    const u32 col = blockIdx.y;
-    const u32 cta_head0 = blockIdx.x * 8u;
-    if (col >= k_cols || cta_head0 >= n_heads) return;
-
-    const u32 lane = threadIdx.x;
-    const u32 warp = threadIdx.y;
-    const u32 head = cta_head0 + warp;
-    const u32 tid_lin = warp * FWE_WARP + lane;
-    const bool active_head = (head < n_heads);
-
-    const u32 slot = slot_ids[col];
-    const u32 query_pos = query_positions[col];
-    const u32 n_sel = selected_counts[col];
-    const u32* sel_list = selected_tokens + (u64)col * (u64)max_sel_stride;
-    const u64 slot_base = (u64)slot * (u64)slot_max_tokens * (u64)latent;
-    const u32 n_chunks = latent / FWE_WARP;
-
-    const u64 q_off = ((u64)col * (u64)n_heads + (u64)head) * (u64)latent;
-    const float* q_h = queries + q_off;
-    float* out_h = out + q_off;
-
-    const float neg_inf = fwe_uint_as_float(0xff800000u);
-    float running_max = neg_inf;
-    float running_sum = 0.0f;
-    float q_reg[16];
-    float acc[16];
-
-    if (active_head) {
-        for (u32 j = 0u; j < n_chunks; ++j) {
-            const u32 d = lane + FWE_WARP * j;
-            q_reg[j] = fwe_ldg(q_h + d);
-            acc[j] = 0.0f;
-        }
-    }
-
-    __shared__ float sm_kv[4][512];
-    __shared__ u32 sm_valid[4];
-
-    for (u32 i_base = 0u; i_base < n_sel; i_base += 4u) {
-        #pragma unroll
-        for (u32 t = 0u; t < 4u; ++t) {
-            const u32 i = i_base + t;
-            bool valid = false;
-            u32 tok = 0u;
-            if (i < n_sel) {
-                tok = sel_list[i];
-                valid = (tok <= query_pos && tok < slot_max_tokens);
-            }
-            if (tid_lin == t) {
-                sm_valid[t] = valid ? 1u : 0u;
-            }
-            if (valid) {
-                const u16* kv_row = latent_cache + slot_base + (u64)tok * (u64)latent;
-                for (u32 d = tid_lin; d < latent; d += 256u) {
-                    sm_kv[t][d] = fwe_f16_to_f32(fwe_ldg(kv_row + d));
-                }
-            }
-        }
-        __syncthreads();
-
-        if (active_head) {
-            #pragma unroll
-            for (u32 t = 0u; t < 4u; ++t) {
-                if (sm_valid[t] == 0u) continue;
-                float kv_reg[16];
-                float dot_l = 0.0f;
-                for (u32 j = 0u; j < n_chunks; ++j) {
-                    const u32 d = lane + FWE_WARP * j;
-                    const float kv_v = sm_kv[t][d];
-                    kv_reg[j] = kv_v;
-                    dot_l = fwe_fma_f32(q_reg[j], kv_v, dot_l);
-                }
-                const float dot = fwe_warp_reduce_sum_xor_f32(dot_l);
-                const float s = fwe_ieee_mul_f32(dot, kq_scale);
-                if (s == neg_inf) continue;
-
-                float ms;
-                float vs;
-                if (s > running_max) {
-                    const float old_max = running_max;
-                    running_max = s;
-                    ms = fwe_ieee_exp_f32(fwe_ieee_sub_f32(old_max, running_max));
-                    vs = 1.0f;
-                    for (u32 j = 0u; j < n_chunks; ++j) {
-                        acc[j] = fwe_ieee_mul_f32(acc[j], ms);
-                    }
-                } else {
-                    ms = 1.0f;
-                    vs = fwe_ieee_exp_f32(fwe_ieee_sub_f32(s, running_max));
-                }
-                for (u32 j = 0u; j < n_chunks; ++j) {
-                    acc[j] = fwe_fma_f32(kv_reg[j], vs, acc[j]);
-                }
-                running_sum = fwe_fma_f32(running_sum, ms, vs);
-            }
-        }
-        __syncthreads();
-    }
-
-    if (active_head) {
-        const float inv_sum = (running_sum == 0.0f) ? 0.0f : fwe_ieee_rcp_f32(running_sum);
-        const bool do_q8_1 = (write_q8_1 != 0u) && (y_q8_1_out != nullptr);
-        const u64 head_blk_base = ((u64)col * (u64)n_heads + (u64)head) * (u64)n_chunks;
-        for (u32 j = 0u; j < n_chunks; ++j) {
-            const u32 d = lane + FWE_WARP * j;
-            const float out_v = fwe_ieee_mul_f32(acc[j], inv_sum);
-            out_h[d] = out_v;
-            if (do_q8_1) {
-                mla_quantize_q8_1_warp(
-                    out_v,
-                    y_q8_1_out + (head_blk_base + (u64)j) * 36ull,
-                    lane
-                );
-            }
-        }
-    }
-}
-
-// ---------- 13. Stage 1 parallel 8x8 cooperative LDS MLA attention score matrix ----------
+// ---------- 12. Stage 1 parallel 8x8 cooperative LDS MLA attention score matrix ----------
 // Launch: block = (32, 8, 1),
 //         grid  = (ceil_div(max_sel_active, 8), ceil_div(n_heads, 8), k_cols).
 extern "C" __global__ __launch_bounds__(256) void fwe_glm_mla_scores_f32(
@@ -1335,7 +1194,7 @@ extern "C" __global__ __launch_bounds__(256) void fwe_glm_mla_scores_f32(
     }
 }
 
-// ---------- 14. Stage 2 barrier-free 16-warp MLA online-softmax combine + optional Q8_1 ----------
+// ---------- 13. Stage 2 barrier-free 16-warp MLA online-softmax combine + optional Q8_1 ----------
 // Launch: block = (32, 16, 1),
 //         grid  = (n_heads, k_cols, 1).
 extern "C" __global__ __launch_bounds__(512) void fwe_glm_mla_combine_q8_1(
