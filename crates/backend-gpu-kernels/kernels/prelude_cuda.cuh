@@ -4,6 +4,11 @@
 #ifndef FWE_DEVICE_PRELUDE_H
 #define FWE_DEVICE_PRELUDE_H
 
+#if !defined(__CUDACC_RTC__) && !defined(__CUDACC__) && !defined(__HIP_DEVICE_COMPILE__) && \
+    !defined(__HIPCC__) && !defined(__HIPCC_RTC__) && !defined(__launch_bounds__)
+#define __launch_bounds__(...)
+#endif
+
 typedef unsigned char u8;
 typedef signed char i8;
 typedef unsigned short u16;
@@ -18,6 +23,69 @@ constexpr fwe_lane_mask_t FWE_FULL_MASK = 0xffffffffffffffffull;
 template <typename T>
 __device__ __forceinline__ T fwe_ldg(const T* p) {
     return __ldg(p);
+}
+
+__device__ __forceinline__ u16 fwe_load_u16_align2(const u8* p) {
+#if defined(__CUDACC_RTC__) || defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return fwe_ldg((const u16*)p);
+#else
+    return (u16)p[0] | ((u16)p[1] << 8);
+#endif
+}
+
+__device__ __forceinline__ u32 fwe_load_u32_align4(const u8* p) {
+#if defined(__CUDACC_RTC__) || defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return fwe_ldg((const u32*)p);
+#else
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+#endif
+}
+
+__device__ __forceinline__ u32 fwe_load_u32_align2(const u8* p) {
+#if defined(__CUDACC_RTC__) || defined(__CUDA_ARCH__)
+    return (u32)fwe_load_u16_align2(p) | ((u32)fwe_load_u16_align2(p + 2u) << 16);
+#else
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+#endif
+}
+
+__device__ __forceinline__ u64 fwe_load_u64_align2(const u8* p) {
+    return (u64)fwe_load_u32_align2(p) | ((u64)fwe_load_u32_align2(p + 4u) << 32);
+}
+
+// Branchless 6-op SWAR byte-wise sign negation: negates byte `k` of `g4` iff `(s4 >> k) & 1`.
+__device__ __forceinline__ int fwe_apply_signs4(u32 g4, u8 s4) {
+    const u32 t = ((u32)(s4 & 0x0fu) * 0x10204080u) & 0x80808080u;
+    const u32 sign_ones = t >> 7u;
+    const u32 sign_mask = (t - sign_ones) | t;
+    const u32 x = g4 ^ sign_mask;
+    return (int)(((x & 0x7f7f7f7fu) + sign_ones) ^ (x & 0x80808080u));
+}
+
+static __device__ __constant__ i8 FWE_KVALUES_IQ4NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113
+};
+
+// Unpacks 4 packed nibble bytes (`q4`) into 4 low-nibble (`*out_lo`) and 4 high-nibble (`*out_hi`)
+// signed `i8` `KVALUES_IQ4NL` values.
+__device__ __forceinline__ void fwe_unpack_iq4nl_x8(u32 q4, int* out_lo, int* out_hi) {
+    const u32 b0 = q4 & 0xffu;
+    const u32 b1 = (q4 >> 8u) & 0xffu;
+    const u32 b2 = (q4 >> 16u) & 0xffu;
+    const u32 b3 = (q4 >> 24u) & 0xffu;
+    *out_lo = (int)(
+        ((u32)(u8)FWE_KVALUES_IQ4NL[b0 & 0x0fu])
+        | (((u32)(u8)FWE_KVALUES_IQ4NL[b1 & 0x0fu]) << 8u)
+        | (((u32)(u8)FWE_KVALUES_IQ4NL[b2 & 0x0fu]) << 16u)
+        | (((u32)(u8)FWE_KVALUES_IQ4NL[b3 & 0x0fu]) << 24u)
+    );
+    *out_hi = (int)(
+        ((u32)(u8)FWE_KVALUES_IQ4NL[b0 >> 4u])
+        | (((u32)(u8)FWE_KVALUES_IQ4NL[b1 >> 4u]) << 8u)
+        | (((u32)(u8)FWE_KVALUES_IQ4NL[b2 >> 4u]) << 16u)
+        | (((u32)(u8)FWE_KVALUES_IQ4NL[b3 >> 4u]) << 24u)
+    );
 }
 
 template <typename T>

@@ -278,7 +278,7 @@ pub fn verify_device_probe_readback(
 }
 
 /// Every `extern "C" __global__` entry point exported across [`SHARED_KERNEL_UNITS`].
-pub const SHARED_ENTRY_POINTS: [&CStr; 130] = [
+pub const SHARED_ENTRY_POINTS: [&CStr; 184] = [
     c"fwe_gemv_f32_k_col",
     c"fwe_gemv_q8_0_k_col",
     c"fwe_gemv_iq4_nl_k_col",
@@ -322,6 +322,24 @@ pub const SHARED_ENTRY_POINTS: [&CStr; 130] = [
     c"fwe_glm_multi_gemv_iq2_xs_k_col",
     c"fwe_glm_multi_gemv_iq3_xxs_k_col",
     c"fwe_glm_multi_gemv_iq4_xs_k_col",
+    c"fwe_glm_gemv_q8_0_k1",
+    c"fwe_glm_gemv_q4_k_k1",
+    c"fwe_glm_gemv_q5_k_k1",
+    c"fwe_glm_gemv_q6_k_k1",
+    c"fwe_glm_gemv_q2_k_k1",
+    c"fwe_glm_gemv_q3_k_k1",
+    c"fwe_glm_gemv_iq2_xs_k1",
+    c"fwe_glm_gemv_iq3_xxs_k1",
+    c"fwe_glm_gemv_iq4_xs_k1",
+    c"fwe_glm_multi_gemv_q8_0_k1",
+    c"fwe_glm_multi_gemv_q4_k_k1",
+    c"fwe_glm_multi_gemv_q5_k_k1",
+    c"fwe_glm_multi_gemv_q6_k_k1",
+    c"fwe_glm_multi_gemv_q2_k_k1",
+    c"fwe_glm_multi_gemv_q3_k_k1",
+    c"fwe_glm_multi_gemv_iq2_xs_k1",
+    c"fwe_glm_multi_gemv_iq3_xxs_k1",
+    c"fwe_glm_multi_gemv_iq4_xs_k1",
     c"fwe_glm_rms_norm_f32",
     c"fwe_glm_rms_norm_weighted_f32",
     c"fwe_glm_l2_norm_f32",
@@ -343,16 +361,25 @@ pub const SHARED_ENTRY_POINTS: [&CStr; 130] = [
     c"fwe_glm_rms_norm_q8_1",
     c"fwe_glm_hc_pre_norm_q8_1",
     c"fwe_glm_swiglu_clamp_q8_1",
+    c"fwe_glm_gemm_f32_scaled_tiled",
+    c"fwe_glm_rms_norm_q8_1_warp",
+    c"fwe_glm_hc_combine_rms_norm_q8_1",
+    c"fwe_glm_quantize_two_q8_1",
     c"fwe_glm_kda_step_batch",
     c"fwe_glm_kda_prefill_seq",
+    c"fwe_glm_kda_step_batch_q8_1",
+    c"fwe_glm_kda_prefill_seq_q8_1",
     c"fwe_glm_mla_rms_norm_mul",
     c"fwe_glm_indexer_k_norm",
     c"fwe_glm_mla_latent_append_f16",
     c"fwe_glm_indexer_cache_push_and_fold",
+    c"fwe_glm_indexer_cache_push_and_fold_seq",
     c"fwe_glm_indexer_score_pools",
+    c"fwe_glm_indexer_score_pools_x4",
     c"fwe_glm_indexer_topk_select",
     c"fwe_glm_indexer_topk_select_accum",
     c"fwe_glm_mla_attend",
+    c"fwe_glm_mla_attend_cta_q8_1",
     c"fwe_glm_dsa_norms_q8_1",
     c"fwe_glm_moe_gemv_q8_0",
     c"fwe_glm_moe_gemv_q4_k",
@@ -409,6 +436,33 @@ pub const SHARED_ENTRY_POINTS: [&CStr; 130] = [
     c"fwe_glm_moe_int8_tile_iq2_xs",
     c"fwe_glm_moe_int8_tile_iq3_xxs",
     c"fwe_glm_moe_int8_tile_iq4_xs",
+    c"fwe_glm_moe_gate_up_swiglu_q8_1_q8_0",
+    c"fwe_glm_moe_gate_up_swiglu_q8_1_q4_k",
+    c"fwe_glm_moe_gate_up_swiglu_q8_1_q5_k",
+    c"fwe_glm_moe_gate_up_swiglu_q8_1_q6_k",
+    c"fwe_glm_moe_gate_up_swiglu_q8_1_q2_k",
+    c"fwe_glm_moe_gate_up_swiglu_q8_1_q3_k",
+    c"fwe_glm_moe_gate_up_swiglu_q8_1_iq2_xs",
+    c"fwe_glm_moe_gate_up_swiglu_q8_1_iq3_xxs",
+    c"fwe_glm_moe_gate_up_swiglu_q8_1_iq4_xs",
+    c"fwe_glm_moe_down_accum_q8_0",
+    c"fwe_glm_moe_down_accum_q4_k",
+    c"fwe_glm_moe_down_accum_q5_k",
+    c"fwe_glm_moe_down_accum_q6_k",
+    c"fwe_glm_moe_down_accum_q2_k",
+    c"fwe_glm_moe_down_accum_q3_k",
+    c"fwe_glm_moe_down_accum_iq2_xs",
+    c"fwe_glm_moe_down_accum_iq3_xxs",
+    c"fwe_glm_moe_down_accum_iq4_xs",
+    c"fwe_glm_head_gemv_q8_0_k1",
+    c"fwe_glm_head_gemv_q4_k_k1",
+    c"fwe_glm_head_gemv_q5_k_k1",
+    c"fwe_glm_head_gemv_q6_k_k1",
+    c"fwe_glm_head_gemv_q2_k_k1",
+    c"fwe_glm_head_gemv_q3_k_k1",
+    c"fwe_glm_head_gemv_iq2_xs_k1",
+    c"fwe_glm_head_gemv_iq3_xxs_k1",
+    c"fwe_glm_head_gemv_iq4_xs_k1",
 ];
 
 /// Required hardware lane width for every shared kernel unit in [`SHARED_KERNEL_UNITS`].
@@ -646,6 +700,8 @@ struct dim3 { unsigned int x, y, z; };
 extern const dim3 blockIdx;
 extern const dim3 blockDim;
 extern const dim3 threadIdx;
+
+struct alignas(16) float4 { float x, y, z, w; };
 
 inline void __syncthreads() {}
 
@@ -1714,7 +1770,7 @@ int main() {
 #define __global__
 #define __launch_bounds__(...)
 #define __device__
-#define __shared__
+#define __shared__ static
 #define __constant__
 #if defined(__clang__)
 #define __forceinline__ inline __attribute__((always_inline))
@@ -1724,54 +1780,68 @@ int main() {
 #define __restrict__
 
 struct dim3 { unsigned int x, y, z; };
-static thread_local dim3 blockIdx{0u, 0u, 0u};
-static thread_local dim3 blockDim{32u, 1u, 1u};
+static dim3 blockIdx{0u, 0u, 0u};
+static dim3 blockDim{32u, 1u, 1u};
 static thread_local dim3 threadIdx{0u, 0u, 0u};
 
-static std::barrier<> g_warp_barrier(32);
-static float g_shfl_f32[32];
-static unsigned long long g_ballot_lanes[32];
+static std::barrier<> g_cta_bar_128(128);
+static std::barrier<> g_cta_bar_64(64);
+static std::barrier<> g_warp_barrier[4] = {
+    std::barrier<>(32), std::barrier<>(32), std::barrier<>(32), std::barrier<>(32)
+};
+static float g_shfl_f32[4][32];
+static unsigned long long g_ballot_lanes[4][32];
 
-inline void __syncthreads() { g_warp_barrier.arrive_and_wait(); }
+inline void __syncthreads() {
+    if (blockDim.y == 4u) {
+        g_cta_bar_128.arrive_and_wait();
+    } else {
+        g_cta_bar_64.arrive_and_wait();
+    }
+}
 
 template <typename MaskT, typename T>
 inline T __shfl_sync(MaskT, T val, int src_lane, int width = 32) {
-    g_shfl_f32[threadIdx.x] = (float)val;
-    g_warp_barrier.arrive_and_wait();
+    const unsigned int w = threadIdx.y;
+    g_shfl_f32[w][threadIdx.x] = (float)val;
+    g_warp_barrier[w].arrive_and_wait();
     const unsigned int base = threadIdx.x & ~(unsigned int)(width - 1);
-    const float out = g_shfl_f32[base | ((unsigned int)src_lane & (unsigned int)(width - 1))];
-    g_warp_barrier.arrive_and_wait();
+    const float out = g_shfl_f32[w][base | ((unsigned int)src_lane & (unsigned int)(width - 1))];
+    g_warp_barrier[w].arrive_and_wait();
     return (T)out;
 }
 
 template <typename MaskT, typename T>
 inline T __shfl_down_sync(MaskT, T val, unsigned int delta, int width = 32) {
-    g_shfl_f32[threadIdx.x] = (float)val;
-    g_warp_barrier.arrive_and_wait();
+    const unsigned int w = threadIdx.y;
+    g_shfl_f32[w][threadIdx.x] = (float)val;
+    g_warp_barrier[w].arrive_and_wait();
     const unsigned int sub = threadIdx.x & (unsigned int)(width - 1);
     const unsigned int src = (sub + delta < (unsigned int)width) ? (threadIdx.x + delta) : threadIdx.x;
-    const float out = g_shfl_f32[src];
-    g_warp_barrier.arrive_and_wait();
+    const float out = g_shfl_f32[w][src];
+    g_warp_barrier[w].arrive_and_wait();
     return (T)out;
 }
 
 template <typename MaskT, typename T>
 inline T __shfl_xor_sync(MaskT, T val, int lane_mask, int width = 32) {
-    g_shfl_f32[threadIdx.x] = (float)val;
-    g_warp_barrier.arrive_and_wait();
+    const unsigned int w = threadIdx.y;
+    g_shfl_f32[w][threadIdx.x] = (float)val;
+    g_warp_barrier[w].arrive_and_wait();
     const unsigned int partner = threadIdx.x ^ ((unsigned int)lane_mask & (unsigned int)(width - 1));
-    const float out = g_shfl_f32[partner];
-    g_warp_barrier.arrive_and_wait();
+    const float out = g_shfl_f32[w][partner];
+    g_warp_barrier[w].arrive_and_wait();
     return (T)out;
 }
 
 template <typename MaskT>
 inline unsigned long long __ballot_sync(MaskT mask, int pred) {
-    g_ballot_lanes[threadIdx.x] = pred ? (1ull << threadIdx.x) : 0ull;
-    g_warp_barrier.arrive_and_wait();
+    const unsigned int w = threadIdx.y;
+    g_ballot_lanes[w][threadIdx.x] = pred ? (1ull << threadIdx.x) : 0ull;
+    g_warp_barrier[w].arrive_and_wait();
     unsigned long long acc = 0ull;
-    for (unsigned int i = 0; i < 32u; ++i) acc |= g_ballot_lanes[i];
-    g_warp_barrier.arrive_and_wait();
+    for (unsigned int i = 0; i < 32u; ++i) acc |= g_ballot_lanes[w][i];
+    g_warp_barrier[w].arrive_and_wait();
     return acc & (unsigned long long)mask;
 }
 "#;
@@ -1804,17 +1874,23 @@ static void write_bin(const std::string& path, const void* data, size_t len) {
 
 template <typename Fn>
 static void run_grid_warps(unsigned int grid_x, unsigned int warps_y, Fn&& fn) {
-    std::thread threads[32];
-    for (unsigned int lane = 0; lane < 32u; ++lane) {
-        threads[lane] = std::thread([&, lane]() {
-            blockDim = {32u, warps_y, 1u};
+    const unsigned int n_threads = 32u * warps_y;
+    std::barrier<> step_bar(n_threads);
+    std::vector<std::thread> threads;
+    threads.reserve(n_threads);
+    for (unsigned int tid = 0; tid < n_threads; ++tid) {
+        threads.emplace_back([&, tid]() {
+            const unsigned int lane = tid & 31u;
+            const unsigned int ty = tid >> 5u;
             for (unsigned int bx = 0; bx < grid_x; ++bx) {
-                blockIdx = {bx, 0u, 0u};
-                for (unsigned int ty = 0; ty < warps_y; ++ty) {
-                    threadIdx = {lane, ty, 0u};
-                    fn();
-                    g_warp_barrier.arrive_and_wait();
+                if (tid == 0u) {
+                    blockDim = {32u, warps_y, 1u};
+                    blockIdx = {bx, 0u, 0u};
                 }
+                step_bar.arrive_and_wait();
+                threadIdx = {lane, ty, 0u};
+                fn();
+                step_bar.arrive_and_wait();
             }
         });
     }
@@ -1885,6 +1961,26 @@ int main(int argc, char** argv) {
                 out.size() * sizeof(float)
             );
         }
+        std::vector<float> out_k1(OUT_DIM, 0.0f);
+        run_grid_warps(1u, WARPS, [&]() {
+            switch (w_idx) {
+                case 0: fwe_glm_gemv_q8_0_k1(w_raw.data(), y_q8_full.data(), out_k1.data(), IN_DIM, OUT_DIM); break;
+                case 1: fwe_glm_gemv_q2_k_k1(w_raw.data(), y_q8_full.data(), out_k1.data(), IN_DIM, OUT_DIM); break;
+                case 2: fwe_glm_gemv_q3_k_k1(w_raw.data(), y_q8_full.data(), out_k1.data(), IN_DIM, OUT_DIM); break;
+                case 3: fwe_glm_gemv_q4_k_k1(w_raw.data(), y_q8_full.data(), out_k1.data(), IN_DIM, OUT_DIM); break;
+                case 4: fwe_glm_gemv_q5_k_k1(w_raw.data(), y_q8_full.data(), out_k1.data(), IN_DIM, OUT_DIM); break;
+                case 5: fwe_glm_gemv_q6_k_k1(w_raw.data(), y_q8_full.data(), out_k1.data(), IN_DIM, OUT_DIM); break;
+                case 6: fwe_glm_gemv_iq2_xs_k1(w_raw.data(), iq2_grid, y_q8_full.data(), out_k1.data(), IN_DIM, OUT_DIM); break;
+                case 7: fwe_glm_gemv_iq3_xxs_k1(w_raw.data(), iq3_grid, y_q8_full.data(), out_k1.data(), IN_DIM, OUT_DIM); break;
+                case 8: fwe_glm_gemv_iq4_xs_k1(w_raw.data(), y_q8_full.data(), out_k1.data(), IN_DIM, OUT_DIM); break;
+                default: break;
+            }
+        });
+        write_bin(
+            dir + "/out_" + std::to_string(w_idx) + "_fast_k1.bin",
+            out_k1.data(),
+            out_k1.size() * sizeof(float)
+        );
     }
     return 0;
 }
@@ -2044,6 +2140,20 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
+                }
+
+                let fast_k1_bytes = std::fs::read(
+                    work.dir.join(format!("out_{w_idx}_fast_k1.bin")),
+                )
+                .map_err(|e| format!("failed reading {label} out_{w_idx}_fast_k1.bin: {e}"))?;
+                assert_eq!(fast_k1_bytes.len(), OUT_DIM * 4);
+                for (r, chunk) in fast_k1_bytes.as_chunks::<4>().0.iter().enumerate() {
+                    let got_bits = u32::from_le_bytes(*chunk);
+                    assert_eq!(
+                        got_bits, col0_k1[r],
+                        "{label} {qtype:?} fast_k1 row={r}: got=0x{got_bits:08x} want=0x{:08x}",
+                        col0_k1[r]
+                    );
                 }
 
                 // Swapped-column negative control.
@@ -5474,8 +5584,8 @@ int main(int argc, char** argv) {
 
         const IN_DIM: usize = 512;
         const OUT_DIM: usize = 19;
-        const TILE_COLS: [usize; 3] = [9, 16, 33];
-        const MAX_TILE_COLS: usize = 33;
+        const TILE_COLS: [usize; 3] = [9, 33, 65];
+        const MAX_TILE_COLS: usize = 65;
         const MOE_SLOTS: usize = 6;
         const MOE_N_COLS: usize = 3;
         const MOE_TOP_K: usize = 2;
@@ -5626,17 +5736,25 @@ int main(int argc, char** argv) {
 
 struct dim3 { unsigned int x, y, z; };
 static dim3 blockIdx = {0, 0, 0};
-static dim3 blockDim = {32, 4, 1};
+static dim3 blockDim = {32, 8, 1};
 static thread_local dim3 threadIdx = {0, 0, 0};
+struct alignas(16) float4 { float x, y, z, w; };
 
-static std::barrier<> g_cta_sync(128);
-static std::barrier<> g_warp_sync[4] = {
+static std::atomic<int> g_active_threads{256};
+static std::barrier<> g_bar_256(256);
+static std::barrier<> g_bar_128(128);
+static std::barrier<> g_warp_sync[8] = {
+    std::barrier<>(32), std::barrier<>(32), std::barrier<>(32), std::barrier<>(32),
     std::barrier<>(32), std::barrier<>(32), std::barrier<>(32), std::barrier<>(32)
 };
-static uint32_t g_shfl_bits[4][32];
+static uint32_t g_shfl_bits[8][32];
 
 inline void __syncthreads() {
-    g_cta_sync.arrive_and_wait();
+    if (g_active_threads.load(std::memory_order_relaxed) == 256) {
+        g_bar_256.arrive_and_wait();
+    } else {
+        g_bar_128.arrive_and_wait();
+    }
 }
 
 inline unsigned int atomicAdd(unsigned int* addr, unsigned int val) {
@@ -5647,8 +5765,9 @@ template <typename MaskT, typename T>
 inline T __shfl_sync(MaskT, T val, int src_lane, int width = 32) {
     uint32_t raw = 0;
     std::memcpy(&raw, &val, sizeof(T));
-    const unsigned int w = threadIdx.y;
-    const unsigned int lane = threadIdx.x;
+    const unsigned int lin = threadIdx.y * blockDim.x + threadIdx.x;
+    const unsigned int w = lin >> 5u;
+    const unsigned int lane = lin & 31u;
     g_shfl_bits[w][lane] = raw;
     g_warp_sync[w].arrive_and_wait();
     const unsigned int base = lane & ~(unsigned int)(width - 1);
@@ -5663,8 +5782,9 @@ template <typename MaskT, typename T>
 inline T __shfl_down_sync(MaskT, T val, unsigned int delta, int width = 32) {
     uint32_t raw = 0;
     std::memcpy(&raw, &val, sizeof(T));
-    const unsigned int w = threadIdx.y;
-    const unsigned int lane = threadIdx.x;
+    const unsigned int lin = threadIdx.y * blockDim.x + threadIdx.x;
+    const unsigned int w = lin >> 5u;
+    const unsigned int lane = lin & 31u;
     g_shfl_bits[w][lane] = raw;
     g_warp_sync[w].arrive_and_wait();
     const unsigned int sub = lane & (unsigned int)(width - 1);
@@ -5680,8 +5800,9 @@ template <typename MaskT, typename T>
 inline T __shfl_xor_sync(MaskT, T val, int lane_mask, int width = 32) {
     uint32_t raw = 0;
     std::memcpy(&raw, &val, sizeof(T));
-    const unsigned int w = threadIdx.y;
-    const unsigned int lane = threadIdx.x;
+    const unsigned int lin = threadIdx.y * blockDim.x + threadIdx.x;
+    const unsigned int w = lin >> 5u;
+    const unsigned int lane = lin & 31u;
     g_shfl_bits[w][lane] = raw;
     g_warp_sync[w].arrive_and_wait();
     const unsigned int partner = lane ^ ((unsigned int)lane_mask & (unsigned int)(width - 1));
@@ -5697,14 +5818,15 @@ inline unsigned long long __ballot_sync(MaskT, int pred) { return pred ? 1ull : 
 "#;
 
         let driver_main = r#"
-static std::barrier<> g_cta_start(129);
-static std::barrier<> g_cta_done(129);
+static std::barrier<> g_cta_start(257);
+static std::barrier<> g_cta_done(257);
 static std::function<void()> g_cta_fn;
 static std::atomic<bool> g_pool_stop{false};
 
 template <typename Fn>
-static void launch_grid_32x4(u32 gx, u32 gy, Fn&& fn) {
-    blockDim = {32u, 4u, 1u};
+static void launch_grid_32x(u32 gx, u32 gy, u32 bdy, Fn&& fn) {
+    blockDim = {32u, bdy, 1u};
+    g_active_threads.store((int)(32u * bdy), std::memory_order_relaxed);
     for (u32 by = 0; by < gy; ++by) {
         for (u32 bx = 0; bx < gx; ++bx) {
             blockIdx = {bx, by, 0u};
@@ -5734,8 +5856,8 @@ int main(int argc, char** argv) {
 
     const u32 IN_DIM = 512u;
     const u32 OUT_DIM = 19u;
-    const u32 TILE_COLS[3] = {9u, 16u, 33u};
-    const u32 MAX_TILE_COLS = 33u;
+    const u32 TILE_COLS[3] = {9u, 33u, 65u};
+    const u32 MAX_TILE_COLS = 65u;
     const u32 MOE_N_COLS = 3u;
     const u32 MOE_TOP_K = 2u;
     const u32 MOE_PAIRS = 6u;
@@ -5751,14 +5873,16 @@ int main(int argc, char** argv) {
     if (!read_exact(fin, y_tile.data(), y_tile.size())) return 6;
     if (!read_exact(fin, slot_indices.data(), slot_indices.size() * sizeof(u32))) return 7;
 
-    std::thread pool[128];
-    for (u32 tid = 0; tid < 128u; ++tid) {
+    std::thread pool[256];
+    for (u32 tid = 0; tid < 256u; ++tid) {
         pool[tid] = std::thread([tid]() {
             threadIdx = {tid % 32u, tid / 32u, 0u};
             for (;;) {
                 g_cta_start.arrive_and_wait();
                 if (g_pool_stop.load(std::memory_order_relaxed)) break;
-                g_cta_fn();
+                if (tid < (u32)g_active_threads.load(std::memory_order_relaxed)) {
+                    g_cta_fn();
+                }
                 g_cta_done.arrive_and_wait();
             }
         });
@@ -5777,9 +5901,9 @@ int main(int argc, char** argv) {
         for (int ci = 0; ci < 3; ++ci) {
             const u32 n_cols = TILE_COLS[ci];
             std::vector<float> out(n_cols * OUT_DIM, -999.0f);
-            const u32 gx = (OUT_DIM + 31u) / 32u;
-            const u32 gy = (n_cols + 31u) / 32u;
-            launch_grid_32x4(gx, gy, [&]() {
+            const u32 gx = (OUT_DIM + 63u) / 64u;
+            const u32 gy = (n_cols + 63u) / 64u;
+            launch_grid_32x(gx, gy, 8u, [&]() {
                 switch (fi) {
                     case 0: fwe_glm_int8_tile_q8_0(w_tile.data(), y_tile.data(), out.data(), IN_DIM, OUT_DIM, n_cols); break;
                     case 1: fwe_glm_int8_tile_q4_k(w_tile.data(), y_tile.data(), out.data(), IN_DIM, OUT_DIM, n_cols); break;
@@ -5801,7 +5925,7 @@ int main(int argc, char** argv) {
             std::vector<float> out(MOE_PAIRS * OUT_DIM, -999.0f);
             const u32 gx = (OUT_DIM + 3u) / 4u;
             const u32 gy = MOE_PAIRS;
-            launch_grid_32x4(gx, gy, [&]() {
+            launch_grid_32x(gx, gy, 4u, [&]() {
                 switch (fi) {
                     case 0: fwe_glm_moe_gemv_q8_0(moe_base, slot_indices.data(), y_tile.data(), out.data(), slot_stride, IN_DIM, OUT_DIM, MOE_N_COLS, MOE_TOP_K, act_per_slot); break;
                     case 1: fwe_glm_moe_gemv_q4_k(moe_base, slot_indices.data(), y_tile.data(), out.data(), slot_stride, IN_DIM, OUT_DIM, MOE_N_COLS, MOE_TOP_K, act_per_slot); break;
@@ -5827,7 +5951,7 @@ int main(int argc, char** argv) {
             std::vector<float> out_batch_ref(MOE_PAIRS * OUT_DIM, -999.0f);
             const u32 gx = (OUT_DIM + 3u) / 4u;
             const u8* y_col2 = y_tile.data() + 2ull * y_row_bytes;
-            launch_grid_32x4(gx, 1u, [&]() {
+            launch_grid_32x(gx, 1u, 4u, [&]() {
                 switch (fi) {
                     case 0: fwe_glm_moe_gemv_q8_0(moe_base, &single_slot, y_col2, out_single.data(), slot_stride, IN_DIM, OUT_DIM, 1u, 1u, 0u); break;
                     case 1: fwe_glm_moe_gemv_q4_k(moe_base, &single_slot, y_col2, out_single.data(), slot_stride, IN_DIM, OUT_DIM, 1u, 1u, 0u); break;
@@ -5841,7 +5965,7 @@ int main(int argc, char** argv) {
                     default: break;
                 }
             });
-            launch_grid_32x4(gx, MOE_PAIRS, [&]() {
+            launch_grid_32x(gx, MOE_PAIRS, 4u, [&]() {
                 switch (fi) {
                     case 0: fwe_glm_moe_gemv_q8_0(moe_base, slot_indices.data(), y_tile.data(), out_batch_ref.data(), slot_stride, IN_DIM, OUT_DIM, MOE_N_COLS, MOE_TOP_K, 0u); break;
                     case 1: fwe_glm_moe_gemv_q4_k(moe_base, slot_indices.data(), y_tile.data(), out_batch_ref.data(), slot_stride, IN_DIM, OUT_DIM, MOE_N_COLS, MOE_TOP_K, 0u); break;
@@ -6226,9 +6350,9 @@ int main(int argc, char** argv) {
         const MOE_TOP_K: usize = 2;
         const MOE_PAIRS: usize = 4;
         const MOE_SLOTS: usize = 5;
-        const BUCKET_N_COLS: usize = 20;
-        const BUCKET_PAIRS: usize = BUCKET_N_COLS * MOE_TOP_K; // 40 pairs
-        const Y_TOTAL_ROWS: usize = BUCKET_PAIRS; // 40 >= max(4, 9*3=27, 11*3=33, 40)
+        const BUCKET_N_COLS: usize = 36;
+        const BUCKET_PAIRS: usize = BUCKET_N_COLS * MOE_TOP_K; // 72 pairs
+        const Y_TOTAL_ROWS: usize = BUCKET_PAIRS; // 72 >= max(4, 9*3=27, 11*3=33, 72)
 
         let y_row_bytes = q8_1_row_bytes(IN_DIM).map_err(|e| e.to_string())?;
         let mut y_all = vec![0u8; Y_TOTAL_ROWS * y_row_bytes];
@@ -6241,9 +6365,9 @@ int main(int argc, char** argv) {
         let mut bucket_slots = [0u32; BUCKET_PAIRS];
         for (p, s) in bucket_slots.iter_mut().enumerate() {
             *s = match p {
-                0..=33 => 2, // 34 pairs -> 2 tiles (32 + 2)
-                34 | 35 => 0,
-                36 | 37 => 4,
+                0..=65 => 2, // 66 pairs -> 2 tiles (64 + 2)
+                66 | 67 => 0,
+                68 | 69 => 4,
                 _ => 3, // expert 1 has 0 pairs
             };
         }
@@ -6514,6 +6638,7 @@ struct dim3 { unsigned int x, y, z; };
 static dim3 blockIdx = {0, 0, 0};
 static dim3 blockDim = {32, 8, 1};
 static thread_local dim3 threadIdx = {0, 0, 0};
+struct alignas(16) float4 { float x, y, z, w; };
 float sm_collapsed[65536];
 
 static std::atomic<int> g_active_threads{256};
@@ -6542,8 +6667,9 @@ template <typename MaskT, typename T>
 inline T __shfl_sync(MaskT, T val, int src_lane, int width = 32) {
     uint32_t raw = 0;
     std::memcpy(&raw, &val, sizeof(T));
-    const unsigned int w = threadIdx.y;
-    const unsigned int lane = threadIdx.x;
+    const unsigned int lin = threadIdx.y * blockDim.x + threadIdx.x;
+    const unsigned int w = lin >> 5u;
+    const unsigned int lane = lin & 31u;
     g_shfl_bits[w][lane] = raw;
     g_warp_sync[w].arrive_and_wait();
     const unsigned int base = lane & ~(unsigned int)(width - 1);
@@ -6558,8 +6684,9 @@ template <typename MaskT, typename T>
 inline T __shfl_down_sync(MaskT, T val, unsigned int delta, int width = 32) {
     uint32_t raw = 0;
     std::memcpy(&raw, &val, sizeof(T));
-    const unsigned int w = threadIdx.y;
-    const unsigned int lane = threadIdx.x;
+    const unsigned int lin = threadIdx.y * blockDim.x + threadIdx.x;
+    const unsigned int w = lin >> 5u;
+    const unsigned int lane = lin & 31u;
     g_shfl_bits[w][lane] = raw;
     g_warp_sync[w].arrive_and_wait();
     const unsigned int sub = lane & (unsigned int)(width - 1);
@@ -6575,8 +6702,9 @@ template <typename MaskT, typename T>
 inline T __shfl_xor_sync(MaskT, T val, int lane_mask, int width = 32) {
     uint32_t raw = 0;
     std::memcpy(&raw, &val, sizeof(T));
-    const unsigned int w = threadIdx.y;
-    const unsigned int lane = threadIdx.x;
+    const unsigned int lin = threadIdx.y * blockDim.x + threadIdx.x;
+    const unsigned int w = lin >> 5u;
+    const unsigned int lane = lin & 31u;
     g_shfl_bits[w][lane] = raw;
     g_warp_sync[w].arrive_and_wait();
     const unsigned int partner = lane ^ ((unsigned int)lane_mask & (unsigned int)(width - 1));
@@ -6589,8 +6717,9 @@ inline T __shfl_xor_sync(MaskT, T val, int lane_mask, int width = 32) {
 
 template <typename MaskT>
 inline unsigned long long __ballot_sync(MaskT, int pred) {
-    const unsigned int w = threadIdx.y;
-    const unsigned int lane = threadIdx.x;
+    const unsigned int lin = threadIdx.y * blockDim.x + threadIdx.x;
+    const unsigned int w = lin >> 5u;
+    const unsigned int lane = lin & 31u;
     g_ballot_bits[w][lane] = pred ? 1u : 0u;
     g_warp_sync[w].arrive_and_wait();
     unsigned long long mask = 0ull;
@@ -6676,7 +6805,7 @@ int main(int argc, char** argv) {
     const u32 MULTI_K = 4u;
     const u32 HEAD_N_HEADS = 3u, HEAD_COLS_GEMV = 9u, HEAD_COLS_TILE = 11u;
     const u32 MOE_N_COLS = 2u, MOE_TOP_K = 2u, MOE_PAIRS = 4u, MOE_SLOTS = 5u;
-    const u32 BUCKET_PAIRS = 40u, BUCKET_MAX_TILES = 16u;
+    const u32 BUCKET_PAIRS = 72u, BUCKET_MAX_TILES = 16u;
     const size_t y_row_bytes = (size_t)(IN_DIM / 32u) * 36ull;
 
     std::vector<float> sm_x(SM_COLS * SM_N), sm_w(SM_N), sm_gate(SM_COLS * SM_N), sm_up(SM_COLS * SM_N);
@@ -6884,7 +7013,7 @@ int main(int argc, char** argv) {
 
         // 4. fwe_glm_head_int8_tile_*
         std::vector<float> ht_out(HEAD_COLS_TILE * HEAD_N_HEADS * OUT_DIM, -77.0f);
-        launch((OUT_DIM + 31u) / 32u, (HEAD_COLS_TILE + 31u) / 32u, HEAD_N_HEADS, 32u, 4u, [&]() {
+        launch((OUT_DIM + 63u) / 64u, (HEAD_COLS_TILE + 63u) / 64u, HEAD_N_HEADS, 32u, 8u, [&]() {
             switch (fi) {
                 case 0: fwe_glm_head_int8_tile_q8_0(bank.data(), y_all.data(), ht_out.data(), slot_stride, IN_DIM, OUT_DIM, HEAD_COLS_TILE, HEAD_N_HEADS); break;
                 case 1: fwe_glm_head_int8_tile_q4_k(bank.data(), y_all.data(), ht_out.data(), slot_stride, IN_DIM, OUT_DIM, HEAD_COLS_TILE, HEAD_N_HEADS); break;
@@ -6903,7 +7032,7 @@ int main(int argc, char** argv) {
         // 5. fwe_glm_moe_int8_tile_* (act_per_slot = 0 and 1)
         for (u32 aps = 0u; aps <= 1u; ++aps) {
             std::vector<float> mt_out(BUCKET_PAIRS * OUT_DIM, -77.0f);
-            launch((OUT_DIM + 31u) / 32u, BUCKET_MAX_TILES, 1u, 32u, 4u, [&]() {
+            launch((OUT_DIM + 63u) / 64u, BUCKET_MAX_TILES, 1u, 32u, 8u, [&]() {
                 switch (fi) {
                     case 0: fwe_glm_moe_int8_tile_q8_0(bank.data(), y_all.data(), b_pairs.data(), t_exp.data(), t_start.data(), t_cnt.data(), &total_tiles, mt_out.data(), slot_stride, IN_DIM, OUT_DIM, MOE_TOP_K, aps); break;
                     case 1: fwe_glm_moe_int8_tile_q4_k(bank.data(), y_all.data(), b_pairs.data(), t_exp.data(), t_start.data(), t_cnt.data(), &total_tiles, mt_out.data(), slot_stride, IN_DIM, OUT_DIM, MOE_TOP_K, aps); break;

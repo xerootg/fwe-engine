@@ -19,19 +19,87 @@
 // runs Steps 1-3 and Step 5 in exact lane order, while all `blockDim.y` warps parallelize the
 // independent value-channel rows `j = 0..head_dim` of Step 4. During multi-token prefill, when
 // `head_dim <= 128` and each warp owns at most 16 rows (`(head_dim + blockDim.y - 1) / blockDim.y
-// <= 16`), the recurrent state `S` stays 100% on-chip across the entire token sequence (up to 8
-// rows/warp in registers `s_reg` plus up to 8 rows/warp in `32 KiB` shared memory `sm_s_hi`: one
-// global load before `tok = 0` and one global store after `tok = n_tokens - 1`). Inactive lanes
-// (`lane >= head_dim` when `head_dim < 32`) contribute `+0.0f` to the 32-lane xor butterfly
-// reduction.
+// <= 16`), the recurrent state `S` stays 100% on-chip across the entire token sequence (up to 10
+// rows/warp in registers `s_reg` plus up to 6 rows/warp in `24 KiB` shared memory `sm_s_hi` for
+// `<= 30 KiB` total LDS per CTA so 2 CTAs co-reside per CU: one global load before `tok = 0` and
+// one global store after `tok = n_tokens - 1`). Inactive lanes (`lane >= head_dim` when
+// `head_dim < 32`) contribute `+0.0f` to the 32-lane xor butterfly reduction.
 
 #define GLM_KDA_CONV_HISTORY 3u
 #define GLM_KDA_CONV_KERNEL 4u
 #define GLM_KDA_MAX_HEAD_DIM 256u
 #define GLM_KDA_MAX_WARPS 8u
 #define GLM_KDA_ONCHIP_MAX_DIM 128u
-#define GLM_KDA_REG_MAX_ROWS 8u
-#define GLM_KDA_SMEM_MAX_ROWS 8u
+#define GLM_KDA_REG_MAX_ROWS 10u
+#define GLM_KDA_SMEM_MAX_ROWS 6u
+
+__device__ __forceinline__ i8 kda_ieee_round_ties_even_i8(float v) {
+    const u32 u = fwe_float_as_uint(v);
+    const u32 abs_u = u & 0x7fffffffu;
+    const bool neg = (u >> 31) != 0u;
+    if (abs_u > 0x7f800000u) return 0;
+    const int exp = (int)(abs_u >> 23) - 127;
+    if (exp < -1) return 0;
+    if (exp >= 7) return neg ? (i8)(-127) : (i8)127;
+    const u32 mant = (abs_u & 0x007fffffu) | 0x00800000u;
+    const u32 shift = (u32)(23 - exp);
+    const u32 int_part = (shift == 24u) ? 0u : (mant >> shift);
+    const u32 rem = (shift == 24u) ? mant : (mant & ((1u << shift) - 1u));
+    const u32 tie = 1u << (shift - 1u);
+    const bool round_up = (rem > tie) || ((rem == tie) && ((int_part & 1u) != 0u));
+    u32 mag = int_part + (round_up ? 1u : 0u);
+    if (mag > 127u) mag = 127u;
+    return neg ? (i8)(-(int)mag) : (i8)(int)mag;
+}
+
+__device__ __forceinline__ void kda_quantize_q8_1_warp(float v, u8* dst_block, u32 lane) {
+    const bool any_non_finite =
+        fwe_ballot_sync(FWE_FULL_MASK, fwe_isfinite_f32(v) ? 0 : 1) != 0ull;
+
+    const float abs_v = fwe_uint_as_float(fwe_float_as_uint(v) & 0x7fffffffu);
+    const float amax = fwe_warp_reduce_max_xor_f32(abs_v);
+    const float sum = fwe_warp_reduce_sum_xor_f32(v);
+
+    const float inv_127 = fwe_uint_as_float(0x3c010204u);
+    const float q0 = fwe_ieee_mul_f32(amax, inv_127);
+    const float rem = fwe_fma_f32(-127.0f, q0, amax);
+    const float d = fwe_fma_f32(rem, inv_127, q0);
+    const u16 d_f16 = fwe_f32_to_f16(d);
+
+    if (any_non_finite || ((d_f16 & 0x7c00u) == 0x7c00u)) {
+        if (lane == 0u) {
+            dst_block[0] = 0x00u;
+            dst_block[1] = 0x7eu;
+            dst_block[2] = 0x00u;
+            dst_block[3] = 0x7eu;
+        }
+        dst_block[4u + lane] = 0u;
+        return;
+    }
+
+    const u16 s_f16 = fwe_f32_to_f16(sum);
+    if (lane == 0u) {
+        dst_block[0] = (u8)(d_f16 & 0xffu);
+        dst_block[1] = (u8)(d_f16 >> 8);
+        dst_block[2] = (u8)(s_f16 & 0xffu);
+        dst_block[3] = (u8)(s_f16 >> 8);
+    }
+
+    i8 q = 0;
+    if (d != 0.0f) {
+        if (fwe_float_as_uint(d) < 0x00800000u) {
+            const float prescale = fwe_uint_as_float(0x4b800000u);
+            const float inv_d = fwe_ieee_rcp_f32(fwe_ieee_mul_f32(d, prescale));
+            q = kda_ieee_round_ties_even_i8(
+                fwe_ieee_mul_f32(fwe_ieee_mul_f32(v, prescale), inv_d)
+            );
+        } else {
+            const float inv_d = fwe_ieee_rcp_f32(d);
+            q = kda_ieee_round_ties_even_i8(fwe_ieee_mul_f32(v, inv_d));
+        }
+    }
+    dst_block[4u + lane] = (u8)q;
+}
 
 __device__ __forceinline__ float glm_kda_l2_eps() {
     return fwe_uint_as_float(0x358637bdu); // 1e-6f exact IEEE binary32
@@ -164,6 +232,7 @@ __device__ __forceinline__ void glm_kda_warp0_out(
     const float* __restrict__ out_gate_tok,
     const float* __restrict__ norm_w,
     float* __restrict__ gated_out_tok,
+    u8* __restrict__ y_q8_1_tok,
     u32 head,
     u32 head_dim,
     float rms_eps,
@@ -184,13 +253,14 @@ __device__ __forceinline__ void glm_kda_warp0_out(
         }
     }
 
-    // 5. Per-head output RMSNorm + sigmoid output gate.
+    // 5. Per-head output RMSNorm + sigmoid output gate (+ optional register Q8_1 quantization).
     const float o_sum_sq = fwe_warp_reduce_sum_xor_f32(o_sq);
     const float inv_d = fwe_ieee_rcp_f32((float)head_dim);
     const float mean = fwe_ieee_mul_f32(o_sum_sq, inv_d);
     const float inv_rms = fwe_ieee_rsqrt_f32(fwe_ieee_add_f32(mean, rms_eps));
 
     const u32 head_base = head * head_dim;
+    const bool do_q8_1 = (y_q8_1_tok != nullptr) && ((head_dim & 31u) == 0u);
     #pragma unroll
     for (u32 r = 0u; r < CHUNKS; ++r) {
         const u32 i = r * FWE_WARP + lane;
@@ -199,7 +269,15 @@ __device__ __forceinline__ void glm_kda_warp0_out(
             const float normed =
                 fwe_ieee_mul_f32(fwe_ieee_mul_f32(o_r[r], inv_rms), norm_w[i]);
             const float sig_z = glm_kda_sigmoid(out_gate_tok[c]);
-            gated_out_tok[c] = fwe_ieee_mul_f32(normed, sig_z);
+            const float gated_val = fwe_ieee_mul_f32(normed, sig_z);
+            gated_out_tok[c] = gated_val;
+            if (do_q8_1) {
+                kda_quantize_q8_1_warp(
+                    gated_val,
+                    y_q8_1_tok + (u64)((head_base >> 5u) + r) * 36ull,
+                    lane
+                );
+            }
         }
     }
 }
@@ -221,6 +299,7 @@ __device__ __forceinline__ void glm_kda_head_token_step_cta(
     const float* __restrict__ ssm_a,
     const float* __restrict__ norm_w,
     float* __restrict__ gated_out_tok,
+    u8* __restrict__ y_q8_1_tok,
     u32 head,
     u32 head_dim,
     u32 inner,
@@ -326,6 +405,7 @@ __device__ __forceinline__ void glm_kda_head_token_step_cta(
             out_gate_tok,
             norm_w,
             gated_out_tok,
+            y_q8_1_tok,
             head,
             head_dim,
             rms_eps,
@@ -352,6 +432,7 @@ __device__ __forceinline__ void glm_kda_head_prefill_loop_cta(
     const float* __restrict__ ssm_a,
     const float* __restrict__ norm_w,
     float* __restrict__ gated_out,
+    u8* __restrict__ y_q8_1_out,
     u32 head,
     u32 heads,
     u32 head_dim,
@@ -536,10 +617,14 @@ __device__ __forceinline__ void glm_kda_head_prefill_loop_cta(
                 __syncthreads();
 
                 if (warp == 0u) {
+                    u8* y_q8_1_tok = (y_q8_1_out != nullptr)
+                        ? (y_q8_1_out + (u64)tok * (u64)(inner / 32u) * 36ull)
+                        : nullptr;
                     glm_kda_warp0_out<CHUNKS>(
                         out_gate_proj + tok_inner_off,
                         norm_w,
                         gated_out + tok_inner_off,
+                        y_q8_1_tok,
                         head,
                         head_dim,
                         rms_eps,
@@ -588,6 +673,9 @@ __device__ __forceinline__ void glm_kda_head_prefill_loop_cta(
     for (u32 tok = 0u; tok < n_tokens; ++tok) {
         const u64 tok_inner_off = (u64)tok * (u64)inner;
         const u64 tok_heads_off = (u64)tok * (u64)heads;
+        u8* y_q8_1_tok = (y_q8_1_out != nullptr)
+            ? (y_q8_1_out + (u64)tok * (u64)(inner / 32u) * 36ull)
+            : nullptr;
         glm_kda_head_token_step_cta<CHUNKS>(
             conv_slot,
             state_head,
@@ -604,6 +692,7 @@ __device__ __forceinline__ void glm_kda_head_prefill_loop_cta(
             ssm_a,
             norm_w,
             gated_out + tok_inner_off,
+            y_q8_1_tok,
             head,
             head_dim,
             inner,
@@ -723,6 +812,106 @@ extern "C" __global__ __launch_bounds__(256) void fwe_glm_kda_step_batch(
         ssm_a,
         norm_w,
         gated_out + tok_inner_off,
+        nullptr,
+        head,
+        head_dim,
+        inner,
+        gate_bound,
+        rms_eps,
+        lane,
+        warp,
+        n_warps,
+        sm_q,
+        sm_k,
+        sm_v,
+        sm_decay,
+        sm_o,
+        sm_scalars
+    );
+}
+
+// Batched multi-sequence single-token decode with fused register-level Q8_1 output quantization.
+extern "C" __global__ __launch_bounds__(256) void fwe_glm_kda_step_batch_q8_1(
+    float* __restrict__ conv_arena,
+    float* __restrict__ state_arena,
+    const u32* __restrict__ slot_ids,
+    const float* __restrict__ q_proj,
+    const float* __restrict__ k_proj,
+    const float* __restrict__ v_proj,
+    const float* __restrict__ f_proj,
+    const float* __restrict__ beta_proj,
+    const float* __restrict__ out_gate_proj,
+    const float* __restrict__ q_conv_w,
+    const float* __restrict__ k_conv_w,
+    const float* __restrict__ v_conv_w,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ norm_w,
+    float* __restrict__ gated_out,
+    u8* __restrict__ y_q8_1_out,
+    u32 heads,
+    u32 head_dim,
+    u32 k_cols,
+    float gate_bound,
+    float rms_eps
+) {
+    if (blockDim.x != FWE_WARP || blockDim.y == 0u || blockDim.y > GLM_KDA_MAX_WARPS || blockDim.z != 1u) {
+        return;
+    }
+    const u32 lane = threadIdx.x;
+    const u32 warp = threadIdx.y;
+    const u32 n_warps = blockDim.y;
+    const u32 work_id = blockIdx.x;
+    const u64 total_work = (u64)k_cols * (u64)heads;
+    if ((u64)work_id >= total_work || heads == 0u || head_dim == 0u || head_dim > GLM_KDA_MAX_HEAD_DIM) {
+        return;
+    }
+
+    __shared__ float sm_q[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_k[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_v[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_decay[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_o[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_scalars[2];
+
+    const u32 col = work_id / heads;
+    const u32 head = work_id - col * heads;
+    const u32 slot = slot_ids[col];
+    const u32 inner = heads * head_dim;
+
+    const u64 conv_slot_stride = 3ull * (u64)inner * (u64)GLM_KDA_CONV_HISTORY;
+    const u64 head_state_stride = (u64)head_dim * (u64)head_dim;
+    const u64 state_slot_stride = (u64)heads * head_state_stride;
+
+    float* conv_slot = conv_arena + (u64)slot * conv_slot_stride;
+    float* state_head =
+        state_arena + (u64)slot * state_slot_stride + (u64)head * head_state_stride;
+
+    const u64 tok_inner_off = (u64)col * (u64)inner;
+    const u64 tok_heads_off = (u64)col * (u64)heads;
+    u8* y_q8_1_tok = (y_q8_1_out != nullptr)
+        ? (y_q8_1_out + (u64)col * (u64)(inner / 32u) * 36ull)
+        : nullptr;
+
+    GLM_KDA_DISPATCH_CHUNKS(
+        head_dim,
+        glm_kda_head_token_step_cta,
+        conv_slot,
+        state_head,
+        q_proj + tok_inner_off,
+        k_proj + tok_inner_off,
+        v_proj + tok_inner_off,
+        f_proj + tok_inner_off,
+        beta_proj + tok_heads_off,
+        out_gate_proj + tok_inner_off,
+        q_conv_w,
+        k_conv_w,
+        v_conv_w,
+        dt_bias,
+        ssm_a,
+        norm_w,
+        gated_out + tok_inner_off,
+        y_q8_1_tok,
         head,
         head_dim,
         inner,
@@ -816,6 +1005,99 @@ extern "C" __global__ __launch_bounds__(256) void fwe_glm_kda_prefill_seq(
         ssm_a,
         norm_w,
         gated_out,
+        nullptr,
+        head,
+        heads,
+        head_dim,
+        inner,
+        n_tokens,
+        gate_bound,
+        rms_eps,
+        lane,
+        warp,
+        n_warps,
+        sm_q,
+        sm_k,
+        sm_v,
+        sm_decay,
+        sm_o,
+        sm_scalars,
+        sm_s_hi
+    );
+}
+
+// Multi-token sequence prefill on one sequence slot (`slot_id`) with fused Q8_1 output.
+extern "C" __global__ __launch_bounds__(256) void fwe_glm_kda_prefill_seq_q8_1(
+    float* __restrict__ conv_arena,
+    float* __restrict__ state_arena,
+    u32 slot_id,
+    const float* __restrict__ q_proj,
+    const float* __restrict__ k_proj,
+    const float* __restrict__ v_proj,
+    const float* __restrict__ f_proj,
+    const float* __restrict__ beta_proj,
+    const float* __restrict__ out_gate_proj,
+    const float* __restrict__ q_conv_w,
+    const float* __restrict__ k_conv_w,
+    const float* __restrict__ v_conv_w,
+    const float* __restrict__ dt_bias,
+    const float* __restrict__ ssm_a,
+    const float* __restrict__ norm_w,
+    float* __restrict__ gated_out,
+    u8* __restrict__ y_q8_1_out,
+    u32 heads,
+    u32 head_dim,
+    u32 n_tokens,
+    float gate_bound,
+    float rms_eps
+) {
+    if (blockDim.x != FWE_WARP || blockDim.y == 0u || blockDim.y > GLM_KDA_MAX_WARPS || blockDim.z != 1u) {
+        return;
+    }
+    const u32 lane = threadIdx.x;
+    const u32 warp = threadIdx.y;
+    const u32 n_warps = blockDim.y;
+    const u32 head = blockIdx.x;
+    if (head >= heads || n_tokens == 0u || head_dim == 0u || head_dim > GLM_KDA_MAX_HEAD_DIM) {
+        return;
+    }
+
+    __shared__ float sm_s_hi[GLM_KDA_SMEM_MAX_ROWS * GLM_KDA_MAX_WARPS * GLM_KDA_ONCHIP_MAX_DIM];
+    __shared__ float sm_q[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_k[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_v[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_decay[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_o[GLM_KDA_MAX_HEAD_DIM];
+    __shared__ float sm_scalars[2];
+
+    const u32 inner = heads * head_dim;
+    const u64 conv_slot_stride = 3ull * (u64)inner * (u64)GLM_KDA_CONV_HISTORY;
+    const u64 head_state_stride = (u64)head_dim * (u64)head_dim;
+    const u64 state_slot_stride = (u64)heads * head_state_stride;
+
+    float* conv_slot = conv_arena + (u64)slot_id * conv_slot_stride;
+    float* state_head =
+        state_arena + (u64)slot_id * state_slot_stride + (u64)head * head_state_stride;
+
+    GLM_KDA_DISPATCH_CHUNKS(
+        head_dim,
+        glm_kda_head_prefill_loop_cta,
+        conv_slot,
+        state_head,
+        q_proj,
+        k_proj,
+        v_proj,
+        f_proj,
+        beta_proj,
+        out_gate_proj,
+        q_conv_w,
+        k_conv_w,
+        v_conv_w,
+        dt_bias,
+        ssm_a,
+        norm_w,
+        gated_out,
+        y_q8_1_out,
         head,
         heads,
         head_dim,
