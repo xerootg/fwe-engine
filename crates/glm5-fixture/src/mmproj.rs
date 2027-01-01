@@ -181,7 +181,7 @@ fn build_mmproj(overrides: &MmprojOverrides) -> Result<(Vec<OwnedTensor>, Vec<u8
         GgufKv::Str("general.architecture", "clip"),
         GgufKv::Str("general.type", "mmproj"),
         GgufKv::Str("general.name", "tiny glm5v mmproj fixture"),
-        GgufKv::U32("general.file_type", 16), // MOSTLY_BF16
+        GgufKv::U32("general.file_type", 32), // LLAMA_FTYPE_MOSTLY_BF16
         GgufKv::Bool("clip.has_vision_encoder", true),
         GgufKv::Bool("clip.has_audio_encoder", false),
         GgufKv::Str("clip.projector_type", overrides.projector_type),
