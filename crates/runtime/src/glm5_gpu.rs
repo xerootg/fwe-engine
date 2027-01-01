@@ -9407,7 +9407,7 @@ mod tests {
     }
 
     #[test]
-    fn gpu_executor_pass4_single_token_prefill_multistrip_mla_k1_gate_and_scratch()
+    fn gpu_executor_single_token_prefill_multistrip_mla_k1_gate_and_scratch()
     -> Result<(), Box<dyn std::error::Error>> {
         let cfg = mock_tiny_config()?;
         let policy = Glm5GpuPrefillPolicy::default();
@@ -9518,10 +9518,10 @@ mod tests {
             assert!(gpu_w.executor.backend().multi_gemv_k1_launches > 0);
         }
 
-        // 4. Production `GLM-5.3-Flash` at `max_cols = 2,048` adds 0 extra bytes over Pass 3:
-        //    KDA fits inside MoE (`kda_end <= moe_end`), and DSA with aliased pre/post-MLA
-        //    regions plus stripped `mla_scores` is strictly smaller than Pass 3's unaliased
-        //    DSA phase (`dsa_end <= pass3_dsa_bytes`).
+        // 4. Production `GLM-5.3-Flash` at `max_cols = 2,048`: the KDA phase (with its prefill
+        //    stage buffers) fits inside the MoE phase (`kda_end <= moe_end`), and the DSA phase
+        //    with aliased pre/post-MLA regions plus strip-sized `mla_scores` is no larger than
+        //    its slices laid out back to back without aliasing.
         {
             let prod_cfg = Glm5Config::glm5_3_flash()?;
             let max_seq_len = 131_072usize;
@@ -9576,9 +9576,8 @@ mod tests {
                 kda_end <= moe_end,
                 "production KDA phase ({kda_end}) must fit inside MoE phase ({moe_end})"
             );
-            // Pass 3 unaliased DSA arena bytes at `max_seq_len = 131_072, max_cols = 2_048`
-            // (all 16 pre-Pass-4 DSA slices laid out sequentially without pre/post aliasing).
-            let mut pass3_dsa_cur = ArenaCursor::default();
+            // Every DSA slice except `mla_scores`, laid out back to back without aliasing.
+            let mut unaliased_dsa_cur = ArenaCursor::default();
             let mla = prod_cfg.mla();
             let idx = prod_cfg.indexer();
             for elems in [
@@ -9599,17 +9598,17 @@ mod tests {
                 max_cols * mla.heads() * mla.latent(),
                 max_cols * mla.heads() * mla.value_dim(),
             ] {
-                pass3_dsa_cur.reserve_f32(elems)?;
+                unaliased_dsa_cur.reserve_f32(elems)?;
             }
-            let pass3_sublayer_arena = pass3_dsa_cur.total_bytes().max(moe_end);
+            let unaliased_sublayer_arena = unaliased_dsa_cur.total_bytes().max(moe_end);
             assert!(
-                dsa_end <= pass3_dsa_cur.total_bytes(),
-                "production DSA phase ({dsa_end}) must not exceed Pass 3 DSA ({})",
-                pass3_dsa_cur.total_bytes()
+                dsa_end <= unaliased_dsa_cur.total_bytes(),
+                "production DSA phase ({dsa_end}) must not exceed its unaliased slices ({})",
+                unaliased_dsa_cur.total_bytes()
             );
             assert!(
-                layout.sublayer_arena_bytes <= pass3_sublayer_arena,
-                "production sublayer arena ({}) must add 0 extra bytes over Pass 3 ({pass3_sublayer_arena})",
+                layout.sublayer_arena_bytes <= unaliased_sublayer_arena,
+                "production sublayer arena ({}) must not exceed the unaliased layout ({unaliased_sublayer_arena})",
                 layout.sublayer_arena_bytes
             );
             assert_eq!(
