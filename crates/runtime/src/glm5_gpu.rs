@@ -7869,7 +7869,11 @@ mod tests {
                     for col in 0..k_cols {
                         let slot = sids[col] as usize;
                         let query_pos = pos[col] as usize;
-                        let n_lim = (sel_cnts[col] as usize).min(ms_active);
+                        assert!(
+                            sel_cnts[col] as usize <= ms_active,
+                            "max_sel_active must cover every selected token"
+                        );
+                        let n_lim = sel_cnts[col] as usize;
                         let slot_base = slot * max_tok * latent;
                         let sel_list = &sel_toks[col * ms_stride..(col + 1) * ms_stride];
                         for (i, &tok_u32) in sel_list.iter().enumerate().take(n_lim) {
@@ -7926,7 +7930,11 @@ mod tests {
                     let mut acc = vec![0.0_f32; latent];
                     for col in 0..k_cols {
                         let slot = sids[col] as usize;
-                        let n_lim = (sel_cnts[col] as usize).min(ms_active);
+                        assert!(
+                            sel_cnts[col] as usize <= ms_active,
+                            "max_sel_active must cover every selected token"
+                        );
+                        let n_lim = sel_cnts[col] as usize;
                         let slot_base = slot * max_tok * latent;
                         let sel_list = &sel_toks[col * ms_stride..(col + 1) * ms_stride];
                         for h in 0..n_heads {
