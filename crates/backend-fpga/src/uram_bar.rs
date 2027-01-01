@@ -727,6 +727,7 @@ mod linux {
         ddr4_cursor: u64,
         seq_next: u16,
         poisoned_in_flight: bool,
+        bridge_poisoned_in_flight: bool,
         remote_peer: Option<RemotePeerState>,
         stage_scratch: Vec<u8>,
         remote_stage_scratch: Vec<u8>,
@@ -753,6 +754,9 @@ mod linux {
 
     impl Drop for UramBarEngine {
         fn drop(&mut self) {
+            if self.bridge_poisoned_in_flight {
+                let _ = self.abort_and_drain_remote_bridge();
+            }
             if self.poisoned_in_flight {
                 let _ = self.ensure_idle();
             }
@@ -865,6 +869,7 @@ mod linux {
                 ddr4_cursor: 0,
                 seq_next: 1,
                 poisoned_in_flight: false,
+                bridge_poisoned_in_flight: false,
                 remote_peer: None,
                 stage_scratch: vec![0u8; URAM_STAGE_BYTES],
                 remote_stage_scratch: vec![0u8; URAM_DUAL_STAGE_HALF_BYTES],
@@ -1203,6 +1208,7 @@ mod linux {
             loop {
                 let st = self.read_qsfp_reg(qsfp_reg::REM_STATUS);
                 if (st & REM_STATUS_BUSY) == 0 {
+                    self.bridge_poisoned_in_flight = false;
                     return Ok(());
                 }
                 if Instant::now() >= deadline {
@@ -1222,7 +1228,7 @@ mod linux {
             op_label: &'static str,
         ) -> Result<(), UramBarError> {
             let st = self.read_qsfp_reg(qsfp_reg::REM_STATUS);
-            if (st & REM_STATUS_BUSY) == 0 {
+            if !self.bridge_poisoned_in_flight && (st & REM_STATUS_BUSY) == 0 {
                 return Ok(());
             }
             self.abort_and_drain_remote_bridge().map_err(|_| {
@@ -1244,6 +1250,7 @@ mod linux {
             loop {
                 let st = self.read_qsfp_reg(qsfp_reg::REM_STATUS);
                 if (st & REM_STATUS_BUSY) == 0 {
+                    self.bridge_poisoned_in_flight = false;
                     let retries = u64::from((st >> 8) & 0xFF);
                     self.stats.remote_retries = self.stats.remote_retries.saturating_add(retries);
                     if (st & REM_STATUS_DONE) != 0 && (st & REM_STATUS_ERR_MASK) == 0 {
@@ -1273,6 +1280,7 @@ mod linux {
             self.ensure_remote_bridge_idle("REMOTE_AXIL_READ")?;
             let addr = (BAR0_ENGINE_BASE + engine_offset) as u32;
             self.write_qsfp_reg(qsfp_reg::REM_REM_ADDR, addr);
+            self.bridge_poisoned_in_flight = true;
             self.write_qsfp_reg(qsfp_reg::REM_CTRL, REM_CTRL_START | REM_OP_AXIL_READ);
             self.wait_remote_bridge_cmd("REMOTE_AXIL_READ", DEFAULT_REMOTE_RPC_TIMEOUT)?;
             Ok(self.read_qsfp_reg(qsfp_reg::REM_AXIL_RDATA))
@@ -1287,6 +1295,7 @@ mod linux {
             let addr = (BAR0_ENGINE_BASE + engine_offset) as u32;
             self.write_qsfp_reg(qsfp_reg::REM_REM_ADDR, addr);
             self.write_qsfp_reg(qsfp_reg::REM_AXIL_WDATA, val);
+            self.bridge_poisoned_in_flight = true;
             self.write_qsfp_reg(qsfp_reg::REM_CTRL, REM_CTRL_START | REM_OP_AXIL_WRITE);
             self.wait_remote_bridge_cmd("REMOTE_AXIL_WRITE", DEFAULT_REMOTE_RPC_TIMEOUT)?;
             Ok(())
@@ -1305,6 +1314,7 @@ mod linux {
             self.write_qsfp_reg(qsfp_reg::REM_LOC_ADDR, local_axi_addr);
             self.write_qsfp_reg(qsfp_reg::REM_REM_ADDR, remote_axi_addr);
             self.write_qsfp_reg(qsfp_reg::REM_BYTE_LEN, byte_len);
+            self.bridge_poisoned_in_flight = true;
             self.write_qsfp_reg(qsfp_reg::REM_CTRL, REM_CTRL_START | REM_OP_AXI_WRITE);
             self.wait_remote_bridge_cmd("REMOTE_AXI_WRITE", DEFAULT_BATCH_TIMEOUT)?;
             Ok(())
@@ -1323,6 +1333,7 @@ mod linux {
             self.write_qsfp_reg(qsfp_reg::REM_LOC_ADDR, local_axi_addr);
             self.write_qsfp_reg(qsfp_reg::REM_REM_ADDR, remote_axi_addr);
             self.write_qsfp_reg(qsfp_reg::REM_BYTE_LEN, byte_len);
+            self.bridge_poisoned_in_flight = true;
             self.write_qsfp_reg(qsfp_reg::REM_CTRL, REM_CTRL_START | REM_OP_AXI_READ);
             self.wait_remote_bridge_cmd("REMOTE_AXI_READ", DEFAULT_BATCH_TIMEOUT)?;
             Ok(())
@@ -1344,6 +1355,7 @@ mod linux {
                     "remote URAM forward length must be 32-byte aligned within URAM_STREAM_WEIGHT_BYTES",
                 ));
             }
+            self.ensure_idle()?;
             self.ensure_remote_idle()?;
             self.remote_axi_write(URAM_AXI_BASE, URAM_AXI_BASE, byte_len as u32)
         }
@@ -1375,6 +1387,12 @@ mod linux {
                     status: st,
                     q_status: qs,
                 });
+            }
+            if self.bridge_poisoned_in_flight
+                || (self.remote_peer.is_some()
+                    && (self.read_qsfp_reg(qsfp_reg::REM_STATUS) & REM_STATUS_BUSY) != 0)
+            {
+                self.ensure_remote_bridge_idle("LOCAL_BUFFER_REUSE")?;
             }
             Ok(())
         }
@@ -1724,6 +1742,7 @@ mod linux {
                 .ddr4_cursor;
             let mut off = 0usize;
             while off < aligned_len {
+                self.ensure_remote_bridge_idle("REMOTE_AXI_WRITE")?;
                 let chunk = (aligned_len - off).min(REMOTE_UPLOAD_STAGE_DDR4_BYTES);
                 self.h2c
                     .write_all_at(
@@ -1843,9 +1862,10 @@ mod linux {
             }
 
             let t0 = Instant::now();
-            if !local_slices.is_empty() {
-                self.ensure_idle()?;
-            }
+            // Always drain local engine + 100G bridge even when `local_slices` is empty, because
+            // remote batches stage descriptors/activations and receive results via local BAR4
+            // mirror halves that overlap a single-card batch's full staging/result arenas.
+            self.ensure_idle()?;
             self.ensure_remote_idle()?;
             let (rem_q_depth, rem_seq_base) = {
                 let peer = self

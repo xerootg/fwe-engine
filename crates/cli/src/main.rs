@@ -3698,7 +3698,8 @@ fn cmd_verify_fpga(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     //    `M9` `100G` QSFP28 remote peer card is linked — concurrent 2-card DDR4 + zero-MIG `100G`
     //    UltraRAM forwarding bit-exactness across all `MAX_VERIFY_COLUMNS` activation columns.
     drop(fpga);
-    if let Ok(bdf) = fwe_backend_fpga::resolve_xdma_pci_bdf(&dev_prefix) {
+    {
+        let bdf = fwe_backend_fpga::resolve_xdma_pci_bdf(&dev_prefix)?;
         match fwe_backend_fpga::UramBarEngine::open(&dev_prefix, &bdf) {
             Err(
                 fwe_backend_fpga::UramBarError::MissingUramCapability { .. }
@@ -3781,29 +3782,33 @@ fn cmd_verify_fpga(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                         let rem_uram_slice =
                             fwe_backend_fpga::EngineWeightSlice::in_remote_uram(0, fpga_n, sb)?;
                         let mut rem_uram_out = vec![0.0_f32; fpga_n];
-                        loc_out.fill(f32::NAN);
-                        uram_eng.execute_dual_k1_slices(
-                            &[loc_uram_slice],
-                            &acts[..sb],
-                            &[rem_uram_slice],
-                            &acts[..sb],
-                            sb,
-                            false,
-                            &mut loc_out,
-                            &mut rem_uram_out,
-                        )?;
-                        for r in 0..fpga_n {
-                            let e = expected[r];
-                            if loc_out[r].to_bits() != e.to_bits()
-                                || rem_uram_out[r].to_bits() != e.to_bits()
-                            {
-                                return Err(format!(
-                                    "Dual-FPGA 100G UltraRAM forward mismatch at row={r}: expected 0x{:08x}, loc=0x{:08x}, rem=0x{:08x}",
-                                    e.to_bits(),
-                                    loc_out[r].to_bits(),
-                                    rem_uram_out[r].to_bits()
-                                )
-                                .into());
+                        for c in 0..MAX_VERIFY_COLUMNS {
+                            let a_col = &acts[c * sb..(c + 1) * sb];
+                            loc_out.fill(f32::NAN);
+                            rem_uram_out.fill(f32::NAN);
+                            uram_eng.execute_dual_k1_slices(
+                                &[loc_uram_slice],
+                                a_col,
+                                &[rem_uram_slice],
+                                a_col,
+                                sb,
+                                false,
+                                &mut loc_out,
+                                &mut rem_uram_out,
+                            )?;
+                            for r in 0..fpga_n {
+                                let e = expected[c * rows + r];
+                                if loc_out[r].to_bits() != e.to_bits()
+                                    || rem_uram_out[r].to_bits() != e.to_bits()
+                                {
+                                    return Err(format!(
+                                        "Dual-FPGA 100G UltraRAM forward mismatch at col={c}, row={r}: expected 0x{:08x}, loc=0x{:08x}, rem=0x{:08x}",
+                                        e.to_bits(),
+                                        loc_out[r].to_bits(),
+                                        rem_uram_out[r].to_bits()
+                                    )
+                                    .into());
+                                }
                             }
                         }
                     }
