@@ -924,6 +924,12 @@ mod linux {
             {
                 return;
             }
+            // A bridge transfer left running by a previous process may still touch local BAR4
+            // staging/result buffers. Record it before any link-dependent early return, so
+            // `ensure_idle` and `Drop` drain it even when no peer is attached.
+            if (self.read_qsfp_reg(qsfp_reg::REM_STATUS) & REM_STATUS_BUSY) != 0 {
+                self.bridge_poisoned_in_flight = true;
+            }
             let mut link_st = self.read_qsfp_reg(qsfp_reg::LINK_STATUS);
             let mod_present = (link_st & QSFP_LINK_MOD_PRSN_L_BIT) == 0;
             if !mod_present {
