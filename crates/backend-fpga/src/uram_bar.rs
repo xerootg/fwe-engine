@@ -31,11 +31,17 @@ use core::fmt;
 
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
 
+use crate::format::{FormatError, burst_weight_byte_len};
+// Only the stage encoder uses these; it is compiled where its callers are (Linux 64-bit) and in
+// tests.
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
 use crate::format::{
-    FPGA_AXI_BEAT_BYTES, FPGA_MAX_SUPER_BLOCKS, FPGA_ROWS_PER_GROUP, FormatError,
-    activation_blob_len, burst_weight_byte_len, pack_q8_k_activation_region,
+    FPGA_AXI_BEAT_BYTES, FPGA_MAX_SUPER_BLOCKS, FPGA_ROWS_PER_GROUP, activation_blob_len,
+    pack_q8_k_activation_region,
 };
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
 use crate::queue::{QUEUE_DESC_BYTES, QueueDescriptor};
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
 use crate::xdma::DDR4_WEIGHT_REGION_END;
 
 /// Engine AXI base address of Port B of the `2.00 MiB` UltraRAM slave.
@@ -354,6 +360,7 @@ pub struct UramBarStats {
     pub remote_retries: u64,
 }
 
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
 #[derive(Debug)]
 struct EncodedStagePlan {
     stage_len: usize,
@@ -366,6 +373,7 @@ struct EncodedStagePlan {
 /// Validates and encodes a `K = 1` descriptor + `Q8_K` activation batch for `expected_card` into
 /// `stage_buf[..stage_cap]`, targeting engine `stage_axi_base` (`0x8019_8000`) and `res_axi_base`
 /// (`0x801C_0000`) within `res_cap` bytes.
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
 #[allow(clippy::too_many_arguments)]
 fn encode_k1_stage_buffer(
     expected_card: FpgaCardId,
