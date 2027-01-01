@@ -48,17 +48,50 @@ pub mod vision_shape {
 
 /// Builds the tiny `glm5v` mmproj GGUF in memory.
 pub fn tiny_glm5v_mmproj_gguf() -> Result<Vec<u8>, GgufError> {
-    build_mmproj_gguf("glm5v", vision_shape::PROJECTION_DIM, None, None)
+    Ok(build_mmproj(&MmprojOverrides::default())?.1)
 }
 
-/// Internal builder whose knobs the negative tests drive: a wrong projector type, a metadata
-/// projection width inconsistent with the tensors, or a dropped tensor.
-fn build_mmproj_gguf(
-    projector_type: &str,
-    projection_dim: u64,
+/// Knobs the negative tests drive: each field breaks one invariant of an otherwise
+/// well-formed tiny projector file.
+#[derive(Debug, Clone, Copy)]
+struct MmprojOverrides {
+    /// `clip.projector_type` (the valid file carries `"glm5v"`).
+    projector_type: &'static str,
+    /// Width the merger tensors and the metadata both carry (the valid file carries
+    /// [`vision_shape::PROJECTION_DIM`]).
+    projection_dim: Option<u64>,
+    /// Metadata `clip.vision.projection_dim` written inconsistent with the tensors.
     metadata_projection_dim: Option<u64>,
-    drop_tensor: Option<&str>,
-) -> Result<Vec<u8>, GgufError> {
+    /// One tensor to drop from the directory.
+    drop_tensor: Option<&'static str>,
+    /// Storage type forced onto one named tensor, e.g. a quantized one.
+    tensor_type_override: Option<(&'static str, GgmlType)>,
+    /// Tensor whose two dims are swapped: same element count, wrong shape.
+    transposed_tensor: Option<&'static str>,
+    /// Element count of `clip.vision.image_mean` (the valid file carries 3).
+    image_mean_len: Option<usize>,
+    /// Metadata `clip.vision.block_count` override.
+    block_count: Option<u64>,
+}
+
+impl Default for MmprojOverrides {
+    fn default() -> Self {
+        Self {
+            projector_type: "glm5v",
+            projection_dim: None,
+            metadata_projection_dim: None,
+            drop_tensor: None,
+            tensor_type_override: None,
+            transposed_tensor: None,
+            image_mean_len: None,
+            block_count: None,
+        }
+    }
+}
+
+/// Builds the tiny projector as its tensor list plus the serialized GGUF, so tests can check
+/// payloads against the directory's recorded offsets.
+fn build_mmproj(overrides: &MmprojOverrides) -> Result<(Vec<OwnedTensor>, Vec<u8>), GgufError> {
     use vision_shape as vs;
 
     let mut rng = Generator::new(SEED ^ 0x6d6d_7072_6f6a_5f64);
@@ -96,7 +129,9 @@ fn build_mmproj_gguf(
     }
     t.push(bf16_tensor(&mut rng, "v.post_ln.weight".into(), &[n]));
 
-    let p = projection_dim;
+    let p = overrides
+        .projection_dim
+        .unwrap_or(vision_shape::PROJECTION_DIM);
     let mf = vs::MERGER_FFN_LENGTH;
     t.push(rng.f32_tensor(
         "mm.patch_merger.weight".into(),
@@ -111,8 +146,23 @@ fn build_mmproj_gguf(
     t.push(bf16_tensor(&mut rng, "mm.up.weight".into(), &[p, mf]));
     t.push(bf16_tensor(&mut rng, "mm.down.weight".into(), &[mf, p]));
 
-    if let Some(drop) = drop_tensor {
+    if let Some(drop) = overrides.drop_tensor {
         t.retain(|tensor| tensor.name != drop);
+    }
+    if let Some((name, ggml_type)) = overrides.tensor_type_override {
+        let tensor = t
+            .iter_mut()
+            .find(|tensor| tensor.name == name)
+            .ok_or(GgufError::MissingTensor(name.to_owned()))?;
+        tensor.ggml_type = ggml_type;
+        tensor.payload = vec![0u8; ggml_type.tensor_byte_len(&tensor.dims)? as usize];
+    }
+    if let Some(name) = overrides.transposed_tensor {
+        let tensor = t
+            .iter_mut()
+            .find(|tensor| tensor.name == name)
+            .ok_or(GgufError::MissingTensor(name.to_owned()))?;
+        tensor.dims.swap(0, 1);
     }
     let data: Vec<GgufTensorData<'_>> = t
         .iter()
@@ -124,8 +174,9 @@ fn build_mmproj_gguf(
         })
         .collect();
 
-    let mean = [0.481_454_66f32, 0.457_827_5, 0.408_210_73];
     let std = [0.268_629_55f32, 0.261_302_6, 0.275_777_1];
+    let mut mean = vec![0.481_454_66f32, 0.457_827_5, 0.408_210_73];
+    mean.resize(overrides.image_mean_len.unwrap_or(3), 0.25);
     let kvs = [
         GgufKv::Str("general.architecture", "clip"),
         GgufKv::Str("general.type", "mmproj"),
@@ -133,7 +184,7 @@ fn build_mmproj_gguf(
         GgufKv::U32("general.file_type", 16), // MOSTLY_BF16
         GgufKv::Bool("clip.has_vision_encoder", true),
         GgufKv::Bool("clip.has_audio_encoder", false),
-        GgufKv::Str("clip.projector_type", projector_type),
+        GgufKv::Str("clip.projector_type", overrides.projector_type),
         GgufKv::Bool("clip.use_silu", true),
         GgufKv::U32("clip.vision.image_size", u32_of(vs::IMAGE_SIZE)?),
         GgufKv::U32("clip.vision.patch_size", u32_of(vs::PATCH_SIZE)?),
@@ -149,12 +200,15 @@ fn build_mmproj_gguf(
             "clip.vision.feed_forward_length",
             u32_of(vs::FEED_FORWARD_LENGTH)?,
         ),
-        GgufKv::U32("clip.vision.block_count", u32_of(vs::BLOCK_COUNT)?),
+        GgufKv::U32(
+            "clip.vision.block_count",
+            u32_of(overrides.block_count.unwrap_or(vs::BLOCK_COUNT))?,
+        ),
         GgufKv::U32("clip.vision.attention.head_count", u32_of(vs::HEAD_COUNT)?),
         GgufKv::F32("clip.vision.attention.layer_norm_epsilon", 1e-5),
         GgufKv::U32(
             "clip.vision.projection_dim",
-            u32_of(metadata_projection_dim.unwrap_or(p))?,
+            u32_of(overrides.metadata_projection_dim.unwrap_or(p))?,
         ),
         GgufKv::U32(
             "clip.vision.image_min_pixels",
@@ -170,7 +224,7 @@ fn build_mmproj_gguf(
     ];
     let mut out = Vec::new();
     write_gguf(&mut out, &kvs, &data)?;
-    Ok(out)
+    Ok((t, out))
 }
 
 /// `u64` -> `u32` for the metadata keys the reference stores as `u32`.
@@ -198,14 +252,22 @@ fn bf16_tensor(rng: &mut Generator, name: String, dims: &[u64]) -> OwnedTensor {
 mod tests {
     use super::*;
     use crate::fnv1a64;
-    use fwe_formats::gguf::GgufFile;
+    use fwe_core::quant::bf16_to_f32;
+    use fwe_formats::gguf::{GgufError, GgufFile, MAX_MODEL_LAYERS, ShardedGgufFile};
     use std::io::Write;
 
     fn write_fixture() -> Result<(tempfile::TempDir, std::path::PathBuf), Box<dyn std::error::Error>>
     {
+        write_bytes("mmproj.gguf", &tiny_glm5v_mmproj_gguf()?)
+    }
+
+    fn write_bytes(
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<(tempfile::TempDir, std::path::PathBuf), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        let path = dir.path().join("mmproj.gguf");
-        std::fs::File::create(&path)?.write_all(&tiny_glm5v_mmproj_gguf()?)?;
+        let path = dir.path().join(name);
+        std::fs::File::create(&path)?.write_all(bytes)?;
         Ok((dir, path))
     }
 
@@ -231,8 +293,12 @@ mod tests {
         assert_eq!(cfg.block_count(), 2);
         assert_eq!(cfg.projection_dim(), shape::N_EMBD as u32);
         assert_eq!(cfg.merger_ffn_length(), 384);
+        // The checkpoint carries 8000 tokens' worth of pixels; the active budget the
+        // preprocessor enforces starts at the reference server's 46*46-token default.
+        assert_eq!(cfg.model_min_pixels(), 12_544);
+        assert_eq!(cfg.model_max_pixels(), 6_272_000);
         assert_eq!(cfg.image_min_pixels(), 12_544);
-        assert_eq!(cfg.image_max_pixels(), 6_272_000);
+        assert_eq!(cfg.image_max_pixels(), 1_658_944);
         assert_eq!(cfg.swiglu_clamp(), 10.0);
         assert_eq!(cfg.rope_theta(), 10_000.0);
         assert_eq!(cfg.image_mean()[0], 0.481_454_66);
@@ -269,37 +335,112 @@ mod tests {
     }
 
     #[test]
+    fn tensor_payloads_sit_where_the_directory_records() -> Result<(), Box<dyn std::error::Error>> {
+        let (tensors, bytes) = build_mmproj(&MmprojOverrides::default())?;
+        let (_dir, path) = write_bytes("mmproj.gguf", &bytes)?;
+        let file = GgufFile::open(&path)?;
+        let spec = file.extract_glm5v_mmproj_spec()?;
+        let data_offset = file.data_offset();
+        // Several tensors from different parts of the directory, none of them the first.
+        for tensor in [
+            spec.patch_embd_alt(),
+            spec.blocks()[1].attn_qkv(),
+            spec.blocks()[0].ffn_down(),
+            spec.down(),
+        ] {
+            let built = tensors
+                .iter()
+                .find(|t| t.name == tensor.name())
+                .ok_or_else(|| GgufError::MissingTensor(tensor.name().to_owned()))?;
+            let start = usize::try_from(data_offset + tensor.data_rel_offset())
+                .map_err(|_| GgufError::SizeOverflow)?;
+            let end =
+                start + usize::try_from(tensor.byte_len()).map_err(|_| GgufError::SizeOverflow)?;
+            assert_eq!(
+                &bytes[start..end],
+                built.payload.as_slice(),
+                "{} payload bytes at data_offset + data_rel_offset",
+                tensor.name()
+            );
+            if tensor.ggml_type() == GgmlType::Bf16 {
+                let first = u16::from_le_bytes([bytes[start], bytes[start + 1]]);
+                let expected = u16::from_le_bytes([built.payload[0], built.payload[1]]);
+                assert_eq!(
+                    bf16_to_f32(first),
+                    bf16_to_f32(expected),
+                    "{} decodes to the built value",
+                    tensor.name()
+                );
+                assert!(bf16_to_f32(first).is_finite());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn text_compatibility_pairs_matching_widths_and_refuses_mismatched()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let text_dir = tempfile::tempdir()?;
+        let text_path = text_dir.path().join("text.gguf");
+        std::fs::File::create(&text_path)?.write_all(&crate::tiny_glm5_gguf()?)?;
+        let text = GgufFile::open(&text_path)?.extract_glm5_config()?;
+
+        let (_dir, path) = write_fixture()?;
+        let spec = GgufFile::open(&path)?.extract_glm5v_mmproj_spec()?;
+        // The tiny projector's output width is the tiny text model's hidden width.
+        spec.require_text_compatibility(&text)?;
+
+        // A valid projector whose merger feeds a narrower text model is refused.
+        let (mismatch_dir, mismatch_path) = write_bytes(
+            "mmproj-narrow.gguf",
+            &build_mmproj(&MmprojOverrides {
+                projection_dim: Some(vision_shape::PROJECTION_DIM / 2),
+                ..MmprojOverrides::default()
+            })?
+            .1,
+        )?;
+        let narrow = GgufFile::open(&mismatch_path)?.extract_glm5v_mmproj_spec()?;
+        assert_eq!(narrow.text_embedding_dim() as u64, shape::N_EMBD / 2);
+        assert!(matches!(
+            narrow.require_text_compatibility(&text),
+            Err(GgufError::ProjectorTextMismatch { .. })
+        ));
+        drop(mismatch_dir);
+        Ok(())
+    }
+
+    #[test]
     fn rejects_a_wrong_projector_type() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("mmproj.gguf");
-        std::fs::File::create(&path)?.write_all(&build_mmproj_gguf(
-            "qwen2vl",
-            vision_shape::PROJECTION_DIM,
-            None,
-            None,
-        )?)?;
+        let (_dir, path) = write_bytes(
+            "mmproj.gguf",
+            &build_mmproj(&MmprojOverrides {
+                projector_type: "qwen2vl",
+                ..MmprojOverrides::default()
+            })?
+            .1,
+        )?;
         let err = GgufFile::open(&path)?.extract_glm5v_mmproj_spec();
         assert!(matches!(
             err,
-            Err(fwe_formats::gguf::GgufError::UnsupportedProjectorType(t)) if t == "qwen2vl"
+            Err(GgufError::UnsupportedProjectorType(t)) if t == "qwen2vl"
         ));
         Ok(())
     }
 
     #[test]
     fn rejects_a_missing_tensor() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("mmproj.gguf");
-        std::fs::File::create(&path)?.write_all(&build_mmproj_gguf(
-            "glm5v",
-            vision_shape::PROJECTION_DIM,
-            None,
-            Some("v.blk.1.ffn_down.weight"),
-        )?)?;
+        let (_dir, path) = write_bytes(
+            "mmproj.gguf",
+            &build_mmproj(&MmprojOverrides {
+                drop_tensor: Some("v.blk.1.ffn_down.weight"),
+                ..MmprojOverrides::default()
+            })?
+            .1,
+        )?;
         let err = GgufFile::open(&path)?.extract_glm5v_mmproj_spec();
         assert!(matches!(
             err,
-            Err(fwe_formats::gguf::GgufError::MissingTensor(name)) if name == "v.blk.1.ffn_down.weight"
+            Err(GgufError::MissingTensor(name)) if name == "v.blk.1.ffn_down.weight"
         ));
         Ok(())
     }
@@ -307,19 +448,178 @@ mod tests {
     #[test]
     fn rejects_a_projection_width_the_tensors_do_not_carry()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("mmproj.gguf");
-        std::fs::File::create(&path)?.write_all(&build_mmproj_gguf(
-            "glm5v",
-            vision_shape::PROJECTION_DIM,
-            Some(vision_shape::PROJECTION_DIM / 2),
-            None,
-        )?)?;
+        let (_dir, path) = write_bytes(
+            "mmproj.gguf",
+            &build_mmproj(&MmprojOverrides {
+                metadata_projection_dim: Some(vision_shape::PROJECTION_DIM / 2),
+                ..MmprojOverrides::default()
+            })?
+            .1,
+        )?;
         let err = GgufFile::open(&path)?.extract_glm5v_mmproj_spec();
         assert!(matches!(
             err,
-            Err(fwe_formats::gguf::GgufError::TensorShapeMismatch { tensor, .. }) if tensor == "mm.patch_merger.weight"
+            Err(GgufError::TensorShapeMismatch { tensor, .. }) if tensor == "mm.patch_merger.weight"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_quantized_and_half_tensors() -> Result<(), Box<dyn std::error::Error>> {
+        for ggml_type in [GgmlType::Q8_0, GgmlType::F16] {
+            let (_dir, path) = write_bytes(
+                "mmproj.gguf",
+                &build_mmproj(&MmprojOverrides {
+                    tensor_type_override: Some(("v.blk.0.ln1.weight", ggml_type)),
+                    ..MmprojOverrides::default()
+                })?
+                .1,
+            )?;
+            let err = GgufFile::open(&path)?.extract_glm5v_mmproj_spec();
+            assert!(
+                matches!(
+                    err,
+                    Err(GgufError::UnsupportedQuantForInference(t)) if t == ggml_type
+                ),
+                "{ggml_type:?}: {err:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_a_transposed_tensor_with_the_same_element_count()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, path) = write_bytes(
+            "mmproj.gguf",
+            &build_mmproj(&MmprojOverrides {
+                transposed_tensor: Some("v.blk.0.attn_qkv.weight"),
+                ..MmprojOverrides::default()
+            })?
+            .1,
+        )?;
+        let err = GgufFile::open(&path)?.extract_glm5v_mmproj_spec();
+        assert!(
+            matches!(
+                &err,
+                Err(GgufError::TensorShapeMismatch {
+                    tensor,
+                    expected,
+                    actual,
+                }) if tensor == "v.blk.0.attn_qkv.weight"
+                    && expected == &vec![64, 192]
+                    && actual == &vec![192, 64]
+            ),
+            "{err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_short_image_mean_and_reads_the_first_three_of_a_long_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, path) = write_bytes(
+            "mmproj.gguf",
+            &build_mmproj(&MmprojOverrides {
+                image_mean_len: Some(2),
+                ..MmprojOverrides::default()
+            })?
+            .1,
+        )?;
+        let err = GgufFile::open(&path)?.extract_glm5v_mmproj_spec();
+        assert!(
+            matches!(err, Err(GgufError::InvalidMetadataValue(_))),
+            "{err:?}"
+        );
+
+        // Four entries are well-formed: the first three are the channel constants.
+        let (_dir, path) = write_bytes(
+            "mmproj.gguf",
+            &build_mmproj(&MmprojOverrides {
+                image_mean_len: Some(4),
+                ..MmprojOverrides::default()
+            })?
+            .1,
+        )?;
+        let spec = GgufFile::open(&path)?.extract_glm5v_mmproj_spec()?;
+        assert_eq!(spec.vision_config().image_mean()[0], 0.481_454_66);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_block_count_over_the_model_layer_cap() -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, path) = write_bytes(
+            "mmproj.gguf",
+            &build_mmproj(&MmprojOverrides {
+                block_count: Some(MAX_MODEL_LAYERS as u64 + 1),
+                ..MmprojOverrides::default()
+            })?
+            .1,
+        )?;
+        let err = GgufFile::open(&path)?.extract_glm5v_mmproj_spec();
+        assert!(
+            matches!(
+                err,
+                Err(GgufError::LimitExceeded { field, actual, limit })
+                    if field == "clip.vision.block_count"
+                        && actual == MAX_MODEL_LAYERS as u64 + 1
+                        && limit == MAX_MODEL_LAYERS as u64
+            ),
+            "{err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_mmproj_split_across_shards() -> Result<(), Box<dyn std::error::Error>> {
+        // Two minimal shard files carrying one tensor each: the shard refusal fires before any
+        // projector metadata is read.
+        let shard_kvs = |no: u32| -> Vec<GgufKv<'_>> {
+            vec![
+                GgufKv::Str("general.architecture", "clip"),
+                GgufKv::U32("split.no", no),
+                GgufKv::U32("split.count", 2),
+                GgufKv::U32("split.tensors.count", 2),
+            ]
+        };
+        let (tensors, _bytes) = build_mmproj(&MmprojOverrides::default())?;
+        let dir = tempfile::tempdir()?;
+        for (no, name) in [
+            (0u32, "mmproj-00001-of-00002.gguf"),
+            (1, "mmproj-00002-of-00002.gguf"),
+        ] {
+            let tensor = &tensors[no as usize];
+            let data = [GgufTensorData {
+                name: &tensor.name,
+                dims: &tensor.dims,
+                ggml_type: tensor.ggml_type,
+                payload: &tensor.payload,
+            }];
+            let mut out = Vec::new();
+            write_gguf(&mut out, &shard_kvs(no), &data)?;
+            std::fs::File::create(dir.path().join(name))?.write_all(&out)?;
+        }
+        let err = ShardedGgufFile::open(&dir.path().join("mmproj-00001-of-00002.gguf"))?
+            .extract_glm5v_mmproj_spec();
+        assert!(
+            matches!(
+                &err,
+                Err(GgufError::LimitExceeded { field, actual, limit })
+                    if *field == "split.count" && *actual == 2 && *limit == 1
+            ),
+            "{err:?}"
+        );
+        // Opening one shard directly as a single file is refused the same way.
+        let single = GgufFile::open(&dir.path().join("mmproj-00001-of-00002.gguf"))?
+            .extract_glm5v_mmproj_spec();
+        assert!(
+            matches!(
+                &single,
+                Err(GgufError::LimitExceeded { field, actual, limit })
+                    if *field == "split.count" && *actual == 2 && *limit == 1
+            ),
+            "{single:?}"
+        );
         Ok(())
     }
 

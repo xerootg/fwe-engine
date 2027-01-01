@@ -1073,6 +1073,17 @@ impl GgufFile {
     /// from this single-file GGUF: vision configuration plus the full validated tensor
     /// directory.
     pub fn extract_glm5v_mmproj_spec(&self) -> Result<Glm5MmprojSpec, GgufError> {
+        // A single shard of a split projector is refused the same way the sharded path refuses
+        // it: its tensor set and recorded offsets describe only part of the projector.
+        if let Some(count) = self.opt_present_u64("split.count")?
+            && count != 1
+        {
+            return Err(GgufError::LimitExceeded {
+                field: "split.count",
+                actual: count,
+                limit: 1,
+            });
+        }
         extract_glm5v_mmproj_from(&self.metadata, |name| self.tensor(name))
     }
 
@@ -2003,9 +2014,17 @@ impl ShardedGgufFile {
     }
 
     /// Extracts a validated `glm5v` multimodal projector (`clip` architecture) specification
-    /// from this single-file GGUF: vision configuration plus the full validated tensor
-    /// directory.
+    /// from this GGUF: vision configuration plus the full validated tensor directory. A
+    /// projector split across several shard files is refused: its tensors would carry no shard
+    /// identity, so their recorded payload offsets would be ambiguous.
     pub fn extract_glm5v_mmproj_spec(&self) -> Result<Glm5MmprojSpec, GgufError> {
+        if self.shards.len() != 1 {
+            return Err(GgufError::LimitExceeded {
+                field: "split.count",
+                actual: self.shards.len() as u64,
+                limit: 1,
+            });
+        }
         extract_glm5v_mmproj_from(self.metadata(), |name| self.tensor(name))
     }
 }

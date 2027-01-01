@@ -608,7 +608,8 @@ mod tests {
         assert_eq!(f32_to_bf16(f32::INFINITY), 0x7f80);
         assert_eq!(f32_to_bf16(f32::NEG_INFINITY), 0xff80);
         assert_eq!(f32_to_bf16(f32::NAN) & 0x7fc0, 0x7fc0);
-        // Round to nearest even: just above the 0x3f80 midpoint rounds up, just below stays.
+        // Round to nearest even: the kept mantissa's low bit breaks exact ties, and values
+        // between two bf16 midpoints round by proximity alone.
         assert_eq!(f32_to_bf16(f32::from_bits(0x3f80_0001)), 0x3f80);
         assert_eq!(f32_to_bf16(f32::from_bits(0x3f7f_ffff)), 0x3f80);
         assert_eq!(f32_to_bf16(f32::from_bits(0x3f7f_7fff)), 0x3f7f);
@@ -616,6 +617,22 @@ mod tests {
         for bits in [0u16, 1, 0x0080, 0x3f80, 0xbf80, 0x7f80, 0xff80, 0x7f7f] {
             assert_eq!(f32_to_bf16(bf16_to_f32(bits)), bits);
         }
+    }
+
+    #[test]
+    fn bf16_ties_round_to_even_and_nan_keeps_sign_and_payload() {
+        // Exact midpoints of the 0x3f80 / 0x3f81 bf16 pair: the even neighbor stays, the odd
+        // one rounds up, and the neighbors on either side of the midpoint go their ways.
+        assert_eq!(f32_to_bf16(f32::from_bits(0x3f80_8000)), 0x3f80);
+        assert_eq!(f32_to_bf16(f32::from_bits(0x3f81_8000)), 0x3f82);
+        assert_eq!(f32_to_bf16(f32::from_bits(0x3f80_7fff)), 0x3f80);
+        assert_eq!(f32_to_bf16(f32::from_bits(0x3f80_8001)), 0x3f81);
+        // Negative NaN: the sign bit survives alongside the forced quiet bit.
+        assert_eq!(f32_to_bf16(f32::from_bits(0xffc0_0001)), 0xffc0);
+        assert_eq!(f32_to_bf16(f32::from_bits(0xff80_0001)), 0xffc0);
+        // A signaling NaN keeps the top of its payload above the quiet bit.
+        assert_eq!(f32_to_bf16(f32::from_bits(0x7f8a_0000)), 0x7fca);
+        assert_eq!(f32_to_bf16(f32::from_bits(0x7fff_ffff)) & 0x8000, 0);
     }
 
     #[test]

@@ -2,9 +2,11 @@
 //! frame), and BMP files, plus `data:` URL and bare base64 payloads, into validated
 //! [`RgbImage`]s with a BLAKE3 digest of the encoded bytes for cache-key derivation.
 //!
-//! Both limits below are enforced before large allocations happen: the encoded cap bounds the
-//! base64 payload before it is decoded, and the pixel cap is handed to the decoders as an
-//! allocation limit so a decompression bomb fails cleanly instead of materializing.
+//! Three limits are enforced before large allocations happen: the encoded cap bounds the
+//! base64 payload before it is decoded, and the side and allocation caps are handed to the
+//! decoders so a decompression bomb fails cleanly instead of materializing. The decoder-side
+//! allocation cap counts the decoder's native pixel buffer, so the pixel count it allows
+//! depends on the file's color type; the post-decode pixel cap re-checks the final geometry.
 
 use std::io::Cursor;
 
@@ -15,8 +17,17 @@ use image::ImageReader;
 /// Hard cap on one encoded image file (32 MiB), enforced before base64 decoding allocates.
 pub const MAX_ENCODED_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Hard cap on decoded image pixels (64 Mpx, 192 MiB as RGB8); enforced by the decoders before
-/// the full pixel buffer is allocated and re-checked on the decoded image.
+/// Hard cap on one decoded side (32,768 pixels), enforced by the decoders before allocation.
+pub const MAX_DECODED_IMAGE_SIDE: u32 = 32_768;
+
+/// Hard cap on the decoders' native pixel buffer (192 MiB), enforced before the buffer is
+/// allocated: 64 Mpx as RGB8 or L8, 48 Mpx as RGBA8 or GIF (GIF always decodes to RGBA8), and
+/// 24 Mpx as RGBA16. `into_rgb8()` conversions of non-RGB8 sources allocate a second RGB8
+/// buffer on top, so peak memory can approach twice the cap for an allowed image.
+pub const MAX_DECODED_ALLOC_BYTES: u64 = 192 * 1024 * 1024;
+
+/// Hard cap on decoded image pixels (64 Mpx); re-checked on the decoded image after decoding,
+/// alongside the byte-based decoder caps above.
 pub const MAX_DECODED_IMAGE_PIXELS: u64 = 64_000_000;
 
 /// Why an image payload could not be decoded.
@@ -126,13 +137,14 @@ fn image_format_for_media_type(media_type: &str) -> Option<image::ImageFormat> {
     }
 }
 
-/// Decoder limits rejecting any image whose decoded buffer would exceed the pixel cap, applied
-/// before the decoders materialize their output.
+/// Decoder limits applying [`MAX_DECODED_IMAGE_SIDE`] per side and
+/// [`MAX_DECODED_ALLOC_BYTES`] to the decoder's native pixel buffer, checked before the
+/// decoders materialize their output.
 fn decode_limits() -> image::Limits {
     let mut limits = image::Limits::default();
-    limits.max_image_width = None;
-    limits.max_image_height = None;
-    limits.max_alloc = Some(MAX_DECODED_IMAGE_PIXELS * 3);
+    limits.max_image_width = Some(MAX_DECODED_IMAGE_SIDE);
+    limits.max_image_height = Some(MAX_DECODED_IMAGE_SIDE);
+    limits.max_alloc = Some(MAX_DECODED_ALLOC_BYTES);
     limits
 }
 
@@ -172,22 +184,31 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<RgbImage, ImageDecodeError> {
     into_rgb_image(reader.decode()?)
 }
 
-/// Decodes an image from a `data:image/<fmt>;base64,<payload>` URL, or from a bare base64
-/// payload when `media_type_hint` supplies the format (the Anthropic and OpenAI request
-/// shapes respectively). Returns the decoded image plus the BLAKE3 digest of the raw decoded
-/// image bytes, the stable key for prompt-cache and checkpoint prefixing.
+/// Decodes an image from a `data:image/<fmt>[;<params>];base64,<payload>` URL, or from a bare
+/// base64 payload when `media_type_hint` supplies the format (the Anthropic and OpenAI request
+/// shapes respectively). RFC 2397 parameters such as `;charset=utf-8` may precede the
+/// `;base64,` marker, and ASCII whitespace in the payload is ignored, so MIME line-wrapped
+/// base64 decodes too. Returns the decoded image plus the BLAKE3 digest of the base64-decoded
+/// encoded image file bytes — the bytes before any pixel decoding — the stable key for
+/// prompt-cache and checkpoint prefixing.
 pub fn decode_data_url_image(
     data_url_or_b64: &str,
     media_type_hint: Option<&str>,
 ) -> Result<(RgbImage, [u8; 32]), ImageDecodeError> {
     let (media_type, payload) = match data_url_or_b64.strip_prefix("data:") {
         Some(rest) => {
-            let (media_type, payload) = rest
+            let (media_type, params) = rest
                 .split_once(';')
                 .ok_or(ImageDecodeError::MalformedDataUrl)?;
-            let payload = payload
-                .strip_prefix("base64,")
+            // RFC 2397: the metadata ends at the first `,`. It must be `base64` or end in
+            // `;base64` (parameters may precede the marker); everything after that comma is the
+            // payload, so a `;base64,` inside the payload is never taken as the marker.
+            let (metadata, payload) = params
+                .split_once(',')
                 .ok_or(ImageDecodeError::MalformedDataUrl)?;
+            if metadata != "base64" && !metadata.ends_with(";base64") {
+                return Err(ImageDecodeError::MalformedDataUrl);
+            }
             (media_type, payload)
         }
         None => (
@@ -201,17 +222,25 @@ pub fn decode_data_url_image(
         return Err(ImageDecodeError::Empty);
     }
 
-    // Bound the decoded size from the base64 length before the decoder allocates: every 4
-    // base64 chars carry at most 3 bytes.
+    // Bound the decoded size from the raw base64 length before touching the payload, so a
+    // whitespace-padded oversize payload is refused without scanning it: every 4 base64 chars
+    // carry at most 3 bytes.
     let encoded_cap_chars = MAX_ENCODED_IMAGE_BYTES / 3 * 4 + 3;
     if payload.len() as u64 > encoded_cap_chars {
         return Err(ImageDecodeError::EncodedTooLarge {
             actual: payload.len() as u64,
         });
     }
+    let payload: String = payload
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if payload.is_empty() {
+        return Err(ImageDecodeError::Empty);
+    }
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(payload)
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload))?;
+        .decode(payload.as_bytes())
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload.as_bytes()))?;
     if bytes.len() as u64 > MAX_ENCODED_IMAGE_BYTES {
         return Err(ImageDecodeError::EncodedTooLarge {
             actual: bytes.len() as u64,
@@ -362,5 +391,317 @@ mod tests {
         let bytes = [0x89u8, b'P', b'N', b'G'].repeat(9_000_000);
         let err = decode_image_bytes(&bytes);
         assert!(matches!(err, Err(ImageDecodeError::EncodedTooLarge { .. })));
+    }
+
+    /// A PNG signature plus an IHDR chunk claiming `width` x `height` at the given bit depth
+    /// and color type, followed by a truncated IDAT: the header parses cleanly and the
+    /// decoder's limit checks fire before any pixel buffer exists.
+    fn png_header(width: u32, height: u32, bit_depth: u8, color_type: u8) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            !crc
+        }
+        let mut ihdr = b"IHDR".to_vec();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[bit_depth, color_type, 0, 0, 0]);
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        png
+    }
+
+    /// A BMP file header plus a `BITMAPINFOHEADER` claiming `width` x `height` at the given
+    /// bits per pixel, with no pixel data behind it: the decoder's limit checks fire before
+    /// any pixel buffer exists.
+    fn bmp_header(width: i32, height: i32, bits_per_pixel: u16) -> Vec<u8> {
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&54u32.to_le_bytes()); // declared file size
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        bmp.extend_from_slice(&54u32.to_le_bytes()); // pixel data offset
+        bmp.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER size
+        bmp.extend_from_slice(&width.to_le_bytes());
+        bmp.extend_from_slice(&height.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes()); // color planes
+        bmp.extend_from_slice(&bits_per_pixel.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB, no compression
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // declared pixel data size
+        bmp.extend_from_slice(&0i32.to_le_bytes()); // pixels per meter
+        bmp.extend_from_slice(&0i32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // palette size
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // important colors
+        bmp
+    }
+
+    #[test]
+    fn decoder_side_and_allocation_caps_reject_oversized_headers() {
+        // 32769 wide is one pixel over the side cap but a trivial allocation, so only the
+        // side limit can refuse it (the crate-default 512 MiB allocation cap would not).
+        let err = decode_image_bytes(&png_header(32_769, 1, 8, 2));
+        assert!(
+            matches!(
+                err,
+                Err(ImageDecodeError::Format(image::ImageError::Limits(_)))
+            ),
+            "got {err:?}"
+        );
+        // A BMP header is self-contained, so the decoder's allocation bound is checked straight
+        // from its declared dimensions (3 bytes per decoded pixel): 7500x9000 needs 202.5 MB —
+        // over the 192 MiB decoder cap, under the crate-default 512 MiB — so only our
+        // allocation cap refuses it.
+        let err = decode_image_bytes(&bmp_header(7_500, 9_000, 24));
+        assert!(
+            matches!(
+                err,
+                Err(ImageDecodeError::Format(image::ImageError::Limits(_)))
+            ),
+            "got {err:?}"
+        );
+        // Exactly 192 MiB of decoded RGB8 (8192x8192) sits on the allocation cap and is let
+        // through to the (truncated) pixel data, which fails as a decoding error, not a
+        // limits error; one more row is over the cap and refused by it.
+        let err = decode_image_bytes(&bmp_header(8_192, 8_192, 24));
+        assert!(
+            !matches!(
+                err,
+                Err(ImageDecodeError::Format(image::ImageError::Limits(_)))
+            ),
+            "exactly-at-cap header must not be refused by the allocation limit: {err:?}"
+        );
+        assert!(
+            matches!(err, Err(ImageDecodeError::Format(_))),
+            "got {err:?}"
+        );
+        let err = decode_image_bytes(&bmp_header(8_192, 8_193, 24));
+        assert!(
+            matches!(
+                err,
+                Err(ImageDecodeError::Format(image::ImageError::Limits(_)))
+            ),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn decoded_pixel_cap_boundary_is_exact() -> Result<(), Box<dyn std::error::Error>> {
+        // 8000x8000 grayscale is exactly 64,000,000 pixels and a 64 MB native buffer: the
+        // post-decode pixel cap lets it through and the conversion replicates it to RGB8.
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png).write_image(
+            &vec![0u8; 8_000 * 8_000],
+            8_000,
+            8_000,
+            ExtendedColorType::L8,
+        )?;
+        let img = decode_image_bytes(&png)?;
+        assert_eq!((img.width(), img.height()), (8_000, 8_000));
+        assert_eq!(img.pixels().len(), 8_000 * 8_000 * 3);
+        // 8100x8100 grayscale decodes within the byte caps (65.6 MB native) and is refused by
+        // the post-decode pixel cap alone.
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png).write_image(
+            &vec![0u8; 8_100 * 8_100],
+            8_100,
+            8_100,
+            ExtendedColorType::L8,
+        )?;
+        let err = decode_image_bytes(&png);
+        assert!(
+            matches!(
+                err,
+                Err(ImageDecodeError::PixelsTooLarge {
+                    width: 8_100,
+                    height: 8_100
+                })
+            ),
+            "got {err:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn allocation_cap_allows_images_a_shrunk_cap_would_refuse()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 4800x4800 RGB8 is a 69 MB native buffer: over a third of the decoder cap (so a
+        // cap divided down would refuse it) and comfortably inside the real one.
+        let mut img = CrateRgbImage::new(4_800, 4_800);
+        for px in img.pixels_mut() {
+            *px = Rgb([9, 7, 5]);
+        }
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png).write_image(
+            img.as_raw(),
+            4_800,
+            4_800,
+            ExtendedColorType::Rgb8,
+        )?;
+        let decoded = decode_image_bytes(&png)?;
+        assert_eq!((decoded.width(), decoded.height()), (4_800, 4_800));
+        assert_eq!(&decoded.pixels()[..3], &[9, 7, 5]);
+        Ok(())
+    }
+
+    #[test]
+    fn encoded_cap_boundary_is_exact() -> Result<(), Box<dyn std::error::Error>> {
+        // Bare bytes at exactly the 32 MiB encoded cap pass the size gate and fail as an
+        // undecodable image; one byte more is refused by the cap.
+        let at_cap = {
+            let mut bytes = vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+            bytes.resize(MAX_ENCODED_IMAGE_BYTES as usize, 0);
+            bytes
+        };
+        let err = decode_image_bytes(&at_cap);
+        assert!(
+            matches!(err, Err(ImageDecodeError::Format(_))),
+            "exactly-at-cap bytes must pass the size gate: {err:?}"
+        );
+        let mut over_cap = at_cap;
+        over_cap.push(0);
+        assert!(matches!(
+            decode_image_bytes(&over_cap),
+            Err(ImageDecodeError::EncodedTooLarge { .. })
+        ));
+
+        // The base64 pre-bound counts raw chars: a payload of exactly `cap / 3 * 4 + 3` chars
+        // decodes to exactly 32 MiB and passes both bounds; one more char is refused up front.
+        let cap_chars = (MAX_ENCODED_IMAGE_BYTES / 3 * 4 + 3) as usize;
+        let at_prebound = format!("data:image/png;base64,{}", "A".repeat(cap_chars));
+        let err = decode_data_url_image(&at_prebound, None);
+        assert!(
+            matches!(err, Err(ImageDecodeError::Format(_))),
+            "exactly-at-prebound payload must pass both size gates: {err:?}"
+        );
+        let over_prebound = format!("data:image/png;base64,{}", "A".repeat(cap_chars + 1));
+        assert!(matches!(
+            decode_data_url_image(&over_prebound, None),
+            Err(ImageDecodeError::EncodedTooLarge { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn payloads_near_the_cap_decode() -> Result<(), Box<dyn std::error::Error>> {
+        // A valid PNG of just over 40 KiB: far under the real 32 MiB encoded cap, over the
+        // 33,792-byte shrunken-cap mutation.
+        let (w, h) = (128u32, 128u32);
+        let rgb: Vec<u8> = (0..w * h * 3)
+            .map(|i| ((i * 1_509 + 7) % 256) as u8)
+            .collect();
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png).write_image(&rgb, w, h, ExtendedColorType::Rgb8)?;
+        assert!(png.len() > 40 * 1024, "fixture must be over 40 KiB");
+        let (img, digest) = decode_data_url_image(
+            &format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&png)
+            ),
+            None,
+        )?;
+        assert_eq!((img.width(), img.height()), (w, h));
+        assert_eq!(digest, *blake3::hash(&png).as_bytes());
+        Ok(())
+    }
+
+    #[test]
+    fn every_media_type_decodes_and_rejects_mismatched_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const TYPES: &[(&str, image::ImageFormat)] = &[
+            ("image/png", image::ImageFormat::Png),
+            ("image/jpeg", image::ImageFormat::Jpeg),
+            ("image/jpg", image::ImageFormat::Jpeg),
+            ("image/webp", image::ImageFormat::WebP),
+            ("image/gif", image::ImageFormat::Gif),
+            ("image/bmp", image::ImageFormat::Bmp),
+        ];
+        for (media_type, format) in TYPES {
+            let bytes = encoded(*format)?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let (img, digest) =
+                decode_data_url_image(&format!("data:{media_type};base64,{b64}"), None)?;
+            assert_eq!((img.width(), img.height()), (W, H), "{media_type}");
+            assert_eq!(digest, *blake3::hash(&bytes).as_bytes(), "{media_type}");
+            // The declared media type is trusted: bytes of another format are refused.
+            let png = encoded(image::ImageFormat::Png)?;
+            let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+            let err = decode_data_url_image(&format!("data:{media_type};base64,{png_b64}"), None);
+            if *format == image::ImageFormat::Png {
+                assert!(err.is_ok(), "{media_type} matching bytes decode");
+            } else {
+                assert!(
+                    matches!(err, Err(ImageDecodeError::Format(_))),
+                    "{media_type} refuses PNG bytes: {err:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn data_url_tolerates_rfc2397_parameters_and_whitespace()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let png = encoded(image::ImageFormat::Png)?;
+        let expected_digest: [u8; 32] = *blake3::hash(&png).as_bytes();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+
+        // RFC 2397 parameters before the base64 marker.
+        let (img, digest) =
+            decode_data_url_image(&format!("data:image/png;charset=utf-8;base64,{b64}"), None)?;
+        assert_eq!((img.width(), img.height()), (W, H));
+        assert_eq!(digest, expected_digest);
+
+        // MIME line-wrapped base64: ASCII whitespace in the payload is ignored.
+        let wrapped: String = b64
+            .as_bytes()
+            .chunks(76)
+            .map(|chunk| std::str::from_utf8(chunk).unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let (img, digest) =
+            decode_data_url_image(&format!("data:image/png;base64,{wrapped}"), None)?;
+        assert_eq!((img.width(), img.height()), (W, H));
+        assert_eq!(digest, expected_digest);
+
+        // Whitespace and tabs are stripped the same way on the bare-base64 path.
+        let (img, digest) = decode_data_url_image(&format!(" {b64} \t"), Some("image/png"))?;
+        assert_eq!((img.width(), img.height()), (W, H));
+        assert_eq!(digest, expected_digest);
+
+        // Form feed is ASCII whitespace too.
+        let (img, _) = decode_data_url_image(&format!("data:image/png;base64,\x0c{b64}"), None)?;
+        assert_eq!((img.width(), img.height()), (W, H));
+
+        // A whitespace-only payload carries no image.
+        assert!(matches!(
+            decode_data_url_image("data:image/png;base64, \r\n\t ", None),
+            Err(ImageDecodeError::Empty)
+        ));
+
+        // The marker ends the metadata at the first comma: a `;base64,` inside the payload is
+        // payload, not a second marker, so a spliced URL is refused rather than truncated.
+        assert!(
+            decode_data_url_image(
+                &format!("data:image/png;base64,garbage!!;base64,{b64}"),
+                None
+            )
+            .is_err()
+        );
+        // Metadata without the base64 marker is refused.
+        assert!(matches!(
+            decode_data_url_image(&format!("data:image/png;charset=utf-8,{b64}"), None),
+            Err(ImageDecodeError::MalformedDataUrl)
+        ));
+        Ok(())
     }
 }

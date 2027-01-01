@@ -19,6 +19,14 @@ const ACCUMULATOR_BIAS: i32 = 1 << (PRECISION_BITS - 1);
 /// Largest side a resize target may have, matching the reference resampler's guard.
 const MAX_RESIZE_SIDE: u32 = 65_536;
 
+/// Image token ceiling the reference server applies when the caller does not request one:
+/// `46 * 46` output tokens, i.e. `2_116` merge blocks of pixels per canvas.
+pub const DEFAULT_MAX_IMAGE_TOKENS: u32 = 46 * 46;
+
+/// Sanity ceiling on any active pixel budget (`64` Mpx): a checkpoint or a caller may not
+/// request canvases beyond it, so hostile metadata cannot drive gigapixel upscales.
+pub const MAX_VISION_BUDGET_PIXELS: u64 = 64_000_000;
+
 /// Why a [`Glm5VisionConfig`] could not be built or an image could not be preprocessed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Glm5VisionError {
@@ -35,6 +43,8 @@ pub enum Glm5VisionError {
     MinPixelsBelowBlock { min_pixels: u64, block: u64 },
     /// The maximum pixel budget is below the minimum pixel budget.
     MaxPixelsBelowMin { max_pixels: u64, min_pixels: u64 },
+    /// A pixel budget is over the [`MAX_VISION_BUDGET_PIXELS`] sanity ceiling.
+    MaxPixelsAboveCeiling { max_pixels: u64, ceiling: u64 },
     /// A value that must be strictly positive is not.
     NonPositive(&'static str),
     /// A normalization constant is not finite.
@@ -84,6 +94,13 @@ impl fmt::Display for Glm5VisionError {
                 f,
                 "image_max_pixels {max_pixels} is below image_min_pixels {min_pixels}"
             ),
+            Self::MaxPixelsAboveCeiling {
+                max_pixels,
+                ceiling,
+            } => write!(
+                f,
+                "image_max_pixels {max_pixels} is over the {ceiling}-pixel sanity ceiling"
+            ),
             Self::NonPositive(what) => write!(f, "{what} must be positive"),
             Self::NonFinite(what) => write!(f, "{what} must be finite"),
             Self::NonPositiveStd(channel) => {
@@ -117,7 +134,11 @@ impl std::error::Error for Glm5VisionError {}
 /// Validated vision-tower configuration of a `glm5v` multimodal projector.
 ///
 /// Every field is checked at construction; the production values are the ones the reference
-/// `mmproj-BF16` checkpoint carries.
+/// `mmproj-BF16` checkpoint carries. The configuration carries two pixel budgets: the
+/// checkpoint's own `model_min_pixels` / `model_max_pixels`, and the active
+/// `image_min_pixels` / `image_max_pixels` the preprocessor enforces. Construction applies the
+/// reference server's default token cap ([`DEFAULT_MAX_IMAGE_TOKENS`]) to the active budget;
+/// [`Self::with_token_budget`] rebuilds it with a caller-chosen one.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Glm5VisionConfig {
     patch_size: u32,
@@ -129,6 +150,8 @@ pub struct Glm5VisionConfig {
     head_count: u32,
     projection_dim: u32,
     merger_ffn_length: u32,
+    model_min_pixels: u64,
+    model_max_pixels: u64,
     image_min_pixels: u64,
     image_max_pixels: u64,
     swiglu_clamp: f32,
@@ -212,6 +235,18 @@ impl Glm5VisionConfig {
                 min_pixels: image_min_pixels,
             });
         }
+        if image_max_pixels > MAX_VISION_BUDGET_PIXELS {
+            return Err(Glm5VisionError::MaxPixelsAboveCeiling {
+                max_pixels: image_max_pixels,
+                ceiling: MAX_VISION_BUDGET_PIXELS,
+            });
+        }
+        // The active budget starts at the reference server's default: the checkpoint ceiling
+        // capped at `DEFAULT_MAX_IMAGE_TOKENS` merge blocks, with the checkpoint floor clamped
+        // under it.
+        let (model_min_pixels, model_max_pixels) = (image_min_pixels, image_max_pixels);
+        let image_max_pixels = image_max_pixels.min(u64::from(DEFAULT_MAX_IMAGE_TOKENS) * block);
+        let image_min_pixels = image_min_pixels.min(image_max_pixels);
         if !swiglu_clamp.is_finite() || swiglu_clamp <= 0.0 {
             return Err(Glm5VisionError::NonPositive("swiglu clamp"));
         }
@@ -242,6 +277,8 @@ impl Glm5VisionConfig {
             head_count,
             projection_dim,
             merger_ffn_length,
+            model_min_pixels,
+            model_max_pixels,
             image_min_pixels,
             image_max_pixels,
             swiglu_clamp,
@@ -304,14 +341,79 @@ impl Glm5VisionConfig {
         self.merger_ffn_length
     }
 
-    /// Single-frame pixel floor of the canvas budget (production `12_544`, sixteen tokens).
+    /// Pixel floor the checkpoint itself carries (production `12_544`, sixteen tokens).
+    pub const fn model_min_pixels(&self) -> u64 {
+        self.model_min_pixels
+    }
+
+    /// Pixel ceiling the checkpoint itself carries (production `6_272_000`, 8000 tokens).
+    pub const fn model_max_pixels(&self) -> u64 {
+        self.model_max_pixels
+    }
+
+    /// Active single-frame pixel floor of the canvas budget: the checkpoint floor clamped under
+    /// the active ceiling (production `12_544`).
     pub const fn image_min_pixels(&self) -> u64 {
         self.image_min_pixels
     }
 
-    /// Single-frame pixel ceiling of the canvas budget (production `6_272_000`, 8000 tokens).
+    /// Active single-frame pixel ceiling of the canvas budget: the checkpoint ceiling capped at
+    /// [`DEFAULT_MAX_IMAGE_TOKENS`] merge blocks unless [`Self::with_token_budget`] raised it
+    /// (production default `1_658_944`, `2_116` tokens; the checkpoint's own ceiling is
+    /// `6_272_000`, 8000 tokens).
     pub const fn image_max_pixels(&self) -> u64 {
         self.image_max_pixels
+    }
+
+    /// Rebuilds the configuration with a caller-chosen image token budget, the way the
+    /// reference server honors explicit limits: `Some` token counts replace that side of the
+    /// active budget (one token is one `patch_size * spatial_merge_size` merge block of
+    /// pixels), `None` keeps the current value. Every requested budget stays within
+    /// [`MAX_VISION_BUDGET_PIXELS`] and at or above one merge block. A floor that ends up above
+    /// the ceiling is clamped down to it, as the reference server does after applying explicit
+    /// limits.
+    pub fn with_token_budget(
+        &self,
+        min_tokens: Option<u32>,
+        max_tokens: Option<u32>,
+    ) -> Result<Self, Glm5VisionError> {
+        let block = u64::from(self.patch_size) * u64::from(self.spatial_merge_size);
+        let block_area = block
+            .checked_mul(block)
+            .ok_or(Glm5VisionError::GeometryOverflow("patch-size product"))?;
+        let mut budget = self.clone();
+        if let Some(tokens) = max_tokens {
+            budget.image_max_pixels =
+                Self::token_budget_pixels(tokens, block_area, "max image tokens")?;
+        }
+        if let Some(tokens) = min_tokens {
+            budget.image_min_pixels =
+                Self::token_budget_pixels(tokens, block_area, "min image tokens")?;
+        }
+        budget.image_min_pixels = budget.image_min_pixels.min(budget.image_max_pixels);
+        Ok(budget)
+    }
+
+    /// Pixel value of a token count: one token is one merge block of pixels, `0` tokens and
+    /// budgets over [`MAX_VISION_BUDGET_PIXELS`] are refused.
+    fn token_budget_pixels(
+        tokens: u32,
+        block_area: u64,
+        what: &'static str,
+    ) -> Result<u64, Glm5VisionError> {
+        if tokens == 0 {
+            return Err(Glm5VisionError::ZeroSize(what));
+        }
+        let pixels = block_area
+            .checked_mul(u64::from(tokens))
+            .ok_or(Glm5VisionError::GeometryOverflow(what))?;
+        if pixels > MAX_VISION_BUDGET_PIXELS {
+            return Err(Glm5VisionError::MaxPixelsAboveCeiling {
+                max_pixels: pixels,
+                ceiling: MAX_VISION_BUDGET_PIXELS,
+            });
+        }
+        Ok(pixels)
     }
 
     /// Clamp of the vision SwiGLU activations (production `10.0`).
@@ -513,7 +615,7 @@ pub fn preprocess_glm5_image(
     img: &RgbImage,
     cfg: &Glm5VisionConfig,
 ) -> Result<PreprocessedGlm5Image, Glm5VisionError> {
-    let geometry = plan_canvas_geometry(img, cfg)?;
+    let geometry = plan_canvas_geometry(img.width(), img.height(), cfg)?;
 
     let content = resize_bicubic(img, geometry.content_w, geometry.content_h)?;
 
@@ -582,7 +684,8 @@ struct CanvasGeometry {
 /// floor, binary-search the largest aligned canvas within the pixel ceiling otherwise, then
 /// fit the content into the canvas without upscaling (unless below the floor).
 fn plan_canvas_geometry(
-    img: &RgbImage,
+    width: u32,
+    height: u32,
     cfg: &Glm5VisionConfig,
 ) -> Result<CanvasGeometry, Glm5VisionError> {
     let factor = i64::try_from(cfg.align_factor())
@@ -591,8 +694,8 @@ fn plan_canvas_geometry(
         .map_err(|_| Glm5VisionError::GeometryOverflow("image_min_pixels"))?;
     let max_px = i64::try_from(cfg.image_max_pixels)
         .map_err(|_| Glm5VisionError::GeometryOverflow("image_max_pixels"))?;
-    let height = i64::from(img.height());
-    let width = i64::from(img.width());
+    let height = i64::from(height);
+    let width = i64::from(width);
 
     let align = |v: i64| -> Result<i64, Glm5VisionError> {
         v.checked_add(factor - 1)
@@ -600,8 +703,8 @@ fn plan_canvas_geometry(
             .map(|v| v / factor * factor)
     };
 
-    let mut canvas_h = align(i64::from(img.height()))?;
-    let mut canvas_w = align(i64::from(img.width()))?;
+    let mut canvas_h = align(height)?;
+    let mut canvas_w = align(width)?;
 
     if canvas_h
         .checked_mul(canvas_w)
@@ -722,14 +825,78 @@ fn merge_block_positions(
     Ok(positions)
 }
 
-/// One resampling axis: the contributing source range and fixed-point weight of every
-/// destination pixel.
-struct AxisCoeffs {
-    xmin: Vec<u32>,
-    xcnt: Vec<u32>,
-    /// `ksize` fixed-point weights per destination pixel, `1 << PRECISION_BITS` == 1.0.
+/// One resampling axis: the fixed filter span, the `ksize`-capacity scratch every output
+/// coordinate rewrites, and the window of the coordinate computed last. Weights are computed
+/// one output coordinate at a time instead of materializing `out_size * ksize` entries, so an
+/// extreme downscale (a `20_000_000 x 1` strip to 28 columns) costs `ksize` scratch elements,
+/// not one table entry per source pixel.
+struct AxisWindow {
+    support: f64,
+    ss: f64,
+    pre_weights: Vec<f64>,
+    /// Fixed-point weights of the last computed coordinate, `1 << PRECISION_BITS` == 1.0.
     weights: Vec<i32>,
-    ksize: usize,
+    xmin: u32,
+    xcnt: u32,
+}
+
+impl AxisWindow {
+    /// Plans one axis: the filter span and the reusable scratch, from the source and
+    /// destination sizes alone.
+    fn new(in_size: u32, out_size: u32) -> Self {
+        let scale = f64::from(in_size) / f64::from(out_size);
+        // When upsampling, keep the filter at full sharpness instead of widening it.
+        let filterscale = scale.max(1.0);
+        let support = 2.0 * filterscale;
+        let ksize = (support.ceil() as usize) * 2 + 1;
+        Self {
+            support,
+            ss: 1.0 / filterscale,
+            pre_weights: vec![0.0; ksize],
+            weights: vec![0; ksize],
+            xmin: 0,
+            xcnt: 0,
+        }
+    }
+
+    /// Computes the window of output coordinate `xx`, matching the reference resampler's
+    /// double arithmetic term for term.
+    fn compute(&mut self, in_size: u32, out_size: u32, xx: u32) {
+        let scale = f64::from(in_size) / f64::from(out_size);
+        let center = (f64::from(xx) + 0.5) * scale;
+        let in_size = i64::from(in_size);
+        let mut xmin = (center - self.support + 0.5) as i64;
+        if xmin < 0 {
+            xmin = 0;
+        }
+        let mut xmax = (center + self.support + 0.5) as i64;
+        if xmax > in_size {
+            xmax = in_size;
+        }
+        let xcnt = (xmax - xmin).max(0) as usize;
+
+        let mut ww = 0.0f64;
+        for (k, w) in self.pre_weights[..xcnt].iter_mut().enumerate() {
+            let v = bicubic_weight((k as f64 + xmin as f64 - center + 0.5) * self.ss);
+            *w = v;
+            ww += v;
+        }
+        if ww != 0.0 {
+            for w in self.pre_weights[..xcnt].iter_mut() {
+                *w /= ww;
+            }
+        }
+        // Fixed-point conversion: add +/- 0.5 and truncate toward zero.
+        for (dst, w) in self.weights[..xcnt]
+            .iter_mut()
+            .zip(&self.pre_weights[..xcnt])
+        {
+            let rounded = w * f64::from(1u32 << PRECISION_BITS) + if *w < 0.0 { -0.5 } else { 0.5 };
+            *dst = rounded as i32;
+        }
+        self.xmin = xmin as u32;
+        self.xcnt = xcnt as u32;
+    }
 }
 
 /// Bicubic filter kernel with the Pillow parameterization `a = -0.5`.
@@ -745,64 +912,6 @@ fn bicubic_weight(x: f64) -> f64 {
     }
 }
 
-/// Precomputes the normalized 22-bit fixed-point filter coefficients of one axis, matching the
-/// reference resampler's double arithmetic term for term.
-fn precompute_weights(in_size: u32, out_size: u32) -> AxisCoeffs {
-    let in_size = i64::from(in_size);
-    let out_size = i64::from(out_size);
-    let scale = in_size as f64 / out_size as f64;
-    // When upsampling, keep the filter at full sharpness instead of widening it.
-    let filterscale = scale.max(1.0);
-    let support = 2.0 * filterscale;
-    let ksize = (support.ceil() as usize) * 2 + 1;
-    let ss = 1.0 / filterscale;
-
-    let mut coeffs = AxisCoeffs {
-        xmin: Vec::with_capacity(out_size as usize),
-        xcnt: Vec::with_capacity(out_size as usize),
-        weights: vec![0; out_size as usize * ksize],
-        ksize,
-    };
-    let mut pre_weights = vec![0.0f64; out_size as usize * ksize];
-    for xx in 0..out_size {
-        let center = (xx as f64 + 0.5) * scale;
-        let mut xmin = (center - support + 0.5) as i64;
-        if xmin < 0 {
-            xmin = 0;
-        }
-        let mut xmax = (center + support + 0.5) as i64;
-        if xmax > in_size {
-            xmax = in_size;
-        }
-        let xcnt = (xmax - xmin).max(0) as usize;
-
-        let row = &mut pre_weights[xx as usize * ksize..][..ksize];
-        let mut ww = 0.0f64;
-        for (x, w) in row.iter_mut().take(xcnt).enumerate() {
-            let v = bicubic_weight((x as f64 + xmin as f64 - center + 0.5) * ss);
-            *w = v;
-            ww += v;
-        }
-        for w in row.iter_mut().take(xcnt) {
-            if ww != 0.0 {
-                *w /= ww;
-            }
-        }
-        // Fixed-point conversion: add +/- 0.5 and truncate toward zero.
-        for (dst, w) in coeffs.weights[xx as usize * ksize..][..xcnt]
-            .iter_mut()
-            .zip(row.iter().take(xcnt))
-        {
-            let rounded = w * f64::from(1u32 << PRECISION_BITS) + if *w < 0.0 { -0.5 } else { 0.5 };
-            *dst = rounded as i32;
-        }
-
-        coeffs.xmin.push(xmin as u32);
-        coeffs.xcnt.push(xcnt as u32);
-    }
-    coeffs
-}
-
 /// Clamps a shifted fixed-point accumulator into a pixel value.
 fn clip8(v: i32) -> u8 {
     if v <= 0 {
@@ -814,17 +923,23 @@ fn clip8(v: i32) -> u8 {
     }
 }
 
-/// Horizontal pass: resamples width to `out_nx`, preserving height, on interleaved RGB8.
-fn resample_horizontal(src: &[u8], in_nx: usize, in_ny: usize, c: &AxisCoeffs) -> Vec<u8> {
-    let out_nx = c.xmin.len();
+/// Horizontal pass: resamples width to `out_nx`, preserving height, on interleaved RGB8. Each
+/// output column's filter window is computed once and applied across every row.
+fn resample_horizontal(
+    src: &[u8],
+    in_nx: usize,
+    in_ny: usize,
+    out_nx: usize,
+    win: &mut AxisWindow,
+) -> Vec<u8> {
     let mut out = vec![0u8; out_nx * in_ny * 3];
-    for yy in 0..in_ny {
-        let src_row = &src[yy * in_nx * 3..][..in_nx * 3];
-        let dst_row = &mut out[yy * out_nx * 3..][..out_nx * 3];
-        for (xx, dst) in dst_row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-            let xmin = c.xmin[xx] as usize;
-            let xcnt = c.xcnt[xx] as usize;
-            let ks = &c.weights[xx * c.ksize..][..xcnt];
+    for xx in 0..out_nx {
+        win.compute(in_nx as u32, out_nx as u32, xx as u32);
+        let xmin = win.xmin as usize;
+        let ks = &win.weights[..win.xcnt as usize];
+        for (yy, dst_row) in out.chunks_exact_mut(out_nx * 3).enumerate() {
+            let src_row = &src[yy * in_nx * 3..][..in_nx * 3];
+            let dst = &mut dst_row[xx * 3..][..3];
             let (mut s0, mut s1, mut s2) = (ACCUMULATOR_BIAS, ACCUMULATOR_BIAS, ACCUMULATOR_BIAS);
             for (k, &w) in ks.iter().enumerate() {
                 let p = &src_row[(xmin + k) * 3..][..3];
@@ -840,16 +955,23 @@ fn resample_horizontal(src: &[u8], in_nx: usize, in_ny: usize, c: &AxisCoeffs) -
     out
 }
 
-/// Vertical pass: resamples height to `out_ny`, preserving width, on interleaved RGB8.
-fn resample_vertical(src: &[u8], in_nx: usize, out_ny: usize, c: &AxisCoeffs) -> Vec<u8> {
-    let row = in_nx * 3;
-    let mut out = vec![0u8; row * out_ny];
+/// Vertical pass: resamples height to `out_ny`, preserving width, on interleaved RGB8. Each
+/// output row's filter window is computed once and applied across the whole row.
+fn resample_vertical(
+    src: &[u8],
+    in_ny: u32,
+    row_px: usize,
+    out_ny: u32,
+    win: &mut AxisWindow,
+) -> Vec<u8> {
+    let row = row_px * 3;
+    let mut out = vec![0u8; row * out_ny as usize];
     let mut acc = vec![0i32; row];
-    for yy in 0..out_ny {
+    for yy in 0..out_ny as usize {
+        win.compute(in_ny, out_ny, yy as u32);
         acc.iter_mut().for_each(|a| *a = ACCUMULATOR_BIAS);
-        let ymin = c.xmin[yy] as usize;
-        let ycnt = c.xcnt[yy] as usize;
-        let ks = &c.weights[yy * c.ksize..][..ycnt];
+        let ymin = win.xmin as usize;
+        let ks = &win.weights[..win.xcnt as usize];
         for (y, &w) in ks.iter().enumerate() {
             let src_row = &src[(ymin + y) * row..][..row];
             for (a, &s) in acc.iter_mut().zip(src_row) {
@@ -864,30 +986,38 @@ fn resample_vertical(src: &[u8], in_nx: usize, out_ny: usize, c: &AxisCoeffs) ->
     out
 }
 
-/// Separable Pillow-compatible bicubic resample of an RGB8 image; an unchanged size copies.
+/// Separable Pillow-compatible bicubic resample of an RGB8 image. An unchanged size copies
+/// through untouched (as the reference resampler does, ahead of its side guard); any other
+/// target stays within [`MAX_RESIZE_SIDE`] per side, while the source side is unbounded — the
+/// per-coordinate windows keep extreme downscales cheap.
 fn resize_bicubic(src: &RgbImage, dst_w: u32, dst_h: u32) -> Result<RgbImage, Glm5VisionError> {
+    if dst_w == src.width && dst_h == src.height {
+        return Ok(src.clone());
+    }
     if dst_w == 0 || dst_h == 0 || dst_w > MAX_RESIZE_SIDE || dst_h > MAX_RESIZE_SIDE {
         return Err(Glm5VisionError::ResizeTarget {
             width: dst_w,
             height: dst_h,
         });
     }
-    if dst_w == src.width && dst_h == src.height {
-        return Ok(src.clone());
-    }
-    let need_horizontal = dst_w != src.width;
-    let need_vertical = dst_h != src.height;
-    let horiz = need_horizontal.then(|| precompute_weights(src.width, dst_w));
-    let vert = need_vertical.then(|| precompute_weights(src.height, dst_h));
+    let mut horiz = (dst_w != src.width).then(|| AxisWindow::new(src.width, dst_w));
+    let mut vert = (dst_h != src.height).then(|| AxisWindow::new(src.height, dst_h));
 
     let data = src.pixels();
-    let tmp = match &horiz {
-        Some(c) => resample_horizontal(data, src.width as usize, src.height as usize, c),
+    let tmp = match &mut horiz {
+        Some(win) => resample_horizontal(
+            data,
+            src.width as usize,
+            src.height as usize,
+            dst_w as usize,
+            win,
+        ),
         None => data.to_vec(),
     };
-    let mid_w = if need_horizontal { dst_w } else { src.width };
-    let out = match &vert {
-        Some(c) => resample_vertical(&tmp, mid_w as usize, dst_h as usize, c),
+    // The vertical pass always sees `dst_w`-wide rows: either the horizontal pass produced
+    // them, or the width was already the target's.
+    let out = match &mut vert {
+        Some(win) => resample_vertical(&tmp, src.height, dst_w as usize, dst_h, win),
         None => tmp,
     };
     RgbImage::new(dst_w, dst_h, out)
@@ -928,10 +1058,97 @@ mod tests {
         assert_eq!(cfg.head_dim(), 64);
         assert_eq!(cfg.projection_dim(), 4096);
         assert_eq!(cfg.merger_ffn_length(), 10_240);
-        assert_eq!(cfg.image_min_pixels(), 12_544);
-        assert_eq!(cfg.image_max_pixels(), 6_272_000);
         assert_eq!(cfg.rope_theta(), 10_000.0);
         Ok(())
+    }
+
+    #[test]
+    fn active_budget_defaults_to_the_reference_token_cap() -> Result<(), Glm5VisionError> {
+        let cfg = production_config()?;
+        // The checkpoint carries 8000 tokens' worth of pixels; the active budget starts at the
+        // reference server's 46*46-token default, with the floor clamped under it.
+        assert_eq!(cfg.model_min_pixels(), 12_544);
+        assert_eq!(cfg.model_max_pixels(), 6_272_000);
+        assert_eq!(u64::from(DEFAULT_MAX_IMAGE_TOKENS), 2_116);
+        assert_eq!(cfg.image_max_pixels(), 2_116 * 784);
+        assert_eq!(cfg.image_max_pixels(), 1_658_944);
+        assert_eq!(cfg.image_min_pixels(), 12_544);
+        // A checkpoint floor above the default cap is clamped down to it, not kept.
+        let tall = Glm5VisionConfig::new(
+            14, 2, 448, 1024, 4096, 24, 16, 4096, 10_240, 2_000_000, 3_000_000, 10.0, 1e-5,
+            10_000.0, [0.0; 3], [1.0; 3],
+        )?;
+        assert_eq!(tall.model_min_pixels(), 2_000_000);
+        assert_eq!(tall.model_max_pixels(), 3_000_000);
+        assert_eq!(tall.image_min_pixels(), 1_658_944);
+        assert_eq!(tall.image_max_pixels(), 1_658_944);
+        Ok(())
+    }
+
+    #[test]
+    fn token_budget_overrides_follow_the_reference_server() -> Result<(), Glm5VisionError> {
+        let cfg = production_config()?;
+        // The full checkpoint budget: 8000 tokens, floor untouched.
+        let full = cfg.with_token_budget(None, Some(8_000))?;
+        assert_eq!(full.image_max_pixels(), 6_272_000);
+        assert_eq!(full.image_min_pixels(), 12_544);
+        assert_eq!(full.model_max_pixels(), 6_272_000);
+        // Both sides explicit.
+        let both = cfg.with_token_budget(Some(16), Some(8_000))?;
+        assert_eq!(both.image_min_pixels(), 16 * 784);
+        assert_eq!(both.image_max_pixels(), 6_272_000);
+        // No override is the identity.
+        assert_eq!(cfg.with_token_budget(None, None)?, cfg);
+        // Zero tokens and budgets over the sanity ceiling are refused.
+        assert!(matches!(
+            cfg.with_token_budget(None, Some(0)),
+            Err(Glm5VisionError::ZeroSize(_))
+        ));
+        assert!(matches!(
+            cfg.with_token_budget(Some(0), None),
+            Err(Glm5VisionError::ZeroSize(_))
+        ));
+        let over = u32::try_from(MAX_VISION_BUDGET_PIXELS / 784 + 1).unwrap_or(u32::MAX);
+        assert!(
+            u64::from(over) * 784 > MAX_VISION_BUDGET_PIXELS,
+            "budget probe must exceed the ceiling"
+        );
+        assert!(matches!(
+            cfg.with_token_budget(None, Some(over)),
+            Err(Glm5VisionError::MaxPixelsAboveCeiling { .. })
+        ));
+        assert!(matches!(
+            cfg.with_token_budget(Some(over), None),
+            Err(Glm5VisionError::MaxPixelsAboveCeiling { .. })
+        ));
+        // A ceiling below the active floor clamps the floor down to it.
+        let low = cfg.with_token_budget(None, Some(10))?;
+        assert_eq!(low.image_max_pixels(), 7_840);
+        assert_eq!(low.image_min_pixels(), 7_840);
+        // A floor above the active ceiling is clamped down to that ceiling.
+        let high_floor = cfg.with_token_budget(Some(3_000), None)?;
+        assert_eq!(high_floor.image_max_pixels(), 1_658_944);
+        assert_eq!(high_floor.image_min_pixels(), 1_658_944);
+        // The largest budget the sanity ceiling allows is accepted.
+        let max_full = cfg.with_token_budget(None, Some(81_632))?;
+        assert_eq!(max_full.image_max_pixels(), 63_999_488);
+        Ok(())
+    }
+
+    #[test]
+    fn config_refuses_pixel_budgets_over_the_sanity_ceiling() {
+        const OVER: u64 = MAX_VISION_BUDGET_PIXELS + 1;
+        let err = Glm5VisionConfig::new(
+            14, 2, 448, 1024, 4096, 24, 16, 4096, 10_240, 12_544, OVER, 10.0, 1e-5, 10_000.0,
+            [0.0; 3], [1.0; 3],
+        );
+        assert!(matches!(
+            err,
+            Err(Glm5VisionError::MaxPixelsAboveCeiling {
+                max_pixels: OVER,
+                ceiling: MAX_VISION_BUDGET_PIXELS,
+            })
+        ));
     }
 
     #[test]
@@ -1123,27 +1340,284 @@ mod tests {
     #[test]
     fn huge_image_is_capped_by_the_pixel_budget() -> Result<(), Glm5VisionError> {
         let cfg = production_config()?;
-        // 20000x10000 = 2e8 > 6272000: binary search must find the largest aligned canvas
-        // whose merge-block count stays within 8000 output tokens.
+        // 20000x10000 = 2e8 pixels, far over the 2116-token default: the binary search must
+        // land on exactly this largest aligned canvas within the budget.
         let img = RgbImage::new(20_000, 10_000, vec![0; 20_000 * 10_000 * 3])?;
         let out = preprocess_glm5_image(&img, &cfg)?;
-        assert!(u64::from(out.n_output_tokens()) <= 8000);
         assert_eq!(
-            u64::from(out.canvas_width()) % 28,
-            0,
-            "canvas width aligned"
+            (out.canvas_width(), out.canvas_height()),
+            (1792, 896),
+            "largest aligned canvas within 2116 tokens"
         );
-        assert_eq!(out.canvas_height() % 28, 0, "canvas height aligned");
-        assert!(u64::from(out.canvas_width()) * u64::from(out.canvas_height()) <= 6_272_000);
-        // content preserves the aspect ratio within a factor and never upscales
-        assert!(out.content_width() <= out.canvas_width());
-        assert!(out.content_height() <= out.canvas_height());
         assert_eq!(
-            f64::from(out.content_width()) / f64::from(out.content_height()),
-            2.0,
-            "content keeps the 2:1 aspect"
+            (out.content_width(), out.content_height()),
+            (1792, 896),
+            "content keeps the 2:1 aspect and never upscales"
+        );
+        assert_eq!(out.n_output_tokens(), 2048);
+        assert_eq!(
+            u64::from(out.canvas_width()) * u64::from(out.canvas_height()),
+            1_605_632,
         );
         Ok(())
+    }
+
+    #[test]
+    fn canvas_geometry_matches_the_reference_server_on_canonical_shapes()
+    -> Result<(), Glm5VisionError> {
+        let default_budget = production_config()?;
+        let full_budget = default_budget.with_token_budget(None, Some(8_000))?;
+        struct GeometryCase<'a> {
+            size: (u32, u32),
+            budget: &'a Glm5VisionConfig,
+            canvas: (u32, u32),
+            content: (u32, u32),
+            tokens: u32,
+        }
+        // Canvas and content geometry computed from the reference server's canvas sizing.
+        let cases = [
+            GeometryCase {
+                size: (5000, 3000),
+                budget: &default_budget,
+                canvas: (1652, 980),
+                content: (1633, 980),
+                tokens: 2065,
+            },
+            GeometryCase {
+                size: (3000, 5000),
+                budget: &default_budget,
+                canvas: (980, 1652),
+                content: (980, 1633),
+                tokens: 2065,
+            },
+            GeometryCase {
+                size: (4000, 4000),
+                budget: &default_budget,
+                canvas: (1288, 1288),
+                content: (1288, 1288),
+                tokens: 2116,
+            },
+            GeometryCase {
+                size: (4032, 3024),
+                budget: &default_budget,
+                canvas: (1456, 1092),
+                content: (1456, 1092),
+                tokens: 2028,
+            },
+            GeometryCase {
+                size: (5000, 3000),
+                budget: &full_budget,
+                canvas: (3220, 1932),
+                content: (3220, 1932),
+                tokens: 7935,
+            },
+            GeometryCase {
+                size: (3000, 5000),
+                budget: &full_budget,
+                canvas: (1932, 3220),
+                content: (1932, 3220),
+                tokens: 7935,
+            },
+            GeometryCase {
+                size: (4000, 4000),
+                budget: &full_budget,
+                canvas: (2492, 2492),
+                content: (2492, 2492),
+                tokens: 7921,
+            },
+            GeometryCase {
+                size: (4032, 3024),
+                budget: &full_budget,
+                canvas: (2884, 2156),
+                content: (2874, 2156),
+                tokens: 7931,
+            },
+        ];
+        for case in &cases {
+            let (w, h) = case.size;
+            let g = plan_canvas_geometry(w, h, case.budget)?;
+            assert_eq!((g.canvas_w, g.canvas_h), case.canvas, "{w}x{h} canvas");
+            assert_eq!((g.content_w, g.content_h), case.content, "{w}x{h} content");
+            let patches = u64::from(g.canvas_w / 14) * u64::from(g.canvas_h / 14);
+            assert_eq!(patches / 4, u64::from(case.tokens), "{w}x{h} tokens");
+            assert!(
+                u64::from(g.canvas_w) * u64::from(g.canvas_h) <= case.budget.image_max_pixels(),
+                "{w}x{h} canvas within the active budget"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn non_aligned_image_above_the_pixel_floor_keeps_its_size() -> Result<(), Glm5VisionError> {
+        let cfg = production_config()?;
+        // 449x447 aligns to a 476x448 canvas above the pixel floor, so the content scale is
+        // clamped to 1.0 and the content keeps the exact source size.
+        let img = RgbImage::new(449, 447, vec![7; 449 * 447 * 3])?;
+        let out = preprocess_glm5_image(&img, &cfg)?;
+        assert_eq!((out.canvas_width(), out.canvas_height()), (476, 448));
+        assert_eq!((out.content_width(), out.content_height()), (449, 447));
+        assert_eq!(out.n_output_tokens(), 272);
+        // The resample was the identity: content pixels match the source exactly.
+        for (c, plane) in out
+            .planar_rgb()
+            .as_chunks::<{ 476 * 448 }>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            for y in 0..447usize {
+                for x in 0..449usize {
+                    let px = &img.pixels()[(y * 449 + x) * 3..][..3];
+                    let expected =
+                        (f32::from(px[c]) / 255.0 - cfg.image_mean()[c]) / cfg.image_std()[c];
+                    assert_eq!(plane[y * 476 + x], expected, "plane {c} at ({x}, {y})");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn identity_copy_strip_wider_than_the_resize_guard() -> Result<(), Glm5VisionError> {
+        let cfg = production_config()?.with_token_budget(None, Some(8_000))?;
+        // 70000x1 aligns to a 70000x28 canvas within the 8000-token budget; the content keeps
+        // the source size, so the resample is the identity copy and the 70000-px side never
+        // reaches the resampler's 65536 guard.
+        for (w, canvas_w) in [(70_000u32, 70_000u32), (65_537, 65_548)] {
+            let img = RgbImage::new(w, 1, vec![9; w as usize * 3])?;
+            let out = preprocess_glm5_image(&img, &cfg)?;
+            assert_eq!(
+                (out.canvas_width(), out.canvas_height()),
+                (canvas_w, 28),
+                "{w}x1 canvas"
+            );
+            assert_eq!(
+                (out.content_width(), out.content_height()),
+                (w, 1),
+                "{w}x1 content"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resize_guard_bounds_only_required_resizes() -> Result<(), Glm5VisionError> {
+        let img = RgbImage::new(32_768, 1, vec![0; 32_768 * 3])?;
+        // A required resize at the guard boundary: 65536 is accepted, 65537 is refused.
+        let at_limit = resize_bicubic(&img, 65_536, 1)?;
+        assert_eq!((at_limit.width(), at_limit.height()), (65_536, 1));
+        assert!(matches!(
+            resize_bicubic(&img, 65_537, 1),
+            Err(Glm5VisionError::ResizeTarget {
+                width: 65_537,
+                height: 1
+            })
+        ));
+        assert!(matches!(
+            resize_bicubic(&img, 4, 0),
+            Err(Glm5VisionError::ResizeTarget { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn bicubic_fixed_point_weights_match_the_reference_kernel() {
+        // Golden fixed-point weight tables from the reference resampler's double arithmetic:
+        // normalized bicubic weights scaled by 2^22 with +/- 0.5 truncated toward zero, which
+        // pins the window bounds, the tap count, and the negative lobes.
+        let mut win = AxisWindow::new(5, 11);
+        assert_eq!(win.weights.len(), 5);
+        let upscale: &[(u32, u32, u32, &[i32])] = &[
+            (0, 0, 2, &[4_585_990, -391_686]),
+            (1, 0, 3, &[3_662_590, 585_183, -53_468]),
+            (2, 0, 3, &[1_505_958, 2_984_699, -296_353]),
+            (3, 0, 4, &[-157_562, 4_112_372, 255_251, -15_756]),
+            (4, 0, 4, &[-236_343, 2_095_576, 2_618_683, -283_612]),
+            (5, 1, 4, &[0, 4_194_304, 0, 0]),
+            (6, 1, 4, &[-283_612, 2_618_683, 2_095_576, -236_343]),
+            (7, 1, 4, &[-15_756, 255_251, 4_112_372, -157_562]),
+            (8, 2, 3, &[-296_353, 2_984_699, 1_505_958]),
+            (9, 2, 3, &[-53_468, 585_183, 3_662_590]),
+            (10, 3, 2, &[-391_686, 4_585_990]),
+        ];
+        for &(xx, xmin, xcnt, weights) in upscale {
+            win.compute(5, 11, xx);
+            assert_eq!(win.xmin, xmin, "5->11 xx={xx} xmin");
+            assert_eq!(win.xcnt, xcnt, "5->11 xx={xx} xcnt");
+            assert_eq!(
+                &win.weights[..xcnt as usize],
+                weights,
+                "5->11 xx={xx} weights"
+            );
+        }
+
+        let mut win = AxisWindow::new(64, 8);
+        assert_eq!(win.weights.len(), 33);
+        let interior: &[i32] = &[
+            -960, -7_488, -17_600, -28_224, -36_288, -38_720, -32_448, -14_400, 20_288, 80_832,
+            160_320, 249_536, 339_264, 420_288, 483_392, 519_360, 519_360, 483_392, 420_288,
+            339_264, 249_536, 160_320, 80_832, 20_288, -14_400, -32_448, -38_720, -36_288, -28_224,
+            -17_600, -7_488, -960,
+        ];
+        let downscale: &[(u32, u32, u32, &[i32])] = &[
+            (
+                0,
+                0,
+                20,
+                &[
+                    368_699, 456_752, 525_331, 564_420, 564_420, 525_331, 456_752, 368_699,
+                    271_186, 174_229, 87_845, 22_048, -15_649, -35_263, -42_079, -39_436, -30_673,
+                    -19_127, -8_138, -1_043,
+                ],
+            ),
+            (
+                1,
+                0,
+                28,
+                &[
+                    -35_824, -38_225, -32_034, -14_216, 20_029, 79_799, 158_272, 246_348, 334_930,
+                    414_919, 477_217, 512_726, 512_726, 477_217, 414_919, 334_930, 246_348,
+                    158_272, 79_799, 20_029, -14_216, -32_034, -38_225, -35_824, -27_863, -17_375,
+                    -7_392, -948,
+                ],
+            ),
+            (2, 4, 32, interior),
+            (3, 12, 32, interior),
+            (4, 20, 32, interior),
+            (5, 28, 32, interior),
+            (
+                6,
+                36,
+                28,
+                &[
+                    -948, -7_392, -17_375, -27_863, -35_824, -38_225, -32_034, -14_216, 20_029,
+                    79_799, 158_272, 246_348, 334_930, 414_919, 477_217, 512_726, 512_726, 477_217,
+                    414_919, 334_930, 246_348, 158_272, 79_799, 20_029, -14_216, -32_034, -38_225,
+                    -35_824,
+                ],
+            ),
+            (
+                7,
+                44,
+                20,
+                &[
+                    -1_043, -8_138, -19_127, -30_673, -39_436, -42_079, -35_263, -15_649, 22_048,
+                    87_845, 174_229, 271_186, 368_699, 456_752, 525_331, 564_420, 564_420, 525_331,
+                    456_752, 368_699,
+                ],
+            ),
+        ];
+        for &(xx, xmin, xcnt, weights) in downscale {
+            win.compute(64, 8, xx);
+            assert_eq!(win.xmin, xmin, "64->8 xx={xx} xmin");
+            assert_eq!(win.xcnt, xcnt, "64->8 xx={xx} xcnt");
+            assert_eq!(
+                &win.weights[..xcnt as usize],
+                weights,
+                "64->8 xx={xx} weights"
+            );
+        }
     }
 
     #[test]
