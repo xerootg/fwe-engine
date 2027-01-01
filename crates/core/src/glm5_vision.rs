@@ -457,8 +457,15 @@ pub struct RgbImage {
 }
 
 impl RgbImage {
-    /// Takes ownership of `rgb`, checking it holds exactly `width * height * 3` bytes.
+    /// Takes ownership of `rgb`, checking both sides are non-zero and the buffer holds exactly
+    /// `width * height * 3` bytes.
     pub fn new(width: u32, height: u32, rgb: Vec<u8>) -> Result<Self, Glm5VisionError> {
+        if width == 0 {
+            return Err(Glm5VisionError::ZeroSize("image width"));
+        }
+        if height == 0 {
+            return Err(Glm5VisionError::ZeroSize("image height"));
+        }
         let expected = u64::from(width)
             .checked_mul(u64::from(height))
             .and_then(|px| px.checked_mul(3))
@@ -1248,6 +1255,19 @@ mod tests {
     fn rgb_image_rejects_mismatched_buffers() -> Result<(), Glm5VisionError> {
         assert!(RgbImage::new(2, 2, vec![0; 11]).is_err());
         assert!(RgbImage::new(2, 2, vec![0; 13]).is_err());
+        // Zero-sided images carry no geometry to preprocess and are refused.
+        assert!(matches!(
+            RgbImage::new(0, 0, Vec::new()),
+            Err(Glm5VisionError::ZeroSize(_))
+        ));
+        assert!(matches!(
+            RgbImage::new(0, 2, Vec::new()),
+            Err(Glm5VisionError::ZeroSize(_))
+        ));
+        assert!(matches!(
+            RgbImage::new(2, 0, Vec::new()),
+            Err(Glm5VisionError::ZeroSize(_))
+        ));
         let img = RgbImage::new(2, 2, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])?;
         assert_eq!(img.pixels(), &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
         Ok(())

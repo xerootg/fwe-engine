@@ -224,8 +224,9 @@ pub fn decode_data_url_image(
 
     // Bound the decoded size from the raw base64 length before touching the payload, so a
     // whitespace-padded oversize payload is refused without scanning it: every 4 base64 chars
-    // carry at most 3 bytes.
-    let encoded_cap_chars = MAX_ENCODED_IMAGE_BYTES / 3 * 4 + 3;
+    // carry at most 3 bytes, so a padded encoding of exactly the cap is `ceil(cap / 3) * 4`
+    // chars. The post-decode byte check below stays authoritative.
+    let encoded_cap_chars = MAX_ENCODED_IMAGE_BYTES.div_ceil(3) * 4;
     if payload.len() as u64 > encoded_cap_chars {
         return Err(ImageDecodeError::EncodedTooLarge {
             actual: payload.len() as u64,
@@ -574,15 +575,30 @@ mod tests {
             Err(ImageDecodeError::EncodedTooLarge { .. })
         ));
 
-        // The base64 pre-bound counts raw chars: a payload of exactly `cap / 3 * 4 + 3` chars
-        // decodes to exactly 32 MiB and passes both bounds; one more char is refused up front.
-        let cap_chars = (MAX_ENCODED_IMAGE_BYTES / 3 * 4 + 3) as usize;
-        let at_prebound = format!("data:image/png;base64,{}", "A".repeat(cap_chars));
+        // The base64 pre-bound counts raw chars: the padded encoding of exactly 32 MiB is
+        // `ceil(cap / 3) * 4` chars and passes both bounds; one more char is refused up front.
+        let cap_chars = (MAX_ENCODED_IMAGE_BYTES.div_ceil(3) * 4) as usize;
+        let padded =
+            base64::engine::general_purpose::STANDARD
+                .encode(vec![0u8; MAX_ENCODED_IMAGE_BYTES as usize]);
+        assert_eq!(padded.len(), cap_chars);
+        assert!(
+            padded.ends_with('='),
+            "32 MiB is not a multiple of 3, so the encoding is padded"
+        );
+        let at_prebound = format!("data:image/png;base64,{padded}");
         let err = decode_data_url_image(&at_prebound, None);
         assert!(
             matches!(err, Err(ImageDecodeError::Format(_))),
-            "exactly-at-prebound payload must pass both size gates: {err:?}"
+            "padded payload of exactly the cap must pass both size gates: {err:?}"
         );
+        // Unpadded chars within the pre-bound that decode past the cap are refused by the
+        // post-decode byte check.
+        let over_decoded = format!("data:image/png;base64,{}", "A".repeat(cap_chars));
+        assert!(matches!(
+            decode_data_url_image(&over_decoded, None),
+            Err(ImageDecodeError::EncodedTooLarge { .. })
+        ));
         let over_prebound = format!("data:image/png;base64,{}", "A".repeat(cap_chars + 1));
         assert!(matches!(
             decode_data_url_image(&over_prebound, None),
