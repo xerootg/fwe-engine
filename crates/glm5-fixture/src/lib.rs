@@ -25,6 +25,8 @@ use fwe_core::splitmix64::SplitMix64;
 use fwe_formats::gguf::{GgmlType, GgufError};
 use fwe_formats::gguf_writer::{GgufKv, GgufTensorData, write_gguf};
 
+pub mod mmproj;
+
 /// Shape of the tiny model. The real values are in the comments.
 pub mod shape {
     /// Hidden size (4096).
@@ -250,16 +252,16 @@ pub fn tiny_glm5_gguf() -> Result<Vec<u8>, GgufError> {
     Ok(out)
 }
 
-struct OwnedTensor {
-    name: String,
-    dims: Vec<u64>,
-    ggml_type: GgmlType,
-    payload: Vec<u8>,
+pub(crate) struct OwnedTensor {
+    pub(crate) name: String,
+    pub(crate) dims: Vec<u64>,
+    pub(crate) ggml_type: GgmlType,
+    pub(crate) payload: Vec<u8>,
 }
 
 /// How an F32 tensor's values are drawn.
 #[derive(Clone, Copy)]
-enum F32Fill {
+pub(crate) enum F32Fill {
     /// Uniform in `[lo, hi)`.
     Uniform(f32, f32),
     /// Uniform in `[-2.25, -0.25)`: the fork's `ssm_a = -exp(A_log)` is negative. Drawn without
@@ -552,23 +554,23 @@ const fn block_scale(ty: GgmlType) -> Option<BlockScale> {
 }
 
 /// The fixture's deterministic generator: a seeded [`SplitMix64`] driving role-specific fills.
-struct Generator {
+pub(crate) struct Generator {
     rng: SplitMix64,
 }
 
 impl Generator {
-    const fn new(seed: u64) -> Self {
+    pub(crate) const fn new(seed: u64) -> Self {
         Self {
             rng: SplitMix64::new(seed),
         }
     }
 
     /// Uniform in `[0, 1)` with 24 random bits, exact in f32.
-    fn unit(&mut self) -> f32 {
+    pub(crate) fn unit(&mut self) -> f32 {
         (self.rng.next_u64() >> 40) as f32 * (1.0 / 16_777_216.0)
     }
 
-    fn f32_tensor(&mut self, name: String, dims: &[u64], fill: F32Fill) -> OwnedTensor {
+    pub(crate) fn f32_tensor(&mut self, name: String, dims: &[u64], fill: F32Fill) -> OwnedTensor {
         let n: u64 = dims.iter().product();
         let half_width = (3.0 / dims[0] as f32).sqrt();
         let payload = (0..n)

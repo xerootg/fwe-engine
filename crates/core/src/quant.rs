@@ -395,6 +395,22 @@ pub const fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
+/// IEEE-754 binary32 to bfloat16 conversion using round-to-nearest-even; infinities stay
+/// infinite and NaNs keep their sign and quiet bit.
+#[must_use]
+pub const fn f32_to_bf16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = (bits >> 16) as u16 & 0x8000;
+    let rest = bits & 0x7fff_ffff;
+    if rest > 0x7f80_0000 {
+        // NaN: keep the sign and the top of the payload, and force the quiet bit.
+        return sign | 0x7fc0 | ((rest >> 16) as u16 & 0x007f);
+    }
+    // Round to nearest even: add the rounding bias plus the kept mantissa's low bit.
+    let rounded = bits + 0x7fff + ((bits >> 16) & 1);
+    (rounded >> 16) as u16
+}
+
 /// Quantizes `QK8_0` (32) finite floats into one `Q8_0` block (34 bytes: `f16` scale + 32 `i8`).
 pub fn quantize_q8_0_block(src: &[f32], dst: &mut [u8]) -> Result<(), QuantError> {
     if src.len() != QK8_0 {
@@ -582,6 +598,25 @@ impl std::error::Error for QuantError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bf16_conversion_rounds_and_round_trips() {
+        assert_eq!(f32_to_bf16(0.0), 0x0000);
+        assert_eq!(f32_to_bf16(-0.0), 0x8000);
+        assert_eq!(f32_to_bf16(1.0), 0x3f80);
+        assert_eq!(f32_to_bf16(-1.0), 0xbf80);
+        assert_eq!(f32_to_bf16(f32::INFINITY), 0x7f80);
+        assert_eq!(f32_to_bf16(f32::NEG_INFINITY), 0xff80);
+        assert_eq!(f32_to_bf16(f32::NAN) & 0x7fc0, 0x7fc0);
+        // Round to nearest even: just above the 0x3f80 midpoint rounds up, just below stays.
+        assert_eq!(f32_to_bf16(f32::from_bits(0x3f80_0001)), 0x3f80);
+        assert_eq!(f32_to_bf16(f32::from_bits(0x3f7f_ffff)), 0x3f80);
+        assert_eq!(f32_to_bf16(f32::from_bits(0x3f7f_7fff)), 0x3f7f);
+        // Every finite or infinite bf16 value round-trips exactly through f32.
+        for bits in [0u16, 1, 0x0080, 0x3f80, 0xbf80, 0x7f80, 0xff80, 0x7f7f] {
+            assert_eq!(f32_to_bf16(bf16_to_f32(bits)), bits);
+        }
+    }
 
     #[test]
     fn f16_conversion_handles_normal_zero_and_subnormal() {

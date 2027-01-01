@@ -51,7 +51,7 @@ use fwe_core::splitmix64::SplitMix64;
 use fwe_core::tensor::{
     ColumnBatch, MAX_DECODE_COLUMNS, MatrixShape, RowRange, TensorRole, WeightFormat,
 };
-use fwe_formats::gguf::{GgmlType, GgufFile, ShardedGgufFile};
+use fwe_formats::gguf::{GgmlType, GgufFile, Glm5MmprojSpec, ShardedGgufFile};
 use fwe_formats::io::read_bounded;
 use fwe_formats::model_bundle::pack_qwen35_model_bundle;
 use fwe_formats::packer::{PackDirective, pack_iq4_xs_bundle};
@@ -329,6 +329,46 @@ pub(crate) fn print_glm5_config(title: &str, cfg: &Glm5Config) {
         cfg.shared_ffn(),
         cfg.eos_token_ids(),
         cfg.bos_token_id(),
+    );
+}
+
+pub(crate) fn print_glm5v_mmproj(title: &str, spec: &Glm5MmprojSpec) {
+    let cfg = spec.vision_config();
+    println!("=== {title} (glm5v mmproj) ===");
+    println!(
+        "vision: {} blocks, hidden={}, heads={}x{}d, ffn={}, patch={}px, merge={}x, proj={}, merger_ffn={}",
+        cfg.block_count(),
+        cfg.embedding_length(),
+        cfg.head_count(),
+        cfg.head_dim(),
+        cfg.feed_forward_length(),
+        cfg.patch_size(),
+        cfg.spatial_merge_size(),
+        cfg.projection_dim(),
+        cfg.merger_ffn_length(),
+    );
+    println!(
+        "budget: min_px={} ({} tokens) .. max_px={} ({} tokens), align={}px, clamp={}, eps={}, rope_theta={}",
+        cfg.image_min_pixels(),
+        cfg.image_min_pixels() / cfg.align_factor().pow(2),
+        cfg.image_max_pixels(),
+        cfg.image_max_pixels() / cfg.align_factor().pow(2),
+        cfg.align_factor(),
+        cfg.swiglu_clamp(),
+        cfg.layer_norm_eps(),
+        cfg.rope_theta(),
+    );
+    println!(
+        "tensors: {} blocks x 14, patch_embd {:?} x2 + bias {:?}, post_ln {:?}, patch_merger {:?}, fc {:?}, merger gate/up {:?}/down {:?}, all {:?} or F32",
+        spec.blocks().len(),
+        spec.patch_embd().dims(),
+        spec.patch_embd_bias().dims(),
+        spec.post_ln().dims(),
+        spec.patch_merger().dims(),
+        spec.fc().dims(),
+        spec.gate().dims(),
+        spec.down().dims(),
+        spec.gate().ggml_type(),
     );
 }
 

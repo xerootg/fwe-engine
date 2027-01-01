@@ -40,8 +40,9 @@ The expert store sits beside that graph:
 ```
 
 `fwe-glm5-fixture` sits outside this graph: a test-asset crate (depends on `fwe-core` and
-`fwe-formats` only) that generates the tiny GLM-5.3-Flash GGUF and carries the llama.cpp fork's
-golds for it. Engine crates use it only as a dev-dependency.
+`fwe-formats` only) that generates the tiny GLM-5.3-Flash GGUF and the matching tiny `glm5v`
+`mmproj` GGUF, and carries the llama.cpp fork's golds for the former. Engine crates use it only
+as a dev-dependency.
 
 `fwe-expert-store` sits between `fwe-core`, `fwe-formats` and the operating system: the expert
 store's one place for `unsafe` code and raw system calls (the page size, page-aligned and locked

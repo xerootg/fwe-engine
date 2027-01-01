@@ -28,6 +28,7 @@ use fwe_core::ggml_quant::{QuantType, dequantize_row};
 use fwe_core::glm5::{Glm5Config, Glm5Error, Glm5FfnSpec, Glm5Mixer, Glm5Spec, HC_STREAMS};
 use fwe_core::glm5_indexer::IndexerSpec;
 use fwe_core::glm5_mla::MlaSpec;
+use fwe_core::glm5_vision::{Glm5VisionConfig, Glm5VisionError};
 use fwe_core::kda::{GateForm, KDA_CONV_KERNEL, KdaSpec};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, QK_K};
 use fwe_core::qwen4::{
@@ -1068,6 +1069,13 @@ impl GgufFile {
         extract_glm5_config_from(&self.metadata, |name| self.tensor(name))
     }
 
+    /// Extracts a validated `glm5v` multimodal projector (`clip` architecture) specification
+    /// from this single-file GGUF: vision configuration plus the full validated tensor
+    /// directory.
+    pub fn extract_glm5v_mmproj_spec(&self) -> Result<Glm5MmprojSpec, GgufError> {
+        extract_glm5v_mmproj_from(&self.metadata, |name| self.tensor(name))
+    }
+
     fn opt_present_u64(&self, key: &'static str) -> Result<Option<u64>, GgufError> {
         meta_opt_u64(&self.metadata, key)
     }
@@ -1993,6 +2001,13 @@ impl ShardedGgufFile {
     pub fn extract_glm5_config(&self) -> Result<Glm5Config, GgufError> {
         extract_glm5_config_from(self.metadata(), |name| self.tensor(name))
     }
+
+    /// Extracts a validated `glm5v` multimodal projector (`clip` architecture) specification
+    /// from this single-file GGUF: vision configuration plus the full validated tensor
+    /// directory.
+    pub fn extract_glm5v_mmproj_spec(&self) -> Result<Glm5MmprojSpec, GgufError> {
+        extract_glm5v_mmproj_from(self.metadata(), |name| self.tensor(name))
+    }
 }
 
 fn parse_shard_filename(path: &Path) -> Result<(String, usize, usize), GgufError> {
@@ -2091,6 +2106,17 @@ fn meta_req_usize(
         .as_u64()
         .ok_or(GgufError::InvalidMetadataValue(key))?;
     usize::try_from(v).map_err(|_| GgufError::InvalidMetadataValue(key))
+}
+
+fn meta_req_u64(
+    metadata: &HashMap<String, GgufValue>,
+    key: &'static str,
+) -> Result<u64, GgufError> {
+    metadata
+        .get(key)
+        .ok_or(GgufError::MissingMetadata(key))?
+        .as_u64()
+        .ok_or(GgufError::InvalidMetadataValue(key))
 }
 
 fn meta_opt_u64(
@@ -3130,6 +3156,425 @@ fn extract_glm5_config_from<'a>(
     )?)
 }
 
+/// One validated tensor of a `glm5v` multimodal projector checkpoint: exact GGML dimensions,
+/// storage type, and where its payload sits inside the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MmprojTensor {
+    name: String,
+    dims: Vec<u64>,
+    ggml_type: GgmlType,
+    data_rel_offset: u64,
+    byte_len: u64,
+}
+
+impl MmprojTensor {
+    /// Tensor name in the GGUF directory.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// GGML dimensions `(ne0, ne1, ...)` with the innermost dimension first.
+    pub fn dims(&self) -> &[u64] {
+        &self.dims
+    }
+
+    /// Storage type; a projector checkpoint carries only `F32` and `Bf16` tensors.
+    pub const fn ggml_type(&self) -> GgmlType {
+        self.ggml_type
+    }
+
+    /// Byte offset of the payload relative to the file's data section.
+    pub const fn data_rel_offset(&self) -> u64 {
+        self.data_rel_offset
+    }
+
+    /// Encoded payload length in bytes.
+    pub const fn byte_len(&self) -> u64 {
+        self.byte_len
+    }
+}
+
+/// The tensors of one vision transformer block, in pipeline order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Glm5MmprojBlock {
+    ln1: MmprojTensor,
+    attn_qkv: MmprojTensor,
+    attn_qkv_bias: MmprojTensor,
+    attn_q_norm: MmprojTensor,
+    attn_k_norm: MmprojTensor,
+    attn_out: MmprojTensor,
+    attn_out_bias: MmprojTensor,
+    ln2: MmprojTensor,
+    ffn_gate: MmprojTensor,
+    ffn_gate_bias: MmprojTensor,
+    ffn_up: MmprojTensor,
+    ffn_up_bias: MmprojTensor,
+    ffn_down: MmprojTensor,
+    ffn_down_bias: MmprojTensor,
+}
+
+impl Glm5MmprojBlock {
+    pub const fn ln1(&self) -> &MmprojTensor {
+        &self.ln1
+    }
+    pub const fn attn_qkv(&self) -> &MmprojTensor {
+        &self.attn_qkv
+    }
+    pub const fn attn_qkv_bias(&self) -> &MmprojTensor {
+        &self.attn_qkv_bias
+    }
+    pub const fn attn_q_norm(&self) -> &MmprojTensor {
+        &self.attn_q_norm
+    }
+    pub const fn attn_k_norm(&self) -> &MmprojTensor {
+        &self.attn_k_norm
+    }
+    pub const fn attn_out(&self) -> &MmprojTensor {
+        &self.attn_out
+    }
+    pub const fn attn_out_bias(&self) -> &MmprojTensor {
+        &self.attn_out_bias
+    }
+    pub const fn ln2(&self) -> &MmprojTensor {
+        &self.ln2
+    }
+    pub const fn ffn_gate(&self) -> &MmprojTensor {
+        &self.ffn_gate
+    }
+    pub const fn ffn_gate_bias(&self) -> &MmprojTensor {
+        &self.ffn_gate_bias
+    }
+    pub const fn ffn_up(&self) -> &MmprojTensor {
+        &self.ffn_up
+    }
+    pub const fn ffn_up_bias(&self) -> &MmprojTensor {
+        &self.ffn_up_bias
+    }
+    pub const fn ffn_down(&self) -> &MmprojTensor {
+        &self.ffn_down
+    }
+    pub const fn ffn_down_bias(&self) -> &MmprojTensor {
+        &self.ffn_down_bias
+    }
+}
+
+/// The validated tensor directory and configuration of a `glm5v` (`clip` architecture)
+/// multimodal projector checkpoint.
+///
+/// Every required tensor is checked against the exact GGML dimensions the vision tower and the
+/// patch merger consume, and every storage type must be `F32` or `Bf16`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Glm5MmprojSpec {
+    vision: Glm5VisionConfig,
+    patch_embd: MmprojTensor,
+    patch_embd_alt: MmprojTensor,
+    patch_embd_bias: MmprojTensor,
+    blocks: Vec<Glm5MmprojBlock>,
+    post_ln: MmprojTensor,
+    patch_merger: MmprojTensor,
+    patch_merger_bias: MmprojTensor,
+    fc: MmprojTensor,
+    post_norm: MmprojTensor,
+    post_norm_bias: MmprojTensor,
+    gate: MmprojTensor,
+    up: MmprojTensor,
+    down: MmprojTensor,
+}
+
+impl Glm5MmprojSpec {
+    /// Validated vision-tower configuration, including the token budget and normalization
+    /// constants the preprocessor needs.
+    pub const fn vision_config(&self) -> &Glm5VisionConfig {
+        &self.vision
+    }
+
+    /// Embedding width of the text model this projector feeds; pair it only with a text model
+    /// whose hidden width matches ([`Self::require_text_compatibility`]).
+    pub const fn text_embedding_dim(&self) -> u32 {
+        self.vision.projection_dim()
+    }
+
+    /// Refuses a pairing with a text model whose embedding width differs from the projector
+    /// output.
+    pub fn require_text_compatibility(&self, text: &Glm5Config) -> Result<(), GgufError> {
+        if usize::try_from(self.text_embedding_dim())
+            .map(|dim| dim == text.spec().hidden())
+            .unwrap_or(false)
+        {
+            Ok(())
+        } else {
+            Err(GgufError::ProjectorTextMismatch {
+                projector_dim: u64::from(self.text_embedding_dim()),
+                text_hidden: text.spec().hidden(),
+            })
+        }
+    }
+
+    /// Patch embedding of the first temporal frame, dims `[patch, patch, 3, n_embd]`.
+    pub const fn patch_embd(&self) -> &MmprojTensor {
+        &self.patch_embd
+    }
+
+    /// Patch embedding of the second temporal frame, dims `[patch, patch, 3, n_embd]`.
+    pub const fn patch_embd_alt(&self) -> &MmprojTensor {
+        &self.patch_embd_alt
+    }
+
+    /// Patch embedding bias, dims `[n_embd]`.
+    pub const fn patch_embd_bias(&self) -> &MmprojTensor {
+        &self.patch_embd_bias
+    }
+
+    /// The vision transformer blocks, in order.
+    pub fn blocks(&self) -> &[Glm5MmprojBlock] {
+        &self.blocks
+    }
+
+    /// Final vision RMSNorm, dims `[n_embd]`.
+    pub const fn post_ln(&self) -> &MmprojTensor {
+        &self.post_ln
+    }
+
+    /// Spatial-merge convolution, dims `[merge, merge, n_embd, proj_dim]`.
+    pub const fn patch_merger(&self) -> &MmprojTensor {
+        &self.patch_merger
+    }
+
+    /// Spatial-merge convolution bias, dims `[proj_dim]`.
+    pub const fn patch_merger_bias(&self) -> &MmprojTensor {
+        &self.patch_merger_bias
+    }
+
+    /// Merger input projection, dims `[proj_dim, proj_dim]`.
+    pub const fn fc(&self) -> &MmprojTensor {
+        &self.fc
+    }
+
+    /// Merger layer norm weight and bias, dims `[proj_dim]`.
+    pub const fn post_norm(&self) -> &MmprojTensor {
+        &self.post_norm
+    }
+
+    /// Merger layer norm bias, dims `[proj_dim]`.
+    pub const fn post_norm_bias(&self) -> &MmprojTensor {
+        &self.post_norm_bias
+    }
+
+    /// Merger gated-FFN gate projection, dims `[proj_dim, merger_ffn]`.
+    pub const fn gate(&self) -> &MmprojTensor {
+        &self.gate
+    }
+
+    /// Merger gated-FFN up projection, dims `[proj_dim, merger_ffn]`.
+    pub const fn up(&self) -> &MmprojTensor {
+        &self.up
+    }
+
+    /// Merger down projection, dims `[merger_ffn, proj_dim]`.
+    pub const fn down(&self) -> &MmprojTensor {
+        &self.down
+    }
+}
+
+fn extract_glm5v_mmproj_from<'a>(
+    metadata: &HashMap<String, GgufValue>,
+    lookup_tensor: impl Fn(&str) -> Option<&'a GgufTensorInfo>,
+) -> Result<Glm5MmprojSpec, GgufError> {
+    let arch = read_architecture_meta(metadata)?;
+    if arch != "clip" {
+        return Err(GgufError::UnsupportedArchitecture(arch.to_owned()));
+    }
+    match metadata.get("clip.has_vision_encoder") {
+        Some(v) if v.as_bool() == Some(true) => {}
+        Some(_) => return Err(GgufError::InvalidMetadataValue("clip.has_vision_encoder")),
+        None => return Err(GgufError::MissingMetadata("clip.has_vision_encoder")),
+    }
+    match metadata
+        .get("clip.projector_type")
+        .and_then(GgufValue::as_str)
+    {
+        Some("glm5v") => {}
+        Some(other) => return Err(GgufError::UnsupportedProjectorType(other.to_owned())),
+        None => return Err(GgufError::MissingMetadata("clip.projector_type")),
+    }
+
+    let meta_u32 = |key: &'static str| -> Result<u32, GgufError> {
+        u32::try_from(meta_req_u64(metadata, key)?)
+            .map_err(|_| GgufError::InvalidMetadataValue(key))
+    };
+    let embedding_length = meta_u32("clip.vision.embedding_length")?;
+    let head_count = meta_u32("clip.vision.attention.head_count")?;
+    let feed_forward_length = meta_u32("clip.vision.feed_forward_length")?;
+    let block_count = meta_u32("clip.vision.block_count")?;
+    let projection_dim = meta_u32("clip.vision.projection_dim")?;
+    let image_size = meta_u32("clip.vision.image_size")?;
+    let patch_size = meta_u32("clip.vision.patch_size")?;
+    let spatial_merge_size = match meta_opt_u64(metadata, "clip.vision.spatial_merge_size")? {
+        Some(v) => u32::try_from(v)
+            .map_err(|_| GgufError::InvalidMetadataValue("clip.vision.spatial_merge_size"))?,
+        None => 2,
+    };
+    let image_min_pixels = meta_req_u64(metadata, "clip.vision.image_min_pixels")?;
+    let image_max_pixels = meta_req_u64(metadata, "clip.vision.image_max_pixels")?;
+    let layer_norm_eps = meta_req_f64(metadata, "clip.vision.attention.layer_norm_epsilon")? as f32;
+    let swiglu_clamp = meta_req_f64(metadata, "clip.vision.swiglu_clamp")? as f32;
+
+    let mean_key = "clip.vision.image_mean";
+    let std_key = "clip.vision.image_std";
+    let read_channels = |key: &'static str| -> Result<[f32; 3], GgufError> {
+        let GgufValue::Array(items) = metadata.get(key).ok_or(GgufError::MissingMetadata(key))?
+        else {
+            return Err(GgufError::InvalidMetadataValue(key));
+        };
+        if items.len() < 3 {
+            return Err(GgufError::InvalidMetadataValue(key));
+        }
+        let mut out = [0.0f32; 3];
+        for (slot, item) in out.iter_mut().zip(items) {
+            *slot = item.as_f64().ok_or(GgufError::InvalidMetadataValue(key))? as f32;
+        }
+        Ok(out)
+    };
+    let image_mean = read_channels(mean_key)?;
+    let image_std = read_channels(std_key)?;
+
+    // The merger FFN width exists only in the tensor shapes; read it from mm.gate.weight.
+    let gate_info = lookup_tensor("mm.gate.weight")
+        .ok_or_else(|| GgufError::MissingTensor("mm.gate.weight".to_owned()))?;
+    if gate_info.dims().len() != 2 {
+        return Err(GgufError::TensorShapeMismatch {
+            tensor: "mm.gate.weight".to_owned(),
+            expected: vec![u64::from(projection_dim), 0],
+            actual: gate_info.dims().to_vec(),
+        });
+    }
+    let merger_ffn_length = u32::try_from(gate_info.dims()[1])
+        .map_err(|_| GgufError::InvalidTensorDims)?;
+    if merger_ffn_length == 0 {
+        return Err(GgufError::InvalidTensorDims);
+    }
+
+    let vision = Glm5VisionConfig::new(
+        patch_size,
+        spatial_merge_size,
+        image_size,
+        embedding_length,
+        feed_forward_length,
+        block_count,
+        head_count,
+        projection_dim,
+        merger_ffn_length,
+        image_min_pixels,
+        image_max_pixels,
+        swiglu_clamp,
+        layer_norm_eps,
+        // The 2D axial vision RoPE base is a fixed property of the glm5v tower.
+        10_000.0,
+        image_mean,
+        image_std,
+    )
+    .map_err(GgufError::Vision)?;
+
+    if usize::try_from(block_count)
+        .map(|n| n > MAX_MODEL_LAYERS)
+        .unwrap_or(true)
+    {
+        return Err(GgufError::LimitExceeded {
+            field: "clip.vision.block_count",
+            actual: u64::from(block_count),
+            limit: MAX_MODEL_LAYERS as u64,
+        });
+    }
+
+    let require = |name: &str, expected: &[u64]| -> Result<MmprojTensor, GgufError> {
+        require_mmproj_tensor(&lookup_tensor, name, expected)
+    };
+    let n = u64::from(embedding_length);
+    let f = u64::from(feed_forward_length);
+    let hd = u64::from(vision.head_dim());
+    let p = u64::from(projection_dim);
+    let mf = u64::from(merger_ffn_length);
+    let ps = u64::from(patch_size);
+    let msz = u64::from(spatial_merge_size);
+
+    let patch_embd = require("v.patch_embd.weight", &[ps, ps, 3, n])?;
+    let patch_embd_alt = require("v.patch_embd.weight.1", &[ps, ps, 3, n])?;
+    let patch_embd_bias = require("v.patch_embd.bias", &[n])?;
+    let mut blocks = Vec::with_capacity(block_count as usize);
+    for il in 0..block_count {
+        let name = |suffix: &str| format!("v.blk.{il}.{suffix}");
+        blocks.push(Glm5MmprojBlock {
+            ln1: require(&name("ln1.weight"), &[n])?,
+            attn_qkv: require(&name("attn_qkv.weight"), &[n, 3 * n])?,
+            attn_qkv_bias: require(&name("attn_qkv.bias"), &[3 * n])?,
+            attn_q_norm: require(&name("attn_q_norm.weight"), &[hd])?,
+            attn_k_norm: require(&name("attn_k_norm.weight"), &[hd])?,
+            attn_out: require(&name("attn_out.weight"), &[n, n])?,
+            attn_out_bias: require(&name("attn_out.bias"), &[n])?,
+            ln2: require(&name("ln2.weight"), &[n])?,
+            ffn_gate: require(&name("ffn_gate.weight"), &[n, f])?,
+            ffn_gate_bias: require(&name("ffn_gate.bias"), &[f])?,
+            ffn_up: require(&name("ffn_up.weight"), &[n, f])?,
+            ffn_up_bias: require(&name("ffn_up.bias"), &[f])?,
+            ffn_down: require(&name("ffn_down.weight"), &[f, n])?,
+            ffn_down_bias: require(&name("ffn_down.bias"), &[n])?,
+        });
+    }
+    let post_ln = require("v.post_ln.weight", &[n])?;
+    let patch_merger = require("mm.patch_merger.weight", &[msz, msz, n, p])?;
+    let patch_merger_bias = require("mm.patch_merger.bias", &[p])?;
+    let fc = require("mm.model.fc.weight", &[p, p])?;
+    let post_norm = require("mm.post_norm.weight", &[p])?;
+    let post_norm_bias = require("mm.post_norm.bias", &[p])?;
+    let gate = require("mm.gate.weight", &[p, mf])?;
+    let up = require("mm.up.weight", &[p, mf])?;
+    let down = require("mm.down.weight", &[mf, p])?;
+
+    Ok(Glm5MmprojSpec {
+        vision,
+        patch_embd,
+        patch_embd_alt,
+        patch_embd_bias,
+        blocks,
+        post_ln,
+        patch_merger,
+        patch_merger_bias,
+        fc,
+        post_norm,
+        post_norm_bias,
+        gate,
+        up,
+        down,
+    })
+}
+
+/// Looks a tensor up, requires its exact GGML dimensions, and refuses any storage type beyond
+/// the dense `F32`/`Bf16` pair a projector checkpoint carries.
+fn require_mmproj_tensor<'a>(
+    lookup_tensor: impl Fn(&str) -> Option<&'a GgufTensorInfo>,
+    name: &str,
+    expected: &[u64],
+) -> Result<MmprojTensor, GgufError> {
+    let info = lookup_tensor(name).ok_or_else(|| GgufError::MissingTensor(name.to_owned()))?;
+    if info.dims() != expected {
+        return Err(GgufError::TensorShapeMismatch {
+            tensor: name.to_owned(),
+            expected: expected.to_vec(),
+            actual: info.dims().to_vec(),
+        });
+    }
+    if !matches!(info.ggml_type(), GgmlType::F32 | GgmlType::Bf16) {
+        return Err(GgufError::UnsupportedQuantForInference(info.ggml_type()));
+    }
+    Ok(MmprojTensor {
+        name: name.to_owned(),
+        dims: info.dims().to_vec(),
+        ggml_type: info.ggml_type(),
+        data_rel_offset: info.data_rel_offset(),
+        byte_len: info.byte_len(),
+    })
+}
+
 fn align_up(offset: u64, alignment: u64) -> Option<u64> {
     let rem = offset % alignment;
     if rem == 0 {
@@ -3393,6 +3838,14 @@ pub enum GgufError {
     Config(ConfigError),
     Qwen4(Qwen4Error),
     Glm5(Glm5Error),
+    Vision(Glm5VisionError),
+    /// A multimodal projector names a projector type this engine does not carry.
+    UnsupportedProjectorType(String),
+    /// A projector's output width differs from the paired text model's embedding width.
+    ProjectorTextMismatch {
+        projector_dim: u64,
+        text_hidden: usize,
+    },
 }
 
 impl From<ConfigError> for GgufError {
@@ -3410,6 +3863,12 @@ impl From<Qwen4Error> for GgufError {
 impl From<Glm5Error> for GgufError {
     fn from(value: Glm5Error) -> Self {
         Self::Glm5(value)
+    }
+}
+
+impl From<Glm5VisionError> for GgufError {
+    fn from(value: Glm5VisionError) -> Self {
+        Self::Vision(value)
     }
 }
 
@@ -3494,6 +3953,18 @@ impl fmt::Display for GgufError {
             Self::Config(err) => write!(f, "model config error: {err}"),
             Self::Qwen4(err) => write!(f, "Qwen4 config error: {err}"),
             Self::Glm5(err) => write!(f, "GLM-5.3-Flash config error: {err}"),
+            Self::Vision(err) => write!(f, "vision config error: {err}"),
+            Self::UnsupportedProjectorType(t) => {
+                write!(f, "unsupported multimodal projector type `{t}`")
+            }
+            Self::ProjectorTextMismatch {
+                projector_dim,
+                text_hidden,
+            } => write!(
+                f,
+                "projector output width {projector_dim} does not match the text model's \
+                 embedding width {text_hidden}"
+            ),
         }
     }
 }
@@ -4618,6 +5089,78 @@ mod tests {
         reg_second.unregister(&mut alloc)?;
         assert_eq!(alloc.live_registered.len(), 0);
         assert_eq!(alloc.alloc_device_calls, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn glm5v_mmproj_extraction_rejects_foreign_metadata_before_tensors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let write = |name: &str, kvs: &[GgufKv<'_>]| -> Result<std::path::PathBuf, GgufError> {
+            let path = dir.path().join(name);
+            write_gguf_file(&path, kvs, &[])?;
+            Ok(path)
+        };
+        let clip = || -> Vec<GgufKv<'static>> {
+            vec![
+                GgufKv::Str("general.architecture", "clip"),
+                GgufKv::Bool("clip.has_vision_encoder", true),
+                GgufKv::Str("clip.projector_type", "mlp"),
+            ]
+        };
+
+        let err = GgufFile::open(&write(
+            "text_arch.gguf",
+            &[GgufKv::Str("general.architecture", "glm5-next")],
+        )?)?
+        .extract_glm5v_mmproj_spec();
+        assert!(matches!(
+            err,
+            Err(GgufError::UnsupportedArchitecture(arch)) if arch == "glm5-next"
+        ));
+
+        let err = GgufFile::open(&write(
+            "no_vision_flag.gguf",
+            &[GgufKv::Str("general.architecture", "clip")],
+        )?)?
+        .extract_glm5v_mmproj_spec();
+        assert!(matches!(
+            err,
+            Err(GgufError::MissingMetadata("clip.has_vision_encoder"))
+        ));
+
+        let err = GgufFile::open(&write(
+            "audio_only.gguf",
+            &[
+                GgufKv::Str("general.architecture", "clip"),
+                GgufKv::Bool("clip.has_vision_encoder", false),
+            ],
+        )?)?
+        .extract_glm5v_mmproj_spec();
+        assert!(matches!(
+            err,
+            Err(GgufError::InvalidMetadataValue("clip.has_vision_encoder"))
+        ));
+
+        let err = GgufFile::open(&write("wrong_proj.gguf", &clip())?)?.extract_glm5v_mmproj_spec();
+        assert!(matches!(
+            err,
+            Err(GgufError::UnsupportedProjectorType(projector)) if projector == "mlp"
+        ));
+
+        // Without the projector-type key the extraction refuses too.
+        let err = GgufFile::open(&write(
+            "no_proj.gguf",
+            &[
+                GgufKv::Str("general.architecture", "clip"),
+                GgufKv::Bool("clip.has_vision_encoder", true),
+            ],
+        )?)?
+        .extract_glm5v_mmproj_spec();
+        assert!(matches!(
+            err,
+            Err(GgufError::MissingMetadata("clip.projector_type"))
+        ));
         Ok(())
     }
 }
