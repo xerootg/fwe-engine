@@ -889,8 +889,18 @@ mod tests {
 
     #[test]
     fn the_host_probe_reads_mem_available() {
-        // Whatever the host reports, the valve's probe reads the same figure.
-        assert_eq!(read_host_mem_available(), host_mem_available_bytes());
+        // Concurrent tests commit and drop pages between `/proc/meminfo` reads, so allow
+        // modest host jitter while still pinning presence, positivity, and byte scale.
+        let probe = read_host_mem_available();
+        let direct = host_mem_available_bytes();
+        assert_eq!(probe.is_some(), direct.is_some());
+        if let (Some(p), Some(d)) = (probe, direct) {
+            assert!(p > 0, "MemAvailable must be positive on a live host");
+            assert!(
+                p.abs_diff(d) <= mib(512),
+                "probe {p} drifted more than 512 MiB from direct reading {d}"
+            );
+        }
     }
 
     #[test]

@@ -72,6 +72,10 @@ struct MmprojOverrides {
     image_mean_len: Option<usize>,
     /// Metadata `clip.vision.block_count` override.
     block_count: Option<u64>,
+    /// `clip.use_silu` (the valid file carries `Some(true)`).
+    use_silu: Option<bool>,
+    /// `clip.use_gelu` (the valid file omits this key).
+    use_gelu: Option<bool>,
 }
 
 impl Default for MmprojOverrides {
@@ -85,6 +89,8 @@ impl Default for MmprojOverrides {
             transposed_tensor: None,
             image_mean_len: None,
             block_count: None,
+            use_silu: Some(true),
+            use_gelu: None,
         }
     }
 }
@@ -177,7 +183,7 @@ fn build_mmproj(overrides: &MmprojOverrides) -> Result<(Vec<OwnedTensor>, Vec<u8
     let std = [0.268_629_55f32, 0.261_302_6, 0.275_777_1];
     let mut mean = vec![0.481_454_66f32, 0.457_827_5, 0.408_210_73];
     mean.resize(overrides.image_mean_len.unwrap_or(3), 0.25);
-    let kvs = [
+    let mut kvs = vec![
         GgufKv::Str("general.architecture", "clip"),
         GgufKv::Str("general.type", "mmproj"),
         GgufKv::Str("general.name", "tiny glm5v mmproj fixture"),
@@ -185,7 +191,14 @@ fn build_mmproj(overrides: &MmprojOverrides) -> Result<(Vec<OwnedTensor>, Vec<u8
         GgufKv::Bool("clip.has_vision_encoder", true),
         GgufKv::Bool("clip.has_audio_encoder", false),
         GgufKv::Str("clip.projector_type", overrides.projector_type),
-        GgufKv::Bool("clip.use_silu", true),
+    ];
+    if let Some(use_silu) = overrides.use_silu {
+        kvs.push(GgufKv::Bool("clip.use_silu", use_silu));
+    }
+    if let Some(use_gelu) = overrides.use_gelu {
+        kvs.push(GgufKv::Bool("clip.use_gelu", use_gelu));
+    }
+    kvs.extend([
         GgufKv::U32("clip.vision.image_size", u32_of(vs::IMAGE_SIZE)?),
         GgufKv::U32("clip.vision.patch_size", u32_of(vs::PATCH_SIZE)?),
         GgufKv::U32(
@@ -221,7 +234,7 @@ fn build_mmproj(overrides: &MmprojOverrides) -> Result<(Vec<OwnedTensor>, Vec<u8
         GgufKv::F32("clip.vision.swiglu_clamp", 10.0),
         GgufKv::F32Array("clip.vision.image_mean", &mean),
         GgufKv::F32Array("clip.vision.image_std", &std),
-    ];
+    ]);
     let mut out = Vec::new();
     write_gguf(&mut out, &kvs, &data)?;
     Ok((t, out))
@@ -567,6 +580,66 @@ mod tests {
             ),
             "{err:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_activations_other_than_clamped_swiglu() -> Result<(), Box<dyn std::error::Error>> {
+        // Explicit `clip.use_gelu = false` alongside `clip.use_silu = true` is valid too.
+        let (_dir, valid_path) = write_bytes(
+            "mmproj.gguf",
+            &build_mmproj(&MmprojOverrides {
+                use_silu: Some(true),
+                use_gelu: Some(false),
+                ..MmprojOverrides::default()
+            })?
+            .1,
+        )?;
+        GgufFile::open(&valid_path)?.extract_glm5v_mmproj_spec()?;
+
+        // Missing `clip.use_silu` (quick GELU default) is refused with `MissingMetadata`.
+        let (_dir, missing_path) = write_bytes(
+            "mmproj.gguf",
+            &build_mmproj(&MmprojOverrides {
+                use_silu: None,
+                use_gelu: None,
+                ..MmprojOverrides::default()
+            })?
+            .1,
+        )?;
+        let missing_err = GgufFile::open(&missing_path)?.extract_glm5v_mmproj_spec();
+        assert!(
+            matches!(
+                missing_err,
+                Err(GgufError::MissingMetadata("clip.use_silu"))
+            ),
+            "{missing_err:?}"
+        );
+
+        // Quick GELU (`use_silu = false`), GEGLU (`use_gelu = true`), and both flags set all
+        // select an activation other than the clamped SwiGLU the spec describes.
+        for (use_silu, use_gelu, key) in [
+            (Some(false), Some(false), "clip.use_silu"),
+            (Some(false), None, "clip.use_silu"),
+            (Some(false), Some(true), "clip.use_gelu"),
+            (None, Some(true), "clip.use_gelu"),
+            (Some(true), Some(true), "clip.use_gelu"),
+        ] {
+            let (_dir, path) = write_bytes(
+                "mmproj.gguf",
+                &build_mmproj(&MmprojOverrides {
+                    use_silu,
+                    use_gelu,
+                    ..MmprojOverrides::default()
+                })?
+                .1,
+            )?;
+            let err = GgufFile::open(&path)?.extract_glm5v_mmproj_spec();
+            assert!(
+                matches!(err, Err(GgufError::InvalidMetadataValue(k)) if k == key),
+                "use_silu={use_silu:?} use_gelu={use_gelu:?}: {err:?}"
+            );
+        }
         Ok(())
     }
 

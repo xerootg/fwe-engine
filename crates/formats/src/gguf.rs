@@ -3437,6 +3437,17 @@ fn extract_glm5v_mmproj_from<'a>(
     let image_max_pixels = meta_req_u64(metadata, "clip.vision.image_max_pixels")?;
     let layer_norm_eps = meta_req_f64(metadata, "clip.vision.attention.layer_norm_epsilon")? as f32;
     let swiglu_clamp = meta_req_f64(metadata, "clip.vision.swiglu_clamp")? as f32;
+    // The reference server picks the tower and projector FFN activation from these flags and
+    // applies the clamped SwiGLU only under `clip.use_silu`; `clip.use_gelu` (GEGLU) or neither
+    // flag (quick GELU) would run a different activation than the one this spec describes.
+    if meta_opt_bool(metadata, "clip.use_gelu")? == Some(true) {
+        return Err(GgufError::InvalidMetadataValue("clip.use_gelu"));
+    }
+    match meta_opt_bool(metadata, "clip.use_silu")? {
+        Some(true) => {}
+        Some(false) => return Err(GgufError::InvalidMetadataValue("clip.use_silu")),
+        None => return Err(GgufError::MissingMetadata("clip.use_silu")),
+    }
 
     let mean_key = "clip.vision.image_mean";
     let std_key = "clip.vision.image_std";
