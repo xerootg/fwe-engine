@@ -3682,6 +3682,17 @@ impl GpuDeviceBackend for CudaBackend {
         CUDA_PRELUDE
     }
 
+    fn multiprocessor_count(&self) -> u32 {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            self.live.ctx.multiprocessor_count()
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            0
+        }
+    }
+
     fn upload_readonly_weight(&mut self, bytes: &[u8]) -> Result<DevicePtr, BackendError> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
@@ -4205,7 +4216,11 @@ mod device_tests {
                 ))?;
 
             let mut single_row_out = [0_u32; OUT_DIM];
-            for (k_idx, &k) in [1_usize, 3, MAX_K].iter().enumerate() {
+            // The runtime launches 1, 2 or 4 rows per block depending on `out_dim`.
+            let launches = [1_usize, 3, MAX_K]
+                .into_iter()
+                .flat_map(|k| [1_u32, 2, ROWS_PER_BLOCK].map(move |rpb| (k, rpb)));
+            for (k_idx, (k, rows_per_block)) in launches.enumerate() {
                 let out_bytes = k * OUT_DIM * 4;
                 let mut args = vec![
                     KernelArg::DevPtr(w_ptr),
@@ -4222,8 +4237,8 @@ mod device_tests {
                 }
                 cuda.launch(
                     func,
-                    [(OUT_DIM as u32).div_ceil(ROWS_PER_BLOCK), 1, 1],
-                    [32, ROWS_PER_BLOCK, 1],
+                    [(OUT_DIM as u32).div_ceil(rows_per_block), 1, 1],
+                    [32, rows_per_block, 1],
                     0,
                     &args,
                     StreamHandle::DEFAULT,

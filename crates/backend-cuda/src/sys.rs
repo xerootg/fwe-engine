@@ -32,6 +32,7 @@ pub const NVRTC_SUCCESS: NvrtcResult = 0;
 /// `CU_DEVICE_ATTRIBUTE_*` selectors queried during `CudaContext::retain`.
 pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: c_int = 8;
 pub const CU_DEVICE_ATTRIBUTE_WARP_SIZE: c_int = 10;
+pub const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 pub const CU_DEVICE_ATTRIBUTE_INTEGRATED: c_int = 18;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;

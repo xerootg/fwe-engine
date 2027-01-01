@@ -793,6 +793,10 @@ pub trait GpuDeviceBackend:
     /// Per-vendor device prelude prepended before shared `.cu` units.
     fn kernel_prelude(&self) -> &'static str;
 
+    /// Driver-reported multiprocessor count: CUDA SMs, or the HIP `multiprocessorCount`
+    /// attribute (WGPs on RDNA 3 / 3.5). Launch-shape policies size grids against it.
+    fn multiprocessor_count(&self) -> u32;
+
     /// Allocates and populates a read-only device-accessible weight tensor (`alloc_weight_slice`
     /// on a HIP coarse-grained arena when active; `alloc_device` + `copy_host_to_device`
     /// otherwise).
@@ -1515,6 +1519,10 @@ mod tests {
 
             fn kernel_prelude(&self) -> &'static str {
                 "#define FWE_WARP 32\n"
+            }
+
+            fn multiprocessor_count(&self) -> u32 {
+                1
             }
 
             fn upload_readonly_weight(&mut self, bytes: &[u8]) -> Result<DevicePtr, BackendError> {

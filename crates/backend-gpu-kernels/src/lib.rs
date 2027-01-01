@@ -278,7 +278,7 @@ pub fn verify_device_probe_readback(
 }
 
 /// Every `extern "C" __global__` entry point exported across [`SHARED_KERNEL_UNITS`].
-pub const SHARED_ENTRY_POINTS: [&CStr; 186] = [
+pub const SHARED_ENTRY_POINTS: [&CStr; 180] = [
     c"fwe_gemv_f32_k_col",
     c"fwe_gemv_q8_0_k_col",
     c"fwe_gemv_iq4_nl_k_col",
@@ -342,12 +342,6 @@ pub const SHARED_ENTRY_POINTS: [&CStr; 186] = [
     c"fwe_glm_multi_gemv_iq4_xs_k1",
     c"fwe_glm_rms_norm_f32",
     c"fwe_glm_rms_norm_weighted_f32",
-    c"fwe_glm_l2_norm_f32",
-    c"fwe_glm_layer_norm_f32",
-    c"fwe_glm_layer_norm_affine_f32",
-    c"fwe_glm_sigmoid_f32",
-    c"fwe_glm_silu_f32",
-    c"fwe_glm_softmax_f32",
     c"fwe_glm_swiglu_clamp_f32",
     c"fwe_glm_hc_embed_f32",
     c"fwe_glm_hc_coefficients_f32",
@@ -355,7 +349,6 @@ pub const SHARED_ENTRY_POINTS: [&CStr; 186] = [
     c"fwe_glm_hc_combine_f32",
     c"fwe_glm_hc_mean_f32",
     c"fwe_glm_router_top_k_f32",
-    c"fwe_glm_moe_accumulate_f32",
     c"fwe_glm_moe_accumulate_with_shared_f32",
     c"fwe_glm_gemv_f32_scaled",
     c"fwe_glm_rms_norm_q8_1",
@@ -383,6 +376,7 @@ pub const SHARED_ENTRY_POINTS: [&CStr; 186] = [
     c"fwe_glm_dsa_norms_q8_1",
     c"fwe_glm_mla_scores_f32",
     c"fwe_glm_mla_combine_q8_1",
+    c"fwe_glm_mla_attend_cta_q8_1",
     c"fwe_glm_moe_gemv_q8_0",
     c"fwe_glm_moe_gemv_q4_k",
     c"fwe_glm_moe_gemv_q5_k",
@@ -2186,9 +2180,8 @@ int main(int argc, char** argv) {
         use fwe_core::glm5::{HC_MIX, HC_STREAMS};
         use fwe_core::ieee_glm5_ops::{
             ieee_gemv_f32_scaled, ieee_hc_coefficients, ieee_hc_collapse, ieee_hc_combine,
-            ieee_hc_embed, ieee_hc_mean, ieee_l2_norm, ieee_layer_norm, ieee_moe_accumulate,
-            ieee_rms_norm_unweighted, ieee_rms_norm_weighted, ieee_route_top_k, ieee_sigmoid_slice,
-            ieee_silu_slice, ieee_softmax, ieee_swiglu_clamp,
+            ieee_hc_embed, ieee_hc_mean, ieee_moe_accumulate, ieee_rms_norm_unweighted,
+            ieee_rms_norm_weighted, ieee_route_top_k, ieee_swiglu_clamp,
         };
         use fwe_core::ieee_lane32::ieee_rsqrt_f32;
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -2422,41 +2415,6 @@ int main(int argc, char** argv) {
         fwe_glm_rms_norm_weighted_f32(x_vec.data(), w_vec.data(), out_rms_w.data(), n_vec, cols, rms_eps);
     });
 
-    std::vector<float> out_l2((size_t)cols * n_vec);
-    pool.run_warp_grid(cols, [&]() {
-        fwe_glm_l2_norm_f32(x_vec.data(), out_l2.data(), n_vec, cols, hc_eps);
-    });
-
-    std::vector<float> out_ln_plain((size_t)cols * n_short);
-    pool.run_warp_grid(cols, [&]() {
-        fwe_glm_layer_norm_f32(x_short.data(), out_ln_plain.data(), n_short, cols, hc_eps);
-    });
-
-    std::vector<float> out_ln_aff((size_t)cols * n_vec);
-    pool.run_warp_grid(cols, [&]() {
-        fwe_glm_layer_norm_affine_f32(x_vec.data(), w_vec.data(), b_vec.data(), out_ln_aff.data(), n_vec, cols, hc_eps);
-    });
-
-    std::vector<float> out_sig((size_t)cols * n_vec);
-    pool.run_1d((u64)cols * n_vec, [&]() {
-        fwe_glm_sigmoid_f32(x_vec.data(), out_sig.data(), n_vec, cols);
-    });
-
-    std::vector<float> out_silu((size_t)cols * n_vec);
-    pool.run_1d((u64)cols * n_vec, [&]() {
-        fwe_glm_silu_f32(x_vec.data(), out_silu.data(), n_vec, cols);
-    });
-
-    std::vector<float> out_sm((size_t)cols * n_vec);
-    pool.run_warp_grid(cols, [&]() {
-        fwe_glm_softmax_f32(x_vec.data(), out_sm.data(), n_vec, cols);
-    });
-
-    std::vector<float> out_sm_short((size_t)cols * n_short);
-    pool.run_warp_grid(cols, [&]() {
-        fwe_glm_softmax_f32(x_short.data(), out_sm_short.data(), n_short, cols);
-    });
-
     std::vector<float> out_swiglu((size_t)cols * n_vec);
     pool.run_1d((u64)cols * n_vec, [&]() {
         fwe_glm_swiglu_clamp_f32(gate_vec.data(), up_vec.data(), out_swiglu.data(), n_vec, cols, swiglu_limit);
@@ -2521,14 +2479,6 @@ int main(int argc, char** argv) {
         );
     });
 
-    std::vector<float> out_moe_only((size_t)cols * hidden);
-    pool.run_1d((u64)cols * hidden, [&]() {
-        fwe_glm_moe_accumulate_f32(
-            moe_exps.data(), out_r_w_norm.data(), out_moe_only.data(),
-            hidden, top_k, cols
-        );
-    });
-
     std::vector<float> out_moe_shared((size_t)cols * hidden);
     pool.run_1d((u64)cols * hidden, [&]() {
         fwe_glm_moe_accumulate_with_shared_f32(
@@ -2546,18 +2496,13 @@ int main(int argc, char** argv) {
     });
 
     if (!write_f32(out_fp, out_rms_u) || !write_f32(out_fp, out_rms_short) ||
-        !write_f32(out_fp, out_rms_w) || !write_f32(out_fp, out_l2) ||
-        !write_f32(out_fp, out_ln_plain) || !write_f32(out_fp, out_ln_aff) ||
-        !write_f32(out_fp, out_sig) || !write_f32(out_fp, out_silu) ||
-        !write_f32(out_fp, out_sm) || !write_f32(out_fp, out_sm_short) ||
-        !write_f32(out_fp, out_swiglu) || !write_f32(out_fp, out_hc_emb) ||
+        !write_f32(out_fp, out_rms_w) || !write_f32(out_fp, out_swiglu) || !write_f32(out_fp, out_hc_emb) ||
         !write_f32(out_fp, out_hc_norm) || !write_f32(out_fp, out_hc_pre) ||
         !write_f32(out_fp, out_hc_post) || !write_f32(out_fp, out_hc_comb) ||
         !write_f32(out_fp, out_hc_col) || !write_f32(out_fp, out_hc_comb_res) ||
         !write_f32(out_fp, out_hc_mean) || !write_u32(out_fp, out_r_exp_norm) ||
         !write_f32(out_fp, out_r_w_norm) || !write_u32(out_fp, out_r_exp_raw) ||
-        !write_f32(out_fp, out_r_w_raw) || !write_f32(out_fp, out_moe_only) ||
-        !write_f32(out_fp, out_moe_shared) || !write_f32(out_fp, out_gemv_scaled)) {
+        !write_f32(out_fp, out_r_w_raw) || !write_f32(out_fp, out_moe_shared) || !write_f32(out_fp, out_gemv_scaled)) {
         return 7;
     }
     fclose(in_fp);
@@ -2795,13 +2740,6 @@ int main(int argc, char** argv) {
                 let mut ref_rms_u = vec![0.0_f32; cols * n_vec];
                 let mut ref_rms_short = vec![0.0_f32; cols * n_short];
                 let mut ref_rms_w = vec![0.0_f32; cols * n_vec];
-                let mut ref_l2 = vec![0.0_f32; cols * n_vec];
-                let mut ref_ln_plain = vec![0.0_f32; cols * n_short];
-                let mut ref_ln_aff = vec![0.0_f32; cols * n_vec];
-                let mut ref_sig = vec![0.0_f32; cols * n_vec];
-                let mut ref_silu = vec![0.0_f32; cols * n_vec];
-                let mut ref_sm = vec![0.0_f32; cols * n_vec];
-                let mut ref_sm_short = vec![0.0_f32; cols * n_short];
                 let mut ref_swiglu = vec![0.0_f32; cols * n_vec];
                 let mut ref_hc_emb = vec![0.0_f32; cols * HC_STREAMS * hidden];
                 let mut ref_hc_norm = vec![0.0_f32; cols * HC_STREAMS * hidden];
@@ -2815,7 +2753,6 @@ int main(int argc, char** argv) {
                 let mut ref_r_w_norm = vec![0.0_f32; cols * top_k];
                 let mut ref_r_exp_raw = vec![0u32; cols * top_k];
                 let mut ref_r_w_raw = vec![0.0_f32; cols * top_k];
-                let mut ref_moe_only = vec![0.0_f32; cols * hidden];
                 let mut ref_moe_shared = vec![0.0_f32; cols * hidden];
 
                 for c in 0..cols {
@@ -2840,32 +2777,6 @@ int main(int argc, char** argv) {
                         &mut ref_rms_w[c * n_vec..(c + 1) * n_vec],
                     )
                     .map_err(|e| e.to_string())?;
-                    ieee_l2_norm(xv, hc_eps, &mut ref_l2[c * n_vec..(c + 1) * n_vec])
-                        .map_err(|e| e.to_string())?;
-                    ieee_layer_norm(
-                        xs,
-                        None,
-                        None,
-                        hc_eps,
-                        &mut ref_ln_plain[c * n_short..(c + 1) * n_short],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    ieee_layer_norm(
-                        xv,
-                        Some(&w_vec),
-                        Some(&b_vec),
-                        hc_eps,
-                        &mut ref_ln_aff[c * n_vec..(c + 1) * n_vec],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    ieee_sigmoid_slice(xv, &mut ref_sig[c * n_vec..(c + 1) * n_vec])
-                        .map_err(|e| e.to_string())?;
-                    ieee_silu_slice(xv, &mut ref_silu[c * n_vec..(c + 1) * n_vec])
-                        .map_err(|e| e.to_string())?;
-                    ieee_softmax(xv, &mut ref_sm[c * n_vec..(c + 1) * n_vec])
-                        .map_err(|e| e.to_string())?;
-                    ieee_softmax(xs, &mut ref_sm_short[c * n_short..(c + 1) * n_short])
-                        .map_err(|e| e.to_string())?;
                     ieee_swiglu_clamp(
                         &gate_vec[c * n_vec..(c + 1) * n_vec],
                         &up_vec[c * n_vec..(c + 1) * n_vec],
@@ -2948,14 +2859,6 @@ int main(int argc, char** argv) {
                     ieee_moe_accumulate(
                         &moe_exps[c * top_k * hidden..(c + 1) * top_k * hidden],
                         &ref_r_w_norm[c * top_k..(c + 1) * top_k],
-                        None,
-                        hidden,
-                        &mut ref_moe_only[c * hidden..(c + 1) * hidden],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    ieee_moe_accumulate(
-                        &moe_exps[c * top_k * hidden..(c + 1) * top_k * hidden],
-                        &ref_r_w_norm[c * top_k..(c + 1) * top_k],
                         Some(&moe_shared[c * hidden..(c + 1) * hidden]),
                         hidden,
                         &mut ref_moe_shared[c * hidden..(c + 1) * hidden],
@@ -3023,13 +2926,6 @@ int main(int argc, char** argv) {
                 check_f32_block(&mut cursor, "rms_norm_unweighted", &ref_rms_u)?;
                 check_f32_block(&mut cursor, "rms_norm_short", &ref_rms_short)?;
                 check_f32_block(&mut cursor, "rms_norm_weighted", &ref_rms_w)?;
-                check_f32_block(&mut cursor, "l2_norm", &ref_l2)?;
-                check_f32_block(&mut cursor, "layer_norm_plain", &ref_ln_plain)?;
-                check_f32_block(&mut cursor, "layer_norm_affine", &ref_ln_aff)?;
-                check_f32_block(&mut cursor, "sigmoid", &ref_sig)?;
-                check_f32_block(&mut cursor, "silu", &ref_silu)?;
-                check_f32_block(&mut cursor, "softmax", &ref_sm)?;
-                check_f32_block(&mut cursor, "softmax_short", &ref_sm_short)?;
                 check_f32_block(&mut cursor, "swiglu_clamp", &ref_swiglu)?;
                 check_f32_block(&mut cursor, "hc_embed", &ref_hc_emb)?;
                 check_f32_block(&mut cursor, "hc_normalize", &ref_hc_norm)?;
@@ -3043,7 +2939,6 @@ int main(int argc, char** argv) {
                 check_f32_block(&mut cursor, "router_weights_norm", &ref_r_w_norm)?;
                 check_u32_block(&mut cursor, "router_experts_raw", &ref_r_exp_raw)?;
                 check_f32_block(&mut cursor, "router_weights_raw", &ref_r_w_raw)?;
-                check_f32_block(&mut cursor, "moe_accumulate", &ref_moe_only)?;
                 check_f32_block(&mut cursor, "moe_accumulate_shared", &ref_moe_shared)?;
                 check_f32_block(&mut cursor, "gemv_f32_scaled", &ref_gemv_scaled)?;
                 assert_eq!(cursor, got_words.len());
@@ -6354,7 +6249,7 @@ int main(int argc, char** argv) {
         use fwe_core::ggml_quant::{IQ2XS_GRID, IQ3XXS_GRID, write_block_scale_headers};
         use fwe_core::glm5::{HC_MIX, HC_STREAMS};
         use fwe_core::ieee_glm5_ops::{
-            ieee_hc_coefficients, ieee_hc_collapse, ieee_rms_norm_unweighted,
+            ieee_hc_coefficients, ieee_hc_collapse, ieee_hc_combine, ieee_rms_norm_unweighted,
             ieee_rms_norm_weighted, ieee_swiglu_clamp,
         };
         use fwe_core::ieee_int8_tile::{
@@ -6396,7 +6291,7 @@ int main(int argc, char** argv) {
 
         // ---- Fixture A: glm_small fused Q8_1 kernels ----
         const SM_COLS: usize = 3;
-        const SM_N: usize = 2112;
+        const SM_N: usize = 4160;
         const SM_HID: usize = 64;
         const RMS_EPS: f32 = 1e-5;
         const HC_EPS: f32 = 1e-6;
@@ -6492,6 +6387,49 @@ int main(int argc, char** argv) {
                 quantize_q8_1_row(&sw, &mut want_sw_y[c * sm_y_row..(c + 1) * sm_y_row])
                     .map_err(|e| e.to_string())?;
             }
+        }
+
+        // ---- Fixture A2: register-resident `fwe_glm_hc_combine_rms_norm_q8_1` ----
+        // `hidden = 2080`: register slot 4 only partly filled (warp 1 onward idle there) and the
+        // `8320`-float stream row spans a full and a ragged LDS tile.
+        const HCC_COLS: usize = 2;
+        const HCC_HID: usize = 2080;
+        let hcc_dim = HC_STREAMS * HCC_HID;
+        let hcc_y: Vec<f32> = (0..HCC_COLS * HCC_HID).map(|_| next_f32(3.0)).collect();
+        let hcc_res: Vec<f32> = (0..HCC_COLS * hcc_dim).map(|_| next_f32(2.0)).collect();
+        let hcc_post: Vec<f32> = (0..HCC_COLS * HC_STREAMS).map(|_| next_f32(1.5)).collect();
+        let hcc_comb: Vec<f32> = (0..HCC_COLS * HC_STREAMS * HC_STREAMS)
+            .map(|_| next_f32(1.0))
+            .collect();
+        let hcc_y_row = q8_1_row_bytes(hcc_dim).map_err(|e| e.to_string())?;
+        let mut want_hcc_streams = vec![0.0_f32; HCC_COLS * hcc_dim];
+        let mut want_hcc_y = vec![0u8; HCC_COLS * hcc_y_row];
+        for c in 0..HCC_COLS {
+            let post: [f32; HC_STREAMS] = hcc_post[c * HC_STREAMS..(c + 1) * HC_STREAMS]
+                .try_into()
+                .map_err(|_| "hcc post slice".to_owned())?;
+            let comb: [[f32; HC_STREAMS]; HC_STREAMS] = core::array::from_fn(|s_i| {
+                core::array::from_fn(|d_i| {
+                    hcc_comb[c * HC_STREAMS * HC_STREAMS + s_i * HC_STREAMS + d_i]
+                })
+            });
+            ieee_hc_combine(
+                &hcc_y[c * HCC_HID..(c + 1) * HCC_HID],
+                &hcc_res[c * hcc_dim..(c + 1) * hcc_dim],
+                &post,
+                &comb,
+                &mut want_hcc_streams[c * hcc_dim..(c + 1) * hcc_dim],
+            )
+            .map_err(|e| e.to_string())?;
+            let mut normed = vec![0.0_f32; hcc_dim];
+            ieee_rms_norm_unweighted(
+                &want_hcc_streams[c * hcc_dim..(c + 1) * hcc_dim],
+                RMS_EPS,
+                &mut normed,
+            )
+            .map_err(|e| e.to_string())?;
+            quantize_q8_1_row(&normed, &mut want_hcc_y[c * hcc_y_row..(c + 1) * hcc_y_row])
+                .map_err(|e| e.to_string())?;
         }
 
         // ---- Fixture B: glm_mla_indexer new kernels ----
@@ -6807,6 +6745,10 @@ int main(int argc, char** argv) {
         payload.extend_from_slice(&y_all);
         push_u32(&mut payload, &gu_slots);
         push_u32(&mut payload, &bucket_slots);
+        push_f32(&mut payload, &hcc_y);
+        push_f32(&mut payload, &hcc_res);
+        push_f32(&mut payload, &hcc_post);
+        push_f32(&mut payload, &hcc_comb);
 
         let mut want_bytes: Vec<(String, Vec<u8>)> = Vec::new();
         let f32_to_bytes =
@@ -6823,6 +6765,11 @@ int main(int argc, char** argv) {
         want_bytes.push(("hc_pre_norm_q8_1_norm".into(), f32_to_bytes(&want_hc_norm)));
         want_bytes.push(("hc_pre_norm_q8_1_y".into(), want_hc_y));
         want_bytes.push(("swiglu_clamp_q8_1_y".into(), want_sw_y));
+        want_bytes.push((
+            "hc_combine_rms_norm_q8_1_streams".into(),
+            f32_to_bytes(&want_hcc_streams),
+        ));
+        want_bytes.push(("hc_combine_rms_norm_q8_1_y".into(), want_hcc_y));
         want_bytes.push(("dsa_norms_q_resid".into(), f32_to_bytes(&want_q_resid)));
         want_bytes.push(("dsa_norms_q_resid_y".into(), want_q_resid_y));
         want_bytes.push(("dsa_norms_lat_cur".into(), f32_to_bytes(&want_lat_cur)));
@@ -6835,13 +6782,36 @@ int main(int argc, char** argv) {
             u32_to_bytes(&[0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0, 0, 0]),
         ));
         want_bytes.push(("mla2_c1_out_q1".into(), f32_to_bytes(&want_mla2_c1_out)));
-        want_bytes.push(("mla2_c1_y_q1".into(), want_mla2_c1_y));
+        want_bytes.push(("mla2_c1_y_q1".into(), want_mla2_c1_y.clone()));
         want_bytes.push(("mla2_c1_out_q0".into(), f32_to_bytes(&want_mla2_c1_out)));
-        want_bytes.push(("mla2_c1_y_q0_sentinel".into(), want_mla2_c1_y_sentinel));
+        want_bytes.push((
+            "mla2_c1_y_q0_sentinel".into(),
+            want_mla2_c1_y_sentinel.clone(),
+        ));
         want_bytes.push(("mla2_c2_out_q1".into(), f32_to_bytes(&want_mla2_c2_out)));
-        want_bytes.push(("mla2_c2_y_q1".into(), want_mla2_c2_y));
+        want_bytes.push(("mla2_c2_y_q1".into(), want_mla2_c2_y.clone()));
         want_bytes.push(("mla2_c2_out_q0".into(), f32_to_bytes(&want_mla2_c2_out)));
-        want_bytes.push(("mla2_c2_y_q0_sentinel".into(), want_mla2_c2_y_sentinel));
+        want_bytes.push((
+            "mla2_c2_y_q0_sentinel".into(),
+            want_mla2_c2_y_sentinel.clone(),
+        ));
+        // `n_sel = [19, 13]` under `max_sel_active = 16`: only column 0 overflows.
+        want_bytes.push(("mla2_status_in_bounds".into(), u32_to_bytes(&[0, 0])));
+        want_bytes.push((
+            "mla2_status_overflow".into(),
+            u32_to_bytes(&[0xffff_fffe, 0]),
+        ));
+        want_bytes.push(("mla_cta_c1_out_q1".into(), f32_to_bytes(&want_mla2_c1_out)));
+        want_bytes.push(("mla_cta_c1_y_q1".into(), want_mla2_c1_y.clone()));
+        want_bytes.push(("mla_cta_c1_out_q0".into(), f32_to_bytes(&want_mla2_c1_out)));
+        want_bytes.push((
+            "mla_cta_c1_y_q0_sentinel".into(),
+            want_mla2_c1_y_sentinel.clone(),
+        ));
+        want_bytes.push(("mla_cta_c2_out_q1".into(), f32_to_bytes(&want_mla2_c2_out)));
+        want_bytes.push(("mla_cta_c2_y_q1".into(), want_mla2_c2_y.clone()));
+        want_bytes.push(("mla_cta_c2_out_q0".into(), f32_to_bytes(&want_mla2_c2_out)));
+        want_bytes.push(("mla_cta_c2_y_q0_sentinel".into(), want_mla2_c2_y_sentinel));
 
         for (fi, &weight) in formats.iter().enumerate() {
             let qtype = weight.quant_type();
@@ -6885,6 +6855,7 @@ int main(int argc, char** argv) {
             payload.extend_from_slice(&bank_up);
 
             // Multi-GEMV 6 matrices (slice rows from bank slots 0..4 + bank_up slot 0).
+            let mut k1_refs: Vec<Vec<f32>> = Vec::with_capacity(MULTI_OUTS.len());
             for (m, &d) in MULTI_OUTS.iter().enumerate() {
                 let src_bank = if m < MOE_SLOTS { &bank } else { &bank_up };
                 let s = m % MOE_SLOTS;
@@ -6902,7 +6873,21 @@ int main(int argc, char** argv) {
                     }
                 }
                 want_bytes.push((format!("multi_gemv_{qtype:?}_m{m}"), f32_to_bytes(&ref_m)));
+                k1_refs.push(ref_m[..d].to_vec());
             }
+            // K=1 multi-row kernels on column 0: the multi-matrix form (warps straddling the odd
+            // `ends` 5 and 29) and the single-matrix form on 4 rows (no tail) and 11 rows (tail).
+            for (m, r) in k1_refs.iter().enumerate() {
+                want_bytes.push((format!("multi_gemv_k1_{qtype:?}_m{m}"), f32_to_bytes(r)));
+            }
+            want_bytes.push((
+                format!("gemv_k1_{qtype:?}_4rows"),
+                f32_to_bytes(&k1_refs[2]),
+            ));
+            want_bytes.push((
+                format!("gemv_k1_{qtype:?}_11rows"),
+                f32_to_bytes(&k1_refs[3]),
+            ));
 
             // Gate+Up MoE GEMV
             let layout =
@@ -7268,7 +7253,8 @@ int main(int argc, char** argv) {
         });
     }
 
-    const u32 SM_COLS = 3u, SM_N = 2112u, SM_HID = 64u;
+    const u32 SM_COLS = 3u, SM_N = 4160u, SM_HID = 64u;
+    const u32 HCC_COLS = 2u, HCC_HID = 2080u;
     const float RMS_EPS = 1e-5f, HC_EPS = 1e-6f, SWIGLU_LIMIT = 10.0f;
     const u32 DSA_COLS = 3u, Q_RANK = 128u, LATENT = 64u, IDX_D = 64u, SLOT_MAX_TOK = 32u;
     const u32 TOPK_STRIDE = 8u, TOPK_SEL_STRIDE = 12u, TOPK_BUDGET = 2u;
@@ -7344,6 +7330,12 @@ int main(int argc, char** argv) {
     if (!read_exact(fin, y_all.data(), y_all.size())) return 31;
     if (!read_exact(fin, gu_slots.data(), gu_slots.size() * 4)) return 32;
     if (!read_exact(fin, bucket_slots.data(), bucket_slots.size() * 4)) return 33;
+    std::vector<float> hcc_y(HCC_COLS * HCC_HID), hcc_res(HCC_COLS * 4u * HCC_HID);
+    std::vector<float> hcc_post(HCC_COLS * 4u), hcc_comb(HCC_COLS * 16u);
+    if (!read_exact(fin, hcc_y.data(), hcc_y.size() * 4)) return 48;
+    if (!read_exact(fin, hcc_res.data(), hcc_res.size() * 4)) return 49;
+    if (!read_exact(fin, hcc_post.data(), hcc_post.size() * 4)) return 50;
+    if (!read_exact(fin, hcc_comb.data(), hcc_comb.size() * 4)) return 51;
 
     // A. glm_small fused Q8_1 kernels
     std::vector<float> rms_w_out(SM_COLS * SM_N, 0.0f);
@@ -7377,6 +7369,18 @@ int main(int argc, char** argv) {
     write_f32_bits(fout, hc_norm);
     write_u8(fout, hc_y);
     write_u8(fout, sw_y);
+    {
+        std::vector<float> hcc_out(HCC_COLS * 4u * HCC_HID, -55.0f);
+        std::vector<u8> hcc_q(HCC_COLS * (4u * HCC_HID / 32u) * 36u, 0u);
+        launch(HCC_COLS, 1u, 1u, 32u, 16u, [&]() {
+            fwe_glm_hc_combine_rms_norm_q8_1(
+                hcc_y.data(), hcc_res.data(), hcc_post.data(), hcc_comb.data(),
+                hcc_out.data(), hcc_q.data(), HCC_HID, HCC_COLS, RMS_EPS
+            );
+        });
+        write_f32_bits(fout, hcc_out);
+        write_u8(fout, hcc_q);
+    }
 
     // B. glm_mla_indexer new kernels
     std::vector<float> q_resid(DSA_COLS * Q_RANK, 0.0f), lat_cur(DSA_COLS * LATENT, 0.0f), idx_k(DSA_COLS * IDX_D, 0.0f);
@@ -7438,15 +7442,16 @@ int main(int argc, char** argv) {
         const size_t c1_y_len = (size_t)MLA2_C1_COLS * MLA2_C1_HEADS * (MLA2_C1_LATENT / 32u) * 36u;
         std::vector<u8> c1_y_q1(c1_y_len, 0xa5u);
         std::vector<u8> c1_y_q0(c1_y_len, 0xa5u);
+        std::vector<u32> c1_status(MLA2_C1_COLS, 0u);
         launch((MLA2_C1_SEL_ACTIVE + 7u) / 8u, (MLA2_C1_HEADS + 7u) / 8u, MLA2_C1_COLS, 32u, 8u, [&]() {
             fwe_glm_mla_scores_f32(
                 mla2_c1_q.data(), mla2_c1_cache.data(), mla2_c1_slot_ids.data(),
                 mla2_c1_query_pos.data(), mla2_c1_sel_toks.data(), mla2_c1_sel_cnt.data(),
-                c1_scores.data(), MLA2_C1_HEADS, MLA2_C1_LATENT, MLA2_C1_MAX_TOK,
+                c1_scores.data(), c1_status.data(), MLA2_C1_HEADS, MLA2_C1_LATENT, MLA2_C1_MAX_TOK,
                 MLA2_C1_SEL_STRIDE, MLA2_C1_SEL_ACTIVE, mla2_c1_kq_scale, MLA2_C1_COLS
             );
         });
-        launch(MLA2_C1_HEADS, MLA2_C1_COLS, 1u, 32u, 16u, [&]() {
+        launch(MLA2_C1_HEADS, MLA2_C1_COLS, 1u, 32u, MLA2_C1_LATENT / 32u, [&]() {
             fwe_glm_mla_combine_q8_1(
                 c1_scores.data(), mla2_c1_cache.data(), mla2_c1_slot_ids.data(),
                 mla2_c1_sel_toks.data(), mla2_c1_sel_cnt.data(), c1_out_q1.data(), c1_y_q1.data(),
@@ -7454,7 +7459,7 @@ int main(int argc, char** argv) {
                 MLA2_C1_SEL_STRIDE, MLA2_C1_SEL_ACTIVE, MLA2_C1_COLS, 1u
             );
         });
-        launch(MLA2_C1_HEADS, MLA2_C1_COLS, 1u, 32u, 16u, [&]() {
+        launch(MLA2_C1_HEADS, MLA2_C1_COLS, 1u, 32u, MLA2_C1_LATENT / 32u, [&]() {
             fwe_glm_mla_combine_q8_1(
                 c1_scores.data(), mla2_c1_cache.data(), mla2_c1_slot_ids.data(),
                 mla2_c1_sel_toks.data(), mla2_c1_sel_cnt.data(), c1_out_q0.data(), c1_y_q0.data(),
@@ -7473,15 +7478,16 @@ int main(int argc, char** argv) {
         const size_t c2_y_len = (size_t)MLA2_C2_COLS * MLA2_C2_HEADS * (MLA2_C2_LATENT / 32u) * 36u;
         std::vector<u8> c2_y_q1(c2_y_len, 0xa5u);
         std::vector<u8> c2_y_q0(c2_y_len, 0xa5u);
+        std::vector<u32> c2_status(MLA2_C2_COLS, 0u);
         launch((MLA2_C2_SEL_ACTIVE + 7u) / 8u, (MLA2_C2_HEADS + 7u) / 8u, MLA2_C2_COLS, 32u, 8u, [&]() {
             fwe_glm_mla_scores_f32(
                 mla2_c2_q.data(), mla2_c2_cache.data(), mla2_c2_slot_ids.data(),
                 mla2_c2_query_pos.data(), mla2_c2_sel_toks.data(), mla2_c2_sel_cnt.data(),
-                c2_scores.data(), MLA2_C2_HEADS, MLA2_C2_LATENT, MLA2_C2_MAX_TOK,
+                c2_scores.data(), c2_status.data(), MLA2_C2_HEADS, MLA2_C2_LATENT, MLA2_C2_MAX_TOK,
                 MLA2_C2_SEL_STRIDE, MLA2_C2_SEL_ACTIVE, mla2_c2_kq_scale, MLA2_C2_COLS
             );
         });
-        launch(MLA2_C2_HEADS, MLA2_C2_COLS, 1u, 32u, 16u, [&]() {
+        launch(MLA2_C2_HEADS, MLA2_C2_COLS, 1u, 32u, MLA2_C2_LATENT / 32u, [&]() {
             fwe_glm_mla_combine_q8_1(
                 c2_scores.data(), mla2_c2_cache.data(), mla2_c2_slot_ids.data(),
                 mla2_c2_sel_toks.data(), mla2_c2_sel_cnt.data(), c2_out_q1.data(), c2_y_q1.data(),
@@ -7489,7 +7495,7 @@ int main(int argc, char** argv) {
                 MLA2_C2_SEL_STRIDE, MLA2_C2_SEL_ACTIVE, MLA2_C2_COLS, 1u
             );
         });
-        launch(MLA2_C2_HEADS, MLA2_C2_COLS, 1u, 32u, 16u, [&]() {
+        launch(MLA2_C2_HEADS, MLA2_C2_COLS, 1u, 32u, MLA2_C2_LATENT / 32u, [&]() {
             fwe_glm_mla_combine_q8_1(
                 c2_scores.data(), mla2_c2_cache.data(), mla2_c2_slot_ids.data(),
                 mla2_c2_sel_toks.data(), mla2_c2_sel_cnt.data(), c2_out_q0.data(), c2_y_q0.data(),
@@ -7501,6 +7507,56 @@ int main(int argc, char** argv) {
         write_u8(fout, c2_y_q1);
         write_f32_bits(fout, c2_out_q0);
         write_u8(fout, c2_y_q0);
+
+        // Launch-bound check: a grid sized for 16 tokens raises the sticky status on column 0.
+        write_u32(fout, c1_status);
+        std::vector<float> ov_scores(MLA2_C1_COLS * MLA2_C1_HEADS * MLA2_C1_SEL_STRIDE, -99.0f);
+        std::vector<u32> ov_status(MLA2_C1_COLS, 0u);
+        launch(2u, (MLA2_C1_HEADS + 7u) / 8u, MLA2_C1_COLS, 32u, 8u, [&]() {
+            fwe_glm_mla_scores_f32(
+                mla2_c1_q.data(), mla2_c1_cache.data(), mla2_c1_slot_ids.data(),
+                mla2_c1_query_pos.data(), mla2_c1_sel_toks.data(), mla2_c1_sel_cnt.data(),
+                ov_scores.data(), ov_status.data(), MLA2_C1_HEADS, MLA2_C1_LATENT, MLA2_C1_MAX_TOK,
+                MLA2_C1_SEL_STRIDE, 16u, mla2_c1_kq_scale, MLA2_C1_COLS
+            );
+        });
+        write_u32(fout, ov_status);
+
+        // 8-head LDS-shared attend (wide-launch path) on both fixtures, Q8_1 on and off.
+        std::vector<float> k1_out_q1(c1_out_q1.size(), -77.0f), k1_out_q0(c1_out_q1.size(), -77.0f);
+        std::vector<u8> k1_y_q1(c1_y_len, 0xa5u), k1_y_q0(c1_y_len, 0xa5u);
+        for (u32 wq = 0u; wq < 2u; ++wq) {
+            launch((MLA2_C1_HEADS + 7u) / 8u, MLA2_C1_COLS, 1u, 32u, 8u, [&]() {
+                fwe_glm_mla_attend_cta_q8_1(
+                    mla2_c1_q.data(), mla2_c1_cache.data(), mla2_c1_slot_ids.data(),
+                    mla2_c1_query_pos.data(), mla2_c1_sel_toks.data(), mla2_c1_sel_cnt.data(),
+                    wq ? k1_out_q1.data() : k1_out_q0.data(), wq ? k1_y_q1.data() : k1_y_q0.data(),
+                    MLA2_C1_HEADS, MLA2_C1_LATENT, MLA2_C1_MAX_TOK, MLA2_C1_SEL_STRIDE,
+                    mla2_c1_kq_scale, MLA2_C1_COLS, wq
+                );
+            });
+        }
+        write_f32_bits(fout, k1_out_q1);
+        write_u8(fout, k1_y_q1);
+        write_f32_bits(fout, k1_out_q0);
+        write_u8(fout, k1_y_q0);
+        std::vector<float> k2_out_q1(c2_out_q1.size(), -77.0f), k2_out_q0(c2_out_q1.size(), -77.0f);
+        std::vector<u8> k2_y_q1(c2_y_len, 0xa5u), k2_y_q0(c2_y_len, 0xa5u);
+        for (u32 wq = 0u; wq < 2u; ++wq) {
+            launch((MLA2_C2_HEADS + 7u) / 8u, MLA2_C2_COLS, 1u, 32u, 8u, [&]() {
+                fwe_glm_mla_attend_cta_q8_1(
+                    mla2_c2_q.data(), mla2_c2_cache.data(), mla2_c2_slot_ids.data(),
+                    mla2_c2_query_pos.data(), mla2_c2_sel_toks.data(), mla2_c2_sel_cnt.data(),
+                    wq ? k2_out_q1.data() : k2_out_q0.data(), wq ? k2_y_q1.data() : k2_y_q0.data(),
+                    MLA2_C2_HEADS, MLA2_C2_LATENT, MLA2_C2_MAX_TOK, MLA2_C2_SEL_STRIDE,
+                    mla2_c2_kq_scale, MLA2_C2_COLS, wq
+                );
+            });
+        }
+        write_f32_bits(fout, k2_out_q1);
+        write_u8(fout, k2_y_q1);
+        write_f32_bits(fout, k2_out_q0);
+        write_u8(fout, k2_y_q0);
     }
 
     // Build MoE tile buckets once
@@ -7547,6 +7603,44 @@ int main(int argc, char** argv) {
             }
         });
         for (int m = 0; m < 6; ++m) write_f32_bits(fout, mo[m]);
+
+        // 1b. fwe_glm_multi_gemv_*_k1 / fwe_glm_gemv_*_k1 on column 0 of `y_all`.
+        const u32 k1_rows = (fi >= 6u) ? 16u : 8u;
+        std::vector<float> mk[6];
+        for (int m = 0; m < 6; ++m) mk[m].assign(MULTI_OUTS[m], -77.0f);
+        launch((MULTI_ENDS[5] + k1_rows - 1u) / k1_rows, 1u, 1u, 32u, 4u, [&]() {
+            switch (fi) {
+                case 0: fwe_glm_multi_gemv_q8_0_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], y_all.data(), 6u, IN_DIM); break;
+                case 1: fwe_glm_multi_gemv_q4_k_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], y_all.data(), 6u, IN_DIM); break;
+                case 2: fwe_glm_multi_gemv_q5_k_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], y_all.data(), 6u, IN_DIM); break;
+                case 3: fwe_glm_multi_gemv_q6_k_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], y_all.data(), 6u, IN_DIM); break;
+                case 4: fwe_glm_multi_gemv_q2_k_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], y_all.data(), 6u, IN_DIM); break;
+                case 5: fwe_glm_multi_gemv_q3_k_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], y_all.data(), 6u, IN_DIM); break;
+                case 6: fwe_glm_multi_gemv_iq2_xs_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], iq2_grid.data(), y_all.data(), 6u, IN_DIM); break;
+                case 7: fwe_glm_multi_gemv_iq3_xxs_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], iq3_grid.data(), y_all.data(), 6u, IN_DIM); break;
+                case 8: fwe_glm_multi_gemv_iq4_xs_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], y_all.data(), 6u, IN_DIM); break;
+                default: break;
+            }
+        });
+        for (int m = 0; m < 6; ++m) write_f32_bits(fout, mk[m]);
+        for (int m = 2; m <= 3; ++m) {
+            std::vector<float> gk(MULTI_OUTS[m], -77.0f);
+            launch((MULTI_OUTS[m] + k1_rows - 1u) / k1_rows, 1u, 1u, 32u, 4u, [&]() {
+                switch (fi) {
+                    case 0: fwe_glm_gemv_q8_0_k1(mw[m], y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    case 1: fwe_glm_gemv_q4_k_k1(mw[m], y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    case 2: fwe_glm_gemv_q5_k_k1(mw[m], y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    case 3: fwe_glm_gemv_q6_k_k1(mw[m], y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    case 4: fwe_glm_gemv_q2_k_k1(mw[m], y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    case 5: fwe_glm_gemv_q3_k_k1(mw[m], y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    case 6: fwe_glm_gemv_iq2_xs_k1(mw[m], iq2_grid.data(), y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    case 7: fwe_glm_gemv_iq3_xxs_k1(mw[m], iq3_grid.data(), y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    case 8: fwe_glm_gemv_iq4_xs_k1(mw[m], y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    default: break;
+                }
+            });
+            write_f32_bits(fout, gk);
+        }
 
         // 2. fwe_glm_moe_gemv_gate_up_*
         std::vector<float> gu_g(MOE_PAIRS * OUT_DIM, -77.0f), gu_u(MOE_PAIRS * OUT_DIM, -77.0f);
