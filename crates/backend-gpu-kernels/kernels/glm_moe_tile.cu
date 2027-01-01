@@ -21,10 +21,6 @@ __device__ __forceinline__ const u8* moe_pin_ro_ptr(const u8* p) {
 #endif
 }
 
-__device__ __forceinline__ u16 moe_load_u16_le(const u8* p) {
-    return fwe_load_u16_align2(p);
-}
-
 __device__ __forceinline__ float moe_f16_le(const u8* p) {
     return fwe_f16_to_f32(fwe_load_u16_align2(p));
 }
@@ -37,64 +33,39 @@ __device__ __forceinline__ int moe_load_i32_align4(const u8* p) {
     return (int)fwe_load_u32_align4(p);
 }
 
-__device__ __forceinline__ u32 moe_load_u32_le(const u8* p) {
-    return fwe_load_u32_align2(p);
+__device__ __forceinline__ void moe_unpack_q45_k_scale_pair_words(
+    u32 q_group,
+    u32 w0,
+    u32 w1,
+    u32 w2,
+    int (&sc_out)[2],
+    int (&m_out)[2]
+) {
+    if (q_group < 2u) {
+        const u32 sh = 16u * q_group;
+        sc_out[0] = (int)((w0 >> sh) & 63u);
+        sc_out[1] = (int)((w0 >> (sh + 8u)) & 63u);
+        m_out[0]  = (int)((w1 >> sh) & 63u);
+        m_out[1]  = (int)((w1 >> (sh + 8u)) & 63u);
+    } else {
+        const u32 sh = 16u * (q_group - 2u);
+        sc_out[0] = (int)(((w2 >> sh) & 0x0fu) | (((w0 >> (sh + 6u)) & 0x03u) << 4u));
+        sc_out[1] = (int)(((w2 >> (sh + 8u)) & 0x0fu) | (((w0 >> (sh + 14u)) & 0x03u) << 4u));
+        m_out[0]  = (int)(((w2 >> (sh + 4u)) & 0x0fu) | (((w1 >> (sh + 6u)) & 0x03u) << 4u));
+        m_out[1]  = (int)(((w2 >> (sh + 12u)) & 0x0fu) | (((w1 >> (sh + 14u)) & 0x03u) << 4u));
+    }
 }
 
-// Shared-memory little-endian readers (NEVER call `fwe_ldg` / `ld.global.nc` on `__shared__`
-// addresses). Every staged weight row is 4-byte aligned via `TileWbRow`, so 4-byte-aligned
-// offsets inside a staged block use `moe_smem_u32_le_aligned4`, while 2-byte-aligned offsets
-// (`IQ3_XXS` +66) use `moe_smem_u32_le`.
-__device__ __forceinline__ u16 moe_smem_u16_le(const u8* p) {
-#if defined(__CUDACC_RTC__) || defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    return *(const u16*)p;
-#else
-    return (u16)p[0] | ((u16)p[1] << 8);
-#endif
-}
-
-__device__ __forceinline__ float moe_smem_f16_le(const u8* p) {
-    return fwe_f16_to_f32(moe_smem_u16_le(p));
-}
-
-__device__ __forceinline__ u32 moe_smem_u32_le_aligned4(const u8* p) {
-#if defined(__CUDACC_RTC__) || defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    return *(const u32*)p;
-#else
-    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
-#endif
-}
-
-__device__ __forceinline__ u32 moe_smem_u32_le(const u8* p) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    typedef u32 moe_sm_u32_a2 __attribute__((aligned(2)));
-    return *(const moe_sm_u32_a2*)p;
-#elif defined(__CUDACC_RTC__) || defined(__CUDA_ARCH__)
-    const u16* p16 = (const u16*)p;
-    return (u32)p16[0] | ((u32)p16[1] << 16);
-#else
-    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
-#endif
-}
-
-__device__ __forceinline__ void moe_unpack_q3_k_scales_smem(const u8* sc_raw, u8 scales[16]) {
-    const u32 kmask1 = 0x03030303u;
-    const u32 kmask2 = 0x0f0f0f0fu;
-    const u32 a0 = moe_smem_u32_le_aligned4(sc_raw);
-    const u32 a1 = moe_smem_u32_le_aligned4(sc_raw + 4);
-    const u32 tmp = moe_smem_u32_le_aligned4(sc_raw + 8);
-    const u32 u0 = (a0 & kmask2) | ((tmp & kmask1) << 4);
-    const u32 u1 = (a1 & kmask2) | (((tmp >> 2) & kmask1) << 4);
-    const u32 u2 = ((a0 >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
-    const u32 u3 = ((a1 >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
-    #pragma unroll
-    for (int b = 0; b < 4; ++b) scales[b] = (u8)(u0 >> (8 * b));
-    #pragma unroll
-    for (int b = 0; b < 4; ++b) scales[4 + b] = (u8)(u1 >> (8 * b));
-    #pragma unroll
-    for (int b = 0; b < 4; ++b) scales[8 + b] = (u8)(u2 >> (8 * b));
-    #pragma unroll
-    for (int b = 0; b < 4; ++b) scales[12 + b] = (u8)(u3 >> (8 * b));
+__device__ __forceinline__ void moe_unpack_q45_k_scale_pair(
+    u32 q_group,
+    const u8* scales_align4,
+    int (&sc_out)[2],
+    int (&m_out)[2]
+) {
+    const u32 w0 = fwe_load_u32_align4(scales_align4);
+    const u32 w1 = fwe_load_u32_align4(scales_align4 + 4u);
+    const u32 w2 = (q_group >= 2u) ? fwe_load_u32_align4(scales_align4 + 8u) : 0u;
+    moe_unpack_q45_k_scale_pair_words(q_group, w0, w1, w2, sc_out, m_out);
 }
 
 __device__ __forceinline__ void moe_unpack_q3_k_scales(const u8* sc_raw, u8 scales[16]) {
@@ -250,7 +221,9 @@ __device__ __forceinline__ float moe_step_q45_k(
     const u32 dm_bits = moe_load_u32_align4(wb);
     const float d = fwe_f16_to_f32((u16)(dm_bits & 0xffffu));
     const float dmin = fwe_f16_to_f32((u16)(dm_bits >> 16));
-    const u8* scales = wb + 4;
+    int sc[2];
+    int mv[2];
+    moe_unpack_q45_k_scale_pair(q_group, wb + 4u, sc, mv);
     const u8* qs_group = wb + QS_OFF + 32u * q_group;
     const u32 q4_h0 = moe_load_u32_align4(qs_group + sub);
     const u32 q4_h1 = moe_load_u32_align4(qs_group + 16u + sub);
@@ -262,9 +235,6 @@ __device__ __forceinline__ float moe_step_q45_k(
     #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const u32 s = 2u * q_group + (u32)i;
-        u8 sc_u8;
-        u8 m_u8;
-        fwe_get_scale_min_k4((int)s, scales, &sc_u8, &m_u8);
         const u32 shift = 4u * (u32)i;
         u32 v0 = (q4_h0 >> shift) & 0x0f0f0f0fu;
         u32 v1 = (q4_h1 >> shift) & 0x0f0f0f0fu;
@@ -273,8 +243,8 @@ __device__ __forceinline__ float moe_step_q45_k(
             v1 |= ((qh_h1 >> s) & 0x01010101u) << 4;
         }
         const int dot1 = fwe_dp4a((int)v1, y1[i], fwe_dp4a((int)v0, y0[i], 0));
-        sumf_d = fwe_fma_f32(d8[i], (float)(dot1 * (int)sc_u8), sumf_d);
-        sumf_m = fwe_fma_f32(d8[i], (float)(dot2[i] * (int)m_u8), sumf_m);
+        sumf_d = fwe_fma_f32(d8[i], (float)(dot1 * sc[i]), sumf_d);
+        sumf_m = fwe_fma_f32(d8[i], (float)(dot2[i] * mv[i]), sumf_m);
     }
     const float term_min = fwe_ieee_mul_f32(dmin, sumf_m);
     return fwe_ieee_add_f32(acc, fwe_fma_f32(d, sumf_d, -term_min));
@@ -566,16 +536,12 @@ __device__ __forceinline__ void moe_dot_q45_k_k(
 
         int sc[2];
         int mv[2];
+        moe_unpack_q45_k_scale_pair(q_group, scales, sc, mv);
         int w0[2];
         int w1[2];
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const u32 s = 2u * q_group + (u32)i;
-            u8 sc_u8;
-            u8 m_u8;
-            fwe_get_scale_min_k4((int)s, scales, &sc_u8, &m_u8);
-            sc[i] = (int)sc_u8;
-            mv[i] = (int)m_u8;
             const u32 shift = 4u * (u32)i;
             u32 v0 = (q4_h0 >> shift) & 0x0f0f0f0fu;
             u32 v1 = (q4_h1 >> shift) & 0x0f0f0f0fu;
@@ -1321,54 +1287,74 @@ __device__ __forceinline__ void moe_dot_iq4_xs_k1_rows(
     }
 }
 
-// ---------- Single-Pass Fused Gate+Up 4-Row Helpers (shared `y_q8_1` load for 8 rows) ----------
+// ---------- Single-Pass Fused Gate+Up 2-Row Helpers (shared `y_q8_1` load for 4 rows) ----------
 
-__device__ __forceinline__ void moe_dot_q8_0_gate_up_rows4(
+__device__ __forceinline__ void moe_dot_q8_0_gate_up_rows2(
     const u8* __restrict__ gw_base,
     const u8* __restrict__ uw_base,
     u64 row_bytes,
     const u8* __restrict__ y_row,
     u32 nb,
     u32 lane,
-    float (&acc_g)[4],
-    float (&acc_u)[4]
+    float (&acc_g)[2],
+    float (&acc_u)[2]
 ) {
     const u32 kbx0 = lane / 4u;
     const u32 elem_off = 8u * (lane % 4u);
-    #pragma unroll
-    for (u32 r = 0u; r < 4u; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
+    acc_g[0] = 0.0f; acc_g[1] = 0.0f;
+    acc_u[0] = 0.0f; acc_u[1] = 0.0f;
 
     for (u32 kbx = kbx0; kbx < nb; kbx += 8u) {
         const u8* yb = y_row + (u64)kbx * 36ull;
         const float d8 = moe_f16_le(yb);
         const int y0 = moe_load_i32_align4(yb + 4u + elem_off);
         const int y1 = moe_load_i32_align4(yb + 8u + elem_off);
+
+        const u64 blk_off = (u64)kbx * 34ull;
+        const u8* wb[4] = {
+            gw_base + blk_off,
+            gw_base + row_bytes + blk_off,
+            uw_base + blk_off,
+            uw_base + row_bytes + blk_off
+        };
+        u16 dw_bits[4];
+        u64 w64[4];
         #pragma unroll
-        for (u32 r = 0u; r < 4u; ++r) {
-            const u64 off = (u64)r * row_bytes + (u64)kbx * 34ull;
-            acc_g[r] = moe_step_q8_0(gw_base + off, d8, y0, y1, elem_off, acc_g[r]);
-            acc_u[r] = moe_step_q8_0(uw_base + off, d8, y0, y1, elem_off, acc_u[r]);
+        for (u32 k = 0u; k < 4u; ++k) {
+            dw_bits[k] = fwe_load_u16_align2(wb[k]);
+            w64[k] = fwe_load_u64_align2(wb[k] + 2u + elem_off);
+        }
+
+        float* dst[4] = { &acc_g[0], &acc_g[1], &acc_u[0], &acc_u[1] };
+        #pragma unroll
+        for (u32 k = 0u; k < 4u; ++k) {
+            const float dw = fwe_f16_to_f32(dw_bits[k]);
+            const int w0 = (int)(u32)(w64[k] & 0xffffffffull);
+            const int w1 = (int)(u32)(w64[k] >> 32u);
+            const int sumi = fwe_dp4a(w1, y1, fwe_dp4a(w0, y0, 0));
+            const float scale = fwe_ieee_mul_f32(dw, d8);
+            *dst[k] = fwe_fma_f32(scale, (float)sumi, *dst[k]);
         }
     }
 }
 
 template <u32 BLOCK_BYTES, u32 QS_OFF, bool HAS_HIGH>
-__device__ __forceinline__ void moe_dot_q45_k_gate_up_rows4(
+__device__ __forceinline__ void moe_dot_q45_k_gate_up_rows2(
     const u8* __restrict__ gw_base,
     const u8* __restrict__ uw_base,
     u64 row_bytes,
     const u8* __restrict__ y_row,
     u32 nb,
     u32 lane,
-    float (&acc_g)[4],
-    float (&acc_u)[4]
+    float (&acc_g)[2],
+    float (&acc_u)[2]
 ) {
     const u32 kbx0 = lane / 16u;
     const u32 t = lane % 16u;
     const u32 q_group = t / 4u;
     const u32 sub = 4u * (t % 4u);
-    #pragma unroll
-    for (u32 r = 0u; r < 4u; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
+    acc_g[0] = 0.0f; acc_g[1] = 0.0f;
+    acc_u[0] = 0.0f; acc_u[1] = 0.0f;
 
     for (u32 kbx = kbx0; kbx < nb; kbx += 2u) {
         float d8[2];
@@ -1384,58 +1370,104 @@ __device__ __forceinline__ void moe_dot_q45_k_gate_up_rows4(
             y1[i] = moe_load_i32_align4(yb + 20u + sub);
             dot2[i] = fwe_dp4a(0x01010101, y1[i], fwe_dp4a(0x01010101, y0[i], 0));
         }
+
+        const u64 blk_off = (u64)kbx * (u64)BLOCK_BYTES;
+        const u8* wb[4] = {
+            gw_base + blk_off,
+            gw_base + row_bytes + blk_off,
+            uw_base + blk_off,
+            uw_base + row_bytes + blk_off
+        };
+        u32 dm_bits[4];
+        u32 sc_w0[4];
+        u32 sc_w1[4];
+        u32 sc_w2[4];
+        u32 q4_h0[4];
+        u32 q4_h1[4];
+        u32 qh_h0[4];
+        u32 qh_h1[4];
         #pragma unroll
-        for (u32 r = 0u; r < 4u; ++r) {
-            const u64 off = (u64)r * row_bytes + (u64)kbx * (u64)BLOCK_BYTES;
-            acc_g[r] = moe_step_q45_k<QS_OFF, HAS_HIGH>(
-                gw_base + off, q_group, sub, d8, y0, y1, dot2, acc_g[r]
-            );
-            acc_u[r] = moe_step_q45_k<QS_OFF, HAS_HIGH>(
-                uw_base + off, q_group, sub, d8, y0, y1, dot2, acc_u[r]
-            );
+        for (u32 k = 0u; k < 4u; ++k) {
+            const u8* qs_group = wb[k] + QS_OFF + 32u * q_group;
+            dm_bits[k] = moe_load_u32_align4(wb[k]);
+            sc_w0[k] = moe_load_u32_align4(wb[k] + 4u);
+            sc_w1[k] = moe_load_u32_align4(wb[k] + 8u);
+            sc_w2[k] = (q_group >= 2u) ? moe_load_u32_align4(wb[k] + 12u) : 0u;
+            q4_h0[k] = moe_load_u32_align4(qs_group + sub);
+            q4_h1[k] = moe_load_u32_align4(qs_group + 16u + sub);
+            qh_h0[k] = HAS_HIGH ? moe_load_u32_align4(wb[k] + 16u + sub) : 0u;
+            qh_h1[k] = HAS_HIGH ? moe_load_u32_align4(wb[k] + 32u + sub) : 0u;
+        }
+
+        float* dst[4] = { &acc_g[0], &acc_g[1], &acc_u[0], &acc_u[1] };
+        #pragma unroll
+        for (u32 k = 0u; k < 4u; ++k) {
+            const float d = fwe_f16_to_f32((u16)(dm_bits[k] & 0xffffu));
+            const float dmin = fwe_f16_to_f32((u16)(dm_bits[k] >> 16));
+            int sc[2];
+            int mv[2];
+            moe_unpack_q45_k_scale_pair_words(q_group, sc_w0[k], sc_w1[k], sc_w2[k], sc, mv);
+            float sumf_d = 0.0f;
+            float sumf_m = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const u32 s = 2u * q_group + (u32)i;
+                const u32 shift = 4u * (u32)i;
+                u32 v0 = (q4_h0[k] >> shift) & 0x0f0f0f0fu;
+                u32 v1 = (q4_h1[k] >> shift) & 0x0f0f0f0fu;
+                if constexpr (HAS_HIGH) {
+                    v0 |= ((qh_h0[k] >> s) & 0x01010101u) << 4;
+                    v1 |= ((qh_h1[k] >> s) & 0x01010101u) << 4;
+                }
+                const int dot1 = fwe_dp4a((int)v1, y1[i], fwe_dp4a((int)v0, y0[i], 0));
+                sumf_d = fwe_fma_f32(d8[i], (float)(dot1 * sc[i]), sumf_d);
+                sumf_m = fwe_fma_f32(d8[i], (float)(dot2[i] * mv[i]), sumf_m);
+            }
+            const float term_min = fwe_ieee_mul_f32(dmin, sumf_m);
+            *dst[k] = fwe_ieee_add_f32(*dst[k], fwe_fma_f32(d, sumf_d, -term_min));
         }
     }
 }
 
-__device__ __forceinline__ void moe_dot_q4_k_gate_up_rows4(
+__device__ __forceinline__ void moe_dot_q4_k_gate_up_rows2(
     const u8* __restrict__ gw_base,
     const u8* __restrict__ uw_base,
     u64 row_bytes,
     const u8* __restrict__ y_row,
     u32 nb,
     u32 lane,
-    float (&acc_g)[4],
-    float (&acc_u)[4]
+    float (&acc_g)[2],
+    float (&acc_u)[2]
 ) {
-    moe_dot_q45_k_gate_up_rows4<144u, 16u, false>(
+    moe_dot_q45_k_gate_up_rows2<144u, 16u, false>(
         gw_base, uw_base, row_bytes, y_row, nb, lane, acc_g, acc_u
     );
 }
 
-__device__ __forceinline__ void moe_dot_q5_k_gate_up_rows4(
+__device__ __forceinline__ void moe_dot_q5_k_gate_up_rows2(
     const u8* __restrict__ gw_base,
     const u8* __restrict__ uw_base,
     u64 row_bytes,
     const u8* __restrict__ y_row,
     u32 nb,
     u32 lane,
-    float (&acc_g)[4],
-    float (&acc_u)[4]
+    float (&acc_g)[2],
+    float (&acc_u)[2]
 ) {
-    moe_dot_q45_k_gate_up_rows4<176u, 48u, true>(
+    moe_dot_q45_k_gate_up_rows2<176u, 48u, true>(
         gw_base, uw_base, row_bytes, y_row, nb, lane, acc_g, acc_u
     );
 }
 
-__device__ __forceinline__ void moe_dot_q6_k_gate_up_rows4(
+__device__ __forceinline__ void moe_dot_q6_k_gate_up_rows2(
     const u8* __restrict__ gw_base,
     const u8* __restrict__ uw_base,
     u64 row_bytes,
     const u8* __restrict__ y_row,
     u32 nb,
     u32 lane,
-    float (&acc_g)[4],
-    float (&acc_u)[4]
+    float (&acc_g)[2],
+    float (&acc_u)[2]
 ) {
     const u32 kbx0 = lane / 16u;
     const u32 t = lane % 16u;
@@ -1444,8 +1476,8 @@ __device__ __forceinline__ void moe_dot_q6_k_gate_up_rows4(
     const u32 sub8 = 8u * (t % 4u);
     const u32 bq8_offset = 4u * half_128 + q_pair;
     const u32 scale_offset = 8u * half_128 + 2u * q_pair + (sub8 / 16u);
-    #pragma unroll
-    for (u32 r = 0u; r < 4u; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
+    acc_g[0] = 0.0f; acc_g[1] = 0.0f;
+    acc_u[0] = 0.0f; acc_u[1] = 0.0f;
 
     for (u32 kbx = kbx0; kbx < nb; kbx += 2u) {
         float d8[2];
@@ -1458,36 +1490,76 @@ __device__ __forceinline__ void moe_dot_q6_k_gate_up_rows4(
             y0[i] = moe_load_i32_align4(yb + 4u + sub8);
             y1[i] = moe_load_i32_align4(yb + 8u + sub8);
         }
+
+        const u64 blk_off = (u64)kbx * 210ull;
+        const u8* wb[4] = {
+            gw_base + blk_off,
+            gw_base + row_bytes + blk_off,
+            uw_base + blk_off,
+            uw_base + row_bytes + blk_off
+        };
+        u16 d_bits[4];
+        u64 ql64[4];
+        u64 qh64[4];
+        i8 sc0[4];
+        i8 sc1[4];
         #pragma unroll
-        for (u32 r = 0u; r < 4u; ++r) {
-            const u64 off = (u64)r * row_bytes + (u64)kbx * 210ull;
-            acc_g[r] = moe_step_q6_k(
-                gw_base + off, half_128, q_pair, sub8, scale_offset, d8, y0, y1, acc_g[r]
-            );
-            acc_u[r] = moe_step_q6_k(
-                uw_base + off, half_128, q_pair, sub8, scale_offset, d8, y0, y1, acc_u[r]
-            );
+        for (u32 k = 0u; k < 4u; ++k) {
+            d_bits[k] = fwe_load_u16_align2(wb[k] + 208u);
+            ql64[k] = fwe_load_u64_align2(wb[k] + 64u * half_128 + 32u * q_pair + sub8);
+            qh64[k] = fwe_load_u64_align2(wb[k] + 128u + 32u * half_128 + sub8);
+            sc0[k] = (i8)wb[k][192u + scale_offset];
+            sc1[k] = (i8)wb[k][192u + scale_offset + 4u];
+        }
+
+        float* dst[4] = { &acc_g[0], &acc_g[1], &acc_u[0], &acc_u[1] };
+        #pragma unroll
+        for (u32 k = 0u; k < 4u; ++k) {
+            const float d = fwe_f16_to_f32(d_bits[k]);
+            const u32 ql0 = (u32)(ql64[k] & 0xffffffffull);
+            const u32 ql1 = (u32)(ql64[k] >> 32u);
+            const u32 qh0 = (u32)(qh64[k] & 0xffffffffull);
+            const u32 qh1 = (u32)(qh64[k] >> 32u);
+            const int sc_pair[2] = { (int)sc0[k], (int)sc1[k] };
+
+            float sumf = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const u32 ql_shift = 4u * (u32)i;
+                const u32 qh_shift = 2u * (2u * (u32)i + q_pair);
+                const u32 u0 =
+                    ((ql0 >> ql_shift) & 0x0f0f0f0fu) | (((qh0 >> qh_shift) & 0x03030303u) << 4);
+                const u32 u1 =
+                    ((ql1 >> ql_shift) & 0x0f0f0f0fu) | (((qh1 >> qh_shift) & 0x03030303u) << 4);
+                const u32 neg0 = (~u0) & 0x20202020u;
+                const u32 neg1 = (~u1) & 0x20202020u;
+                const int w0 = (int)((u0 & 0x1f1f1f1fu) | neg0 | (neg0 << 1) | (neg0 << 2));
+                const int w1 = (int)((u1 & 0x1f1f1f1fu) | neg1 | (neg1 << 1) | (neg1 << 2));
+                const int sumi = fwe_dp4a(w1, y1[i], fwe_dp4a(w0, y0[i], 0));
+                sumf = fwe_fma_f32(d8[i], (float)(sumi * sc_pair[i]), sumf);
+            }
+            *dst[k] = fwe_fma_f32(d, sumf, *dst[k]);
         }
     }
 }
 
-__device__ __forceinline__ void moe_dot_q2_k_gate_up_rows4(
+__device__ __forceinline__ void moe_dot_q2_k_gate_up_rows2(
     const u8* __restrict__ gw_base,
     const u8* __restrict__ uw_base,
     u64 row_bytes,
     const u8* __restrict__ y_row,
     u32 nb,
     u32 lane,
-    float (&acc_g)[4],
-    float (&acc_u)[4]
+    float (&acc_g)[2],
+    float (&acc_u)[2]
 ) {
     const u32 kbx0 = lane / 8u;
     const u32 t = lane % 8u;
     const u32 half_128 = t / 4u;
     const u32 sub8 = 8u * (t % 4u);
     const u32 sub16 = (t % 4u) / 2u;
-    #pragma unroll
-    for (u32 r = 0u; r < 4u; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
+    acc_g[0] = 0.0f; acc_g[1] = 0.0f;
+    acc_u[0] = 0.0f; acc_u[1] = 0.0f;
 
     for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
         float d8[4];
@@ -1502,36 +1574,73 @@ __device__ __forceinline__ void moe_dot_q2_k_gate_up_rows4(
             y1[j] = moe_load_i32_align4(yb + 8u + sub8);
             sumi_m[j] = fwe_dp4a(0x01010101, y1[j], fwe_dp4a(0x01010101, y0[j], 0));
         }
+
+        const u64 blk_off = (u64)kbx * 84ull;
+        const u8* wb[4] = {
+            gw_base + blk_off,
+            gw_base + row_bytes + blk_off,
+            uw_base + blk_off,
+            uw_base + row_bytes + blk_off
+        };
+        u32 sc_lo[4];
+        u32 sc_hi[4];
+        u32 q_lo[4];
+        u32 q_hi[4];
+        u32 dm_bits[4];
         #pragma unroll
-        for (u32 r = 0u; r < 4u; ++r) {
-            const u64 off = (u64)r * row_bytes + (u64)kbx * 84ull;
-            acc_g[r] = moe_step_q2_k(
-                gw_base + off, half_128, sub8, sub16, d8, y0, y1, sumi_m, acc_g[r]
-            );
-            acc_u[r] = moe_step_q2_k(
-                uw_base + off, half_128, sub8, sub16, d8, y0, y1, sumi_m, acc_u[r]
-            );
+        for (u32 k = 0u; k < 4u; ++k) {
+            const u8* qs_half = wb[k] + 16u + 32u * half_128;
+            sc_lo[k] = moe_load_u32_align4(wb[k] + 8u * half_128);
+            sc_hi[k] = moe_load_u32_align4(wb[k] + 8u * half_128 + 4u);
+            q_lo[k] = moe_load_u32_align4(qs_half + sub8);
+            q_hi[k] = moe_load_u32_align4(qs_half + sub8 + 4u);
+            dm_bits[k] = moe_load_u32_align4(wb[k] + 80u);
+        }
+
+        float* dst[4] = { &acc_g[0], &acc_g[1], &acc_u[0], &acc_u[1] };
+        #pragma unroll
+        for (u32 k = 0u; k < 4u; ++k) {
+            const float d = fwe_f16_to_f32((u16)(dm_bits[k] & 0xffffu));
+            const float dmin = fwe_f16_to_f32((u16)(dm_bits[k] >> 16));
+            float sumf_d = 0.0f;
+            float sumf_m = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const u32 sc_w = (j < 2) ? sc_lo[k] : sc_hi[k];
+                const u32 sc_sh = 16u * (u32)(j & 1) + 8u * sub16;
+                const u8 sc_byte = (u8)((sc_w >> sc_sh) & 0xffu);
+                const int sc = (int)(sc_byte & 0x0fu);
+                const int mv = (int)(sc_byte >> 4);
+                const u32 shift = 2u * (u32)j;
+                const int w0 = (int)((q_lo[k] >> shift) & 0x03030303u);
+                const int w1 = (int)((q_hi[k] >> shift) & 0x03030303u);
+                const int sumi_d = fwe_dp4a(w1, y1[j], fwe_dp4a(w0, y0[j], 0));
+                sumf_d = fwe_fma_f32(d8[j], (float)(sumi_d * sc), sumf_d);
+                sumf_m = fwe_fma_f32(d8[j], (float)(sumi_m[j] * mv), sumf_m);
+            }
+            const float term_min = fwe_ieee_mul_f32(dmin, sumf_m);
+            *dst[k] = fwe_ieee_add_f32(*dst[k], fwe_fma_f32(d, sumf_d, -term_min));
         }
     }
 }
 
-__device__ __forceinline__ void moe_dot_q3_k_gate_up_rows4(
+__device__ __forceinline__ void moe_dot_q3_k_gate_up_rows2(
     const u8* __restrict__ gw_base,
     const u8* __restrict__ uw_base,
     u64 row_bytes,
     const u8* __restrict__ y_row,
     u32 nb,
     u32 lane,
-    float (&acc_g)[4],
-    float (&acc_u)[4]
+    float (&acc_g)[2],
+    float (&acc_u)[2]
 ) {
     const u32 kbx0 = lane / 8u;
     const u32 t = lane % 8u;
     const u32 half_128 = t / 4u;
     const u32 sub8 = 8u * (t % 4u);
     const u32 sub16 = (t % 4u) / 2u;
-    #pragma unroll
-    for (u32 r = 0u; r < 4u; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
+    acc_g[0] = 0.0f; acc_g[1] = 0.0f;
+    acc_u[0] = 0.0f; acc_u[1] = 0.0f;
 
     for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
         float d8[4];
@@ -1544,20 +1653,75 @@ __device__ __forceinline__ void moe_dot_q3_k_gate_up_rows4(
             y0[j] = moe_load_i32_align4(yb + 4u + sub8);
             y1[j] = moe_load_i32_align4(yb + 8u + sub8);
         }
+
+        const u64 blk_off = (u64)kbx * 110ull;
+        const u8* wb[4] = {
+            gw_base + blk_off,
+            gw_base + row_bytes + blk_off,
+            uw_base + blk_off,
+            uw_base + row_bytes + blk_off
+        };
+        u32 sc_a0[4];
+        u32 sc_a1[4];
+        u32 sc_tmp[4];
+        u16 d_bits[4];
+        u64 hm64[4];
+        u64 qs64[4];
         #pragma unroll
-        for (u32 r = 0u; r < 4u; ++r) {
-            const u64 off = (u64)r * row_bytes + (u64)kbx * 110ull;
-            acc_g[r] = moe_step_q3_k(
-                gw_base + off, half_128, sub8, sub16, d8, y0, y1, acc_g[r]
-            );
-            acc_u[r] = moe_step_q3_k(
-                uw_base + off, half_128, sub8, sub16, d8, y0, y1, acc_u[r]
-            );
+        for (u32 k = 0u; k < 4u; ++k) {
+            sc_a0[k] = fwe_load_u32_align2(wb[k] + 96u);
+            sc_a1[k] = fwe_load_u32_align2(wb[k] + 100u);
+            sc_tmp[k] = fwe_load_u32_align2(wb[k] + 104u);
+            d_bits[k] = fwe_load_u16_align2(wb[k] + 108u);
+            hm64[k] = fwe_load_u64_align2(wb[k] + sub8);
+            qs64[k] = fwe_load_u64_align2(wb[k] + 32u + 32u * half_128 + sub8);
+        }
+
+        float* dst[4] = { &acc_g[0], &acc_g[1], &acc_u[0], &acc_u[1] };
+        #pragma unroll
+        for (u32 k = 0u; k < 4u; ++k) {
+            const u32 kmask1 = 0x03030303u;
+            const u32 kmask2 = 0x0f0f0f0fu;
+            const u32 u0 = (sc_a0[k] & kmask2) | ((sc_tmp[k] & kmask1) << 4);
+            const u32 u1 = (sc_a1[k] & kmask2) | (((sc_tmp[k] >> 2) & kmask1) << 4);
+            const u32 u2 = ((sc_a0[k] >> 4) & kmask2) | (((sc_tmp[k] >> 4) & kmask1) << 4);
+            const u32 u3 = ((sc_a1[k] >> 4) & kmask2) | (((sc_tmp[k] >> 6) & kmask1) << 4);
+            u8 scales[16];
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) scales[b] = (u8)(u0 >> (8 * b));
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) scales[4 + b] = (u8)(u1 >> (8 * b));
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) scales[8 + b] = (u8)(u2 >> (8 * b));
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) scales[12 + b] = (u8)(u3 >> (8 * b));
+            const float d = fwe_f16_to_f32(d_bits[k]);
+            const u32 hm0 = (u32)(hm64[k] & 0xffffffffull);
+            const u32 hm1 = (u32)(hm64[k] >> 32u);
+            const u32 qs0 = (u32)(qs64[k] & 0xffffffffull);
+            const u32 qs1 = (u32)(qs64[k] >> 32u);
+
+            float sumf = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int sc = (int)scales[8u * half_128 + 2u * (u32)j + sub16] - 32;
+                const u32 shift = 2u * (u32)j;
+                const u32 hbit = 4u * half_128 + (u32)j;
+                const u32 lo0 = (qs0 >> shift) & 0x03030303u;
+                const u32 lo1 = (qs1 >> shift) & 0x03030303u;
+                const u32 neg0 = ((~(hm0 >> hbit)) & 0x01010101u) * 0xfcu;
+                const u32 neg1 = ((~(hm1 >> hbit)) & 0x01010101u) * 0xfcu;
+                const int w0 = (int)(lo0 | neg0);
+                const int w1 = (int)(lo1 | neg1);
+                const int sumi = fwe_dp4a(w1, y1[j], fwe_dp4a(w0, y0[j], 0));
+                sumf = fwe_fma_f32(d8[j], (float)(sumi * sc), sumf);
+            }
+            *dst[k] = fwe_fma_f32(d, sumf, *dst[k]);
         }
     }
 }
 
-__device__ __forceinline__ void moe_dot_iq2_xs_gate_up_rows4(
+__device__ __forceinline__ void moe_dot_iq2_xs_gate_up_rows2(
     const u8* __restrict__ gw_base,
     const u8* __restrict__ uw_base,
     u64 row_bytes,
@@ -1565,13 +1729,13 @@ __device__ __forceinline__ void moe_dot_iq2_xs_gate_up_rows4(
     const u8* __restrict__ y_row,
     u32 nb,
     u32 lane,
-    float (&acc_g)[4],
-    float (&acc_u)[4]
+    float (&acc_g)[2],
+    float (&acc_u)[2]
 ) {
     const u32 kbx0 = lane / 8u;
     const u32 t = lane % 8u;
-    #pragma unroll
-    for (u32 r = 0u; r < 4u; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
+    acc_g[0] = 0.0f; acc_g[1] = 0.0f;
+    acc_u[0] = 0.0f; acc_u[1] = 0.0f;
 
     for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
         const u8* yb = y_row + (u64)(8u * kbx + t) * 36ull;
@@ -1579,16 +1743,65 @@ __device__ __forceinline__ void moe_dot_iq2_xs_gate_up_rows4(
         int yv[8];
         #pragma unroll
         for (int i = 0; i < 8; ++i) yv[i] = moe_load_i32_align4(yb + 4u + 4u * (u32)i);
+
+        const u64 blk_off = (u64)kbx * 74ull;
+        const u8* wb[4] = {
+            gw_base + blk_off,
+            gw_base + row_bytes + blk_off,
+            uw_base + blk_off,
+            uw_base + row_bytes + blk_off
+        };
+        u16 d_bits[4];
+        u64 codes64[4];
+        u8 sc_byte[4];
         #pragma unroll
-        for (u32 r = 0u; r < 4u; ++r) {
-            const u64 off = (u64)r * row_bytes + (u64)kbx * 74ull;
-            acc_g[r] = moe_step_iq2_xs(gw_base + off, iq2_grid_sm, t, d8, yv, acc_g[r]);
-            acc_u[r] = moe_step_iq2_xs(uw_base + off, iq2_grid_sm, t, d8, yv, acc_u[r]);
+        for (u32 k = 0u; k < 4u; ++k) {
+            d_bits[k] = fwe_load_u16_align2(wb[k]);
+            codes64[k] = fwe_load_u64_align2(wb[k] + 2u + 8u * t);
+            sc_byte[k] = wb[k][66u + t];
+        }
+
+        float* dst[4] = { &acc_g[0], &acc_g[1], &acc_u[0], &acc_u[1] };
+        #pragma unroll
+        for (u32 k = 0u; k < 4u; ++k) {
+            const float d = fwe_f16_to_f32(d_bits[k]);
+            const int ls0 = 2 * (int)(sc_byte[k] & 0x0fu) + 1;
+            const int ls1 = 2 * (int)(sc_byte[k] >> 4) + 1;
+
+            int sumi0 = 0;
+            {
+                const u16 c0 = (u16)(codes64[k] & 0xffffu);
+                const u64 g0 = iq2_grid_sm[c0 & 511u];
+                const u8 s0 = fwe_iq_signs_parity((u8)(c0 >> 9));
+                sumi0 = fwe_dp4a(fwe_apply_signs4((u32)(g0 & 0xffffffffull), (u8)(s0 & 0x0fu)), yv[0], 0);
+                sumi0 = fwe_dp4a(fwe_apply_signs4((u32)(g0 >> 32), (u8)(s0 >> 4)), yv[1], sumi0);
+                const u16 c1 = (u16)((codes64[k] >> 16u) & 0xffffu);
+                const u64 g1 = iq2_grid_sm[c1 & 511u];
+                const u8 s1 = fwe_iq_signs_parity((u8)(c1 >> 9));
+                sumi0 = fwe_dp4a(fwe_apply_signs4((u32)(g1 & 0xffffffffull), (u8)(s1 & 0x0fu)), yv[2], sumi0);
+                sumi0 = fwe_dp4a(fwe_apply_signs4((u32)(g1 >> 32), (u8)(s1 >> 4)), yv[3], sumi0);
+            }
+            int sumi1 = 0;
+            {
+                const u16 c2 = (u16)((codes64[k] >> 32u) & 0xffffu);
+                const u64 g2 = iq2_grid_sm[c2 & 511u];
+                const u8 s2 = fwe_iq_signs_parity((u8)(c2 >> 9));
+                sumi1 = fwe_dp4a(fwe_apply_signs4((u32)(g2 & 0xffffffffull), (u8)(s2 & 0x0fu)), yv[4], 0);
+                sumi1 = fwe_dp4a(fwe_apply_signs4((u32)(g2 >> 32), (u8)(s2 >> 4)), yv[5], sumi1);
+                const u16 c3 = (u16)((codes64[k] >> 48u) & 0xffffu);
+                const u64 g3 = iq2_grid_sm[c3 & 511u];
+                const u8 s3 = fwe_iq_signs_parity((u8)(c3 >> 9));
+                sumi1 = fwe_dp4a(fwe_apply_signs4((u32)(g3 & 0xffffffffull), (u8)(s3 & 0x0fu)), yv[6], sumi1);
+                sumi1 = fwe_dp4a(fwe_apply_signs4((u32)(g3 >> 32), (u8)(s3 >> 4)), yv[7], sumi1);
+            }
+            const int isum = ls0 * sumi0 + ls1 * sumi1;
+            const float scale = fwe_ieee_mul_f32(fwe_ieee_mul_f32(d, d8), 0.125f);
+            *dst[k] = fwe_fma_f32(scale, (float)isum, *dst[k]);
         }
     }
 }
 
-__device__ __forceinline__ void moe_dot_iq3_xxs_gate_up_rows4(
+__device__ __forceinline__ void moe_dot_iq3_xxs_gate_up_rows2(
     const u8* __restrict__ gw_base,
     const u8* __restrict__ uw_base,
     u64 row_bytes,
@@ -1596,13 +1809,13 @@ __device__ __forceinline__ void moe_dot_iq3_xxs_gate_up_rows4(
     const u8* __restrict__ y_row,
     u32 nb,
     u32 lane,
-    float (&acc_g)[4],
-    float (&acc_u)[4]
+    float (&acc_g)[2],
+    float (&acc_u)[2]
 ) {
     const u32 kbx0 = lane / 8u;
     const u32 t = lane % 8u;
-    #pragma unroll
-    for (u32 r = 0u; r < 4u; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
+    acc_g[0] = 0.0f; acc_g[1] = 0.0f;
+    acc_u[0] = 0.0f; acc_u[1] = 0.0f;
 
     for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
         const u8* yb = y_row + (u64)(8u * kbx + t) * 36ull;
@@ -1610,29 +1823,60 @@ __device__ __forceinline__ void moe_dot_iq3_xxs_gate_up_rows4(
         int yv[8];
         #pragma unroll
         for (int i = 0; i < 8; ++i) yv[i] = moe_load_i32_align4(yb + 4u + 4u * (u32)i);
+
+        const u64 blk_off = (u64)kbx * 98ull;
+        const u8* wb[4] = {
+            gw_base + blk_off,
+            gw_base + row_bytes + blk_off,
+            uw_base + blk_off,
+            uw_base + row_bytes + blk_off
+        };
+        u16 d_bits[4];
+        u64 qs64[4];
+        u32 aux32[4];
         #pragma unroll
-        for (u32 r = 0u; r < 4u; ++r) {
-            const u64 off = (u64)r * row_bytes + (u64)kbx * 98ull;
-            acc_g[r] = moe_step_iq3_xxs(gw_base + off, iq3_grid_sm, t, d8, yv, acc_g[r]);
-            acc_u[r] = moe_step_iq3_xxs(uw_base + off, iq3_grid_sm, t, d8, yv, acc_u[r]);
+        for (u32 k = 0u; k < 4u; ++k) {
+            d_bits[k] = fwe_load_u16_align2(wb[k]);
+            qs64[k] = fwe_load_u64_align2(wb[k] + 2u + 8u * t);
+            aux32[k] = fwe_load_u32_align2(wb[k] + 66u + 4u * t);
+        }
+
+        float* dst[4] = { &acc_g[0], &acc_g[1], &acc_u[0], &acc_u[1] };
+        #pragma unroll
+        for (u32 k = 0u; k < 4u; ++k) {
+            const float d = fwe_f16_to_f32(d_bits[k]);
+            const int ls = 2 * (int)(aux32[k] >> 28) + 1;
+
+            int sumi = 0;
+            #pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const u8 signs = fwe_iq_signs_parity((u8)((aux32[k] >> (7 * l)) & 127u));
+                const u32 grid1 = iq3_grid_sm[(qs64[k] >> (16u * (u32)l)) & 0xffu];
+                const u32 grid2 = iq3_grid_sm[(qs64[k] >> (16u * (u32)l + 8u)) & 0xffu];
+                sumi = fwe_dp4a(fwe_apply_signs4(grid1, (u8)(signs & 0x0fu)), yv[2 * l], sumi);
+                sumi = fwe_dp4a(fwe_apply_signs4(grid2, (u8)(signs >> 4)), yv[2 * l + 1], sumi);
+            }
+            const int isum = ls * sumi;
+            const float scale = fwe_ieee_mul_f32(fwe_ieee_mul_f32(d, d8), 0.25f);
+            *dst[k] = fwe_fma_f32(scale, (float)isum, *dst[k]);
         }
     }
 }
 
-__device__ __forceinline__ void moe_dot_iq4_xs_gate_up_rows4(
+__device__ __forceinline__ void moe_dot_iq4_xs_gate_up_rows2(
     const u8* __restrict__ gw_base,
     const u8* __restrict__ uw_base,
     u64 row_bytes,
     const u8* __restrict__ y_row,
     u32 nb,
     u32 lane,
-    float (&acc_g)[4],
-    float (&acc_u)[4]
+    float (&acc_g)[2],
+    float (&acc_u)[2]
 ) {
     const u32 kbx0 = lane / 8u;
     const u32 t = lane % 8u;
-    #pragma unroll
-    for (u32 r = 0u; r < 4u; ++r) { acc_g[r] = 0.0f; acc_u[r] = 0.0f; }
+    acc_g[0] = 0.0f; acc_g[1] = 0.0f;
+    acc_u[0] = 0.0f; acc_u[1] = 0.0f;
 
     for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
         const u8* yb = y_row + (u64)(8u * kbx + t) * 36ull;
@@ -1644,11 +1888,48 @@ __device__ __forceinline__ void moe_dot_iq4_xs_gate_up_rows4(
             y_lo[g] = moe_load_i32_align4(yb + 4u + 4u * (u32)g);
             y_hi[g] = moe_load_i32_align4(yb + 20u + 4u * (u32)g);
         }
+
+        const u64 blk_off = (u64)kbx * 136ull;
+        const u8* wb[4] = {
+            gw_base + blk_off,
+            gw_base + row_bytes + blk_off,
+            uw_base + blk_off,
+            uw_base + row_bytes + blk_off
+        };
+        u32 hdr0[4];
+        u32 sc_l32[4];
+        u32 q4[4][4];
         #pragma unroll
-        for (u32 r = 0u; r < 4u; ++r) {
-            const u64 off = (u64)r * row_bytes + (u64)kbx * 136ull;
-            acc_g[r] = moe_step_iq4_xs(gw_base + off, t, d8, y_lo, y_hi, acc_g[r]);
-            acc_u[r] = moe_step_iq4_xs(uw_base + off, t, d8, y_lo, y_hi, acc_u[r]);
+        for (u32 k = 0u; k < 4u; ++k) {
+            const u8* qs_sub = wb[k] + 8u + 16u * t;
+            hdr0[k] = moe_load_u32_align4(wb[k]);
+            sc_l32[k] = moe_load_u32_align4(wb[k] + 4u);
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                q4[k][g] = moe_load_u32_align4(qs_sub + 4u * (u32)g);
+            }
+        }
+
+        float* dst[4] = { &acc_g[0], &acc_g[1], &acc_u[0], &acc_u[1] };
+        #pragma unroll
+        for (u32 k = 0u; k < 4u; ++k) {
+            const float d = fwe_f16_to_f32((u16)(hdr0[k] & 0xffffu));
+            const u16 scales_h = (u16)(hdr0[k] >> 16);
+            const int low = (int)((sc_l32[k] >> (4u * t)) & 0x0fu);
+            const int high = (int)((scales_h >> (2u * t)) & 0x03u);
+            const int sub_scale = (int)((u32)(low | (high << 4))) - 32;
+
+            int sumi = 0;
+            #pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                int w_lo;
+                int w_hi;
+                fwe_unpack_iq4nl_x8(q4[k][g], &w_lo, &w_hi);
+                sumi = fwe_dp4a(w_hi, y_hi[g], fwe_dp4a(w_lo, y_lo[g], sumi));
+            }
+            const int isum = sub_scale * sumi;
+            const float scale = fwe_ieee_mul_f32(d, d8);
+            *dst[k] = fwe_fma_f32(scale, (float)isum, *dst[k]);
         }
     }
 }
@@ -2022,13 +2303,13 @@ extern "C" __global__ void fwe_glm_head_gemv_iq3_xxs(
 }
 
 // ---------- (A4) Fused MoE `gate + up + swiglu_clamp_q8_1` (9 entry points) ----------
-// Launch: `block = (32, 8, 1)`, `grid = (out_dim / 32, n_cols * top_k, 1)`.
-// `out_dim` must be a multiple of 32. Each CTA owns one `(pair, 32-row block)` and emits one
-// 36-byte `Q8_1` block directly into `y_out_q8_1`.
+// Launch: `block = (32, 16, 1)`, `grid = (out_dim / 32, n_cols * top_k, 1)`.
+// `out_dim` must be a multiple of 32. Each CTA owns one `(pair, 32-row block)` across 16 warps
+// (`2` gate + `2` up rows per warp) and emits one 36-byte `Q8_1` block directly into `y_out_q8_1`.
 
 __device__ __forceinline__ void moe_gate_up_swiglu_q8_1_finish(
-    const float (&acc_g)[4],
-    const float (&acc_u)[4],
+    const float (&acc_g)[2],
+    const float (&acc_u)[2],
     u8* __restrict__ y_out_q8_1,
     u32 pair,
     u32 out_dim,
@@ -2039,11 +2320,11 @@ __device__ __forceinline__ void moe_gate_up_swiglu_q8_1_finish(
 ) {
     __shared__ float sm_act[32];
     #pragma unroll
-    for (u32 r = 0u; r < 4u; ++r) {
+    for (u32 r = 0u; r < 2u; ++r) {
         const float g_in = fwe_warp_reduce_sum_xor_f32(acc_g[r]);
         const float u_in = fwe_warp_reduce_sum_xor_f32(acc_u[r]);
         if (lane == 0u) {
-            sm_act[4u * warp + r] = moe_swiglu_clamp_f32(g_in, u_in, limit);
+            sm_act[2u * warp + r] = moe_swiglu_clamp_f32(g_in, u_in, limit);
         }
     }
     __syncthreads();
@@ -2055,7 +2336,7 @@ __device__ __forceinline__ void moe_gate_up_swiglu_q8_1_finish(
 }
 
 #define FWE_MOE_GATE_UP_SWIGLU_ENTRY(NAME, BLOCK_ELEMS, BLOCK_BYTES, DOT_GU_FN) \
-    extern "C" __global__ __launch_bounds__(256) void NAME( \
+    extern "C" __global__ __launch_bounds__(512) void NAME( \
         const u8* __restrict__ gate_weights, \
         const u8* __restrict__ up_weights, \
         const u32* __restrict__ slot_indices, \
@@ -2071,7 +2352,7 @@ __device__ __forceinline__ void moe_gate_up_swiglu_q8_1_finish(
     ) { \
         const u32 pair = blockIdx.y; \
         const u32 row_base = blockIdx.x * 32u; \
-        if (blockDim.x != FWE_WARP || blockDim.y != 8u || blockDim.z != 1u) return; \
+        if (blockDim.x != FWE_WARP || blockDim.y != 16u || blockDim.z != 1u) return; \
         if ((u64)pair >= (u64)n_cols * (u64)top_k || row_base + 32u > out_dim || top_k == 0u) return; \
         const u32 warp = threadIdx.y; \
         const u32 lane = threadIdx.x; \
@@ -2080,29 +2361,29 @@ __device__ __forceinline__ void moe_gate_up_swiglu_q8_1_finish(
         const u64 y_row_bytes = (u64)(in_dim / 32u) * 36ull; \
         const u32 slot_idx = slot_indices[pair]; \
         const u32 act_idx = pair / top_k; \
-        const u32 r_base = row_base + 4u * warp; \
+        const u32 r_base = row_base + 2u * warp; \
         const u8* gw_base = moe_pin_ro_ptr(gate_weights) + (u64)slot_idx * gate_stride_bytes \
                           + (u64)r_base * row_bytes; \
         const u8* uw_base = moe_pin_ro_ptr(up_weights) + (u64)slot_idx * up_stride_bytes \
                           + (u64)r_base * row_bytes; \
         const u8* y_row = moe_pin_ro_ptr(y_q8_1) + (u64)act_idx * y_row_bytes; \
-        float acc_g[4]; \
-        float acc_u[4]; \
+        float acc_g[2]; \
+        float acc_u[2]; \
         DOT_GU_FN(gw_base, uw_base, row_bytes, y_row, nb, lane, acc_g, acc_u); \
         moe_gate_up_swiglu_q8_1_finish( \
             acc_g, acc_u, y_out_q8_1, pair, out_dim, blockIdx.x, warp, lane, limit \
         ); \
     }
 
-FWE_MOE_GATE_UP_SWIGLU_ENTRY(fwe_glm_moe_gate_up_swiglu_q8_1_q8_0,   32,  34, moe_dot_q8_0_gate_up_rows4)
-FWE_MOE_GATE_UP_SWIGLU_ENTRY(fwe_glm_moe_gate_up_swiglu_q8_1_q4_k,  256, 144, moe_dot_q4_k_gate_up_rows4)
-FWE_MOE_GATE_UP_SWIGLU_ENTRY(fwe_glm_moe_gate_up_swiglu_q8_1_q5_k,  256, 176, moe_dot_q5_k_gate_up_rows4)
-FWE_MOE_GATE_UP_SWIGLU_ENTRY(fwe_glm_moe_gate_up_swiglu_q8_1_q6_k,  256, 210, moe_dot_q6_k_gate_up_rows4)
-FWE_MOE_GATE_UP_SWIGLU_ENTRY(fwe_glm_moe_gate_up_swiglu_q8_1_q2_k,  256,  84, moe_dot_q2_k_gate_up_rows4)
-FWE_MOE_GATE_UP_SWIGLU_ENTRY(fwe_glm_moe_gate_up_swiglu_q8_1_q3_k,  256, 110, moe_dot_q3_k_gate_up_rows4)
-FWE_MOE_GATE_UP_SWIGLU_ENTRY(fwe_glm_moe_gate_up_swiglu_q8_1_iq4_xs, 256, 136, moe_dot_iq4_xs_gate_up_rows4)
+FWE_MOE_GATE_UP_SWIGLU_ENTRY(fwe_glm_moe_gate_up_swiglu_q8_1_q8_0,   32,  34, moe_dot_q8_0_gate_up_rows2)
+FWE_MOE_GATE_UP_SWIGLU_ENTRY(fwe_glm_moe_gate_up_swiglu_q8_1_q4_k,  256, 144, moe_dot_q4_k_gate_up_rows2)
+FWE_MOE_GATE_UP_SWIGLU_ENTRY(fwe_glm_moe_gate_up_swiglu_q8_1_q5_k,  256, 176, moe_dot_q5_k_gate_up_rows2)
+FWE_MOE_GATE_UP_SWIGLU_ENTRY(fwe_glm_moe_gate_up_swiglu_q8_1_q6_k,  256, 210, moe_dot_q6_k_gate_up_rows2)
+FWE_MOE_GATE_UP_SWIGLU_ENTRY(fwe_glm_moe_gate_up_swiglu_q8_1_q2_k,  256,  84, moe_dot_q2_k_gate_up_rows2)
+FWE_MOE_GATE_UP_SWIGLU_ENTRY(fwe_glm_moe_gate_up_swiglu_q8_1_q3_k,  256, 110, moe_dot_q3_k_gate_up_rows2)
+FWE_MOE_GATE_UP_SWIGLU_ENTRY(fwe_glm_moe_gate_up_swiglu_q8_1_iq4_xs, 256, 136, moe_dot_iq4_xs_gate_up_rows2)
 
-extern "C" __global__ __launch_bounds__(256) void fwe_glm_moe_gate_up_swiglu_q8_1_iq2_xs(
+extern "C" __global__ __launch_bounds__(512) void fwe_glm_moe_gate_up_swiglu_q8_1_iq2_xs(
     const u8* __restrict__ gate_weights,
     const u8* __restrict__ up_weights,
     const u64* __restrict__ iq2_grid,
@@ -2119,7 +2400,7 @@ extern "C" __global__ __launch_bounds__(256) void fwe_glm_moe_gate_up_swiglu_q8_
 ) {
     const u32 pair = blockIdx.y;
     const u32 row_base = blockIdx.x * 32u;
-    if (blockDim.x != FWE_WARP || blockDim.y != 8u || blockDim.z != 1u) return;
+    if (blockDim.x != FWE_WARP || blockDim.y != 16u || blockDim.z != 1u) return;
     if ((u64)pair >= (u64)n_cols * (u64)top_k || row_base + 32u > out_dim || top_k == 0u) return;
     MOE_STAGE_IQ2_GRID()
     const u32 warp = threadIdx.y;
@@ -2129,15 +2410,15 @@ extern "C" __global__ __launch_bounds__(256) void fwe_glm_moe_gate_up_swiglu_q8_
     const u64 y_row_bytes = (u64)(in_dim / 32u) * 36ull;
     const u32 slot_idx = slot_indices[pair];
     const u32 act_idx = pair / top_k;
-    const u32 r_base = row_base + 4u * warp;
+    const u32 r_base = row_base + 2u * warp;
     const u8* gw_base = moe_pin_ro_ptr(gate_weights) + (u64)slot_idx * gate_stride_bytes
                       + (u64)r_base * row_bytes;
     const u8* uw_base = moe_pin_ro_ptr(up_weights) + (u64)slot_idx * up_stride_bytes
                       + (u64)r_base * row_bytes;
     const u8* y_row = moe_pin_ro_ptr(y_q8_1) + (u64)act_idx * y_row_bytes;
-    float acc_g[4];
-    float acc_u[4];
-    moe_dot_iq2_xs_gate_up_rows4(
+    float acc_g[2];
+    float acc_u[2];
+    moe_dot_iq2_xs_gate_up_rows2(
         gw_base, uw_base, row_bytes, sm_iq2_grid, y_row, nb, lane, acc_g, acc_u
     );
     moe_gate_up_swiglu_q8_1_finish(
@@ -2145,7 +2426,7 @@ extern "C" __global__ __launch_bounds__(256) void fwe_glm_moe_gate_up_swiglu_q8_
     );
 }
 
-extern "C" __global__ __launch_bounds__(256) void fwe_glm_moe_gate_up_swiglu_q8_1_iq3_xxs(
+extern "C" __global__ __launch_bounds__(512) void fwe_glm_moe_gate_up_swiglu_q8_1_iq3_xxs(
     const u8* __restrict__ gate_weights,
     const u8* __restrict__ up_weights,
     const u32* __restrict__ iq3_grid,
@@ -2162,7 +2443,7 @@ extern "C" __global__ __launch_bounds__(256) void fwe_glm_moe_gate_up_swiglu_q8_
 ) {
     const u32 pair = blockIdx.y;
     const u32 row_base = blockIdx.x * 32u;
-    if (blockDim.x != FWE_WARP || blockDim.y != 8u || blockDim.z != 1u) return;
+    if (blockDim.x != FWE_WARP || blockDim.y != 16u || blockDim.z != 1u) return;
     if ((u64)pair >= (u64)n_cols * (u64)top_k || row_base + 32u > out_dim || top_k == 0u) return;
     MOE_STAGE_IQ3_GRID()
     const u32 warp = threadIdx.y;
@@ -2172,15 +2453,15 @@ extern "C" __global__ __launch_bounds__(256) void fwe_glm_moe_gate_up_swiglu_q8_
     const u64 y_row_bytes = (u64)(in_dim / 32u) * 36ull;
     const u32 slot_idx = slot_indices[pair];
     const u32 act_idx = pair / top_k;
-    const u32 r_base = row_base + 4u * warp;
+    const u32 r_base = row_base + 2u * warp;
     const u8* gw_base = moe_pin_ro_ptr(gate_weights) + (u64)slot_idx * gate_stride_bytes
                       + (u64)r_base * row_bytes;
     const u8* uw_base = moe_pin_ro_ptr(up_weights) + (u64)slot_idx * up_stride_bytes
                       + (u64)r_base * row_bytes;
     const u8* y_row = moe_pin_ro_ptr(y_q8_1) + (u64)act_idx * y_row_bytes;
-    float acc_g[4];
-    float acc_u[4];
-    moe_dot_iq3_xxs_gate_up_rows4(
+    float acc_g[2];
+    float acc_u[2];
+    moe_dot_iq3_xxs_gate_up_rows2(
         gw_base, uw_base, row_bytes, sm_iq3_grid, y_row, nb, lane, acc_g, acc_u
     );
     moe_gate_up_swiglu_q8_1_finish(
@@ -2432,53 +2713,6 @@ extern "C" __global__ __launch_bounds__(128) void fwe_glm_head_gemv_iq3_xxs_k1(
 //           `fwe_glm_moe_build_tile_buckets` + `fwe_glm_moe_int8_tile_*`
 // ============================================================================================
 
-template <u32 BLOCK_BYTES>
-struct TileWbStrideU32 {
-    static constexpr u32 VALUE = (((BLOCK_BYTES + 3u) / 4u) | 1u);
-};
-
-template <u32 STRIDE_U32>
-struct alignas(4) TileWbRow {
-    u32 data[STRIDE_U32];
-};
-
-// Cooperatively stages one super-block per row for all 64 CTA rows from global memory into
-// 4-byte-aligned, odd-`u32`-strided shared memory (`sm_wb[64]`) using 32-bit loads.
-template <u32 BLOCK_BYTES, u32 STRIDE_U32>
-__device__ __forceinline__ void tile_stage_weight_blocks_64(
-    const u8* __restrict__ weights,
-    u32 row_cta,
-    u32 out_dim,
-    u32 nb,
-    u32 kbx,
-    u32 warp_id,
-    u32 lane,
-    TileWbRow<STRIDE_U32> (&sm_wb)[64]
-) {
-    static_assert((BLOCK_BYTES & 1u) == 0u, "weight block byte size must be even");
-    constexpr bool ALIGN4 = (BLOCK_BYTES & 3u) == 0u;
-    constexpr u32 N_U32 = BLOCK_BYTES / 4u;
-    constexpr bool HAS_TAIL_U16 = (BLOCK_BYTES & 3u) == 2u;
-    for (u32 r = warp_id; r < 64u; r += 8u) {
-        const u32 r_gl = row_cta + r;
-        if (r_gl < out_dim) {
-            const u8* wb_g = weights + ((u64)r_gl * (u64)nb + (u64)kbx) * (u64)BLOCK_BYTES;
-            for (u32 i = lane; i < N_U32; i += 32u) {
-                if constexpr (ALIGN4) {
-                    sm_wb[r].data[i] = fwe_load_u32_align4(wb_g + 4u * i);
-                } else {
-                    sm_wb[r].data[i] = fwe_load_u32_align2(wb_g + 4u * i);
-                }
-            }
-            if constexpr (HAS_TAIL_U16) {
-                if (lane == 0u) {
-                    sm_wb[r].data[N_U32] = (u32)fwe_load_u16_align2(wb_g + 4u * N_U32);
-                }
-            }
-        }
-    }
-}
-
 struct TileColMapDense {
     u32 col_cta;
     u32 n_cols;
@@ -2642,7 +2876,7 @@ __device__ __forceinline__ void tile_store_32x16(
     }
 }
 
-// ---------- Q8_0 core (`64x64`, `K_STAGE = 4`, static LDS = 20.5 KiB max w/ MoE) ----------
+// ---------- Q8_0 core (`64x64`, `K_STAGE = 4`, static LDS = 20.00 KiB dense / 20.50 KiB MoE) ----------
 
 template <typename ColMap>
 __device__ __forceinline__ void tile_q8_0_core(
@@ -2672,6 +2906,14 @@ __device__ __forceinline__ void tile_q8_0_core(
     const bool row_valid = r_gl < out_dim;
     const u8* w_row_ptr = row_valid ? (weights + (u64)r_gl * (u64)nb * 34ull) : nullptr;
     const bool warp_active_n = (wn * 16u) < col_map.valid_count();
+
+    u32 r_off[8];
+    u32 c_col[8];
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        r_off[l] = fwe_mma_c_row(lane, l);
+        c_col[l] = wn * 16u + fwe_mma_c_col(lane, l);
+    }
 
     float acc[2][8];
     #pragma unroll
@@ -2704,6 +2946,11 @@ __device__ __forceinline__ void tile_q8_0_core(
 
         if (warp_active_n) {
             for (u32 ks = 0u; ks < ks_count; ++ks) {
+                float d8_reg[8];
+                #pragma unroll
+                for (int l = 0; l < 8; ++l) {
+                    d8_reg[l] = sm_dy[ks][c_col[l]];
+                }
                 #pragma unroll
                 for (u32 m_sub = 0u; m_sub < 2u; ++m_sub) {
                     const u32 r_tile = wm * 32u + m_sub * 16u;
@@ -2716,9 +2963,8 @@ __device__ __forceinline__ void tile_q8_0_core(
                         );
                         #pragma unroll
                         for (int l = 0; l < 8; ++l) {
-                            const u32 r = r_tile + fwe_mma_c_row(lane, l);
-                            const u32 c = wn * 16u + fwe_mma_c_col(lane, l);
-                            const float scale = fwe_ieee_mul_f32(sm_dw[ks][r], sm_dy[ks][c]);
+                            const u32 r = r_tile + r_off[l];
+                            const float scale = fwe_ieee_mul_f32(sm_dw[ks][r], d8_reg[l]);
                             acc[m_sub][l] = fwe_fma_f32(scale, (float)dots[l], acc[m_sub][l]);
                         }
                     }
@@ -2731,7 +2977,7 @@ __device__ __forceinline__ void tile_q8_0_core(
     tile_store_32x16(acc, output, row_cta, wm, wn, out_dim, col_map, lane);
 }
 
-// ---------- Q4_K / Q5_K core (`64x64`, `K_STAGE = 4`, Q4_K <= 30.75 KiB, Q5_K <= 32.75 KiB) ----------
+// ---------- Q4_K / Q5_K core (`64x64`, `K_STAGE = 4`, static LDS = 21.00 KiB dense / 21.50 KiB MoE) ----------
 
 template <u32 BLOCK_BYTES, u32 QS_OFF, bool HAS_HIGH, typename ColMap>
 __device__ __forceinline__ void tile_q45_k_core(
@@ -2742,8 +2988,6 @@ __device__ __forceinline__ void tile_q45_k_core(
     u32 out_dim,
     ColMap col_map
 ) {
-    constexpr u32 WB_STRIDE_U32 = TileWbStrideU32<BLOCK_BYTES>::VALUE;
-    __shared__ TileWbRow<WB_STRIDE_U32> sm_wb[64];
     alignas(16) __shared__ int sm_w[64][36];
     alignas(16) __shared__ int sm_y[64][36];
     __shared__ float sm_d[64];
@@ -2766,6 +3010,14 @@ __device__ __forceinline__ void tile_q45_k_core(
     const u32 r_gl = row_cta + r_loc;
     const bool warp_active_n = (wn * 16u) < col_map.valid_count();
 
+    u32 r_off[8];
+    u32 c_col[8];
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        r_off[l] = fwe_mma_c_row(lane, l);
+        c_col[l] = wn * 16u + fwe_mma_c_col(lane, l);
+    }
+
     float acc[2][8];
     #pragma unroll
     for (u32 m = 0u; m < 2u; ++m) {
@@ -2774,17 +3026,30 @@ __device__ __forceinline__ void tile_q45_k_core(
     }
 
     for (u32 kbx = 0u; kbx < nb; ++kbx) {
-        tile_stage_weight_blocks_64<BLOCK_BYTES, WB_STRIDE_U32>(
-            weights, row_cta, out_dim, nb, kbx, warp_id, lane, sm_wb
-        );
-        __syncthreads(); // Barrier 1
+        const u8* wb = (r_gl < out_dim)
+            ? (weights + ((u64)r_gl * (u64)nb + (u64)kbx) * (u64)BLOCK_BYTES)
+            : nullptr;
 
-        const u8* wb = (r_gl < out_dim) ? (const u8*)sm_wb[r_loc].data : nullptr;
+        u8 sc_all[8] = {};
+        u8 m_all[8] = {};
         if (q_lane == 0u) {
             if (wb != nullptr) {
-                const u32 dm_bits = moe_smem_u32_le_aligned4(wb);
+                const u32 dm_bits = fwe_load_u32_align4(wb);
                 sm_d[r_loc] = fwe_f16_to_f32((u16)(dm_bits & 0xffffu));
                 sm_dmin[r_loc] = fwe_f16_to_f32((u16)(dm_bits >> 16));
+                const u32 w0 = fwe_load_u32_align4(wb + 4u);
+                const u32 w1 = fwe_load_u32_align4(wb + 8u);
+                const u32 w2 = fwe_load_u32_align4(wb + 12u);
+                #pragma unroll
+                for (u32 g = 0u; g < 4u; ++g) {
+                    int sc_pair[2];
+                    int m_pair[2];
+                    moe_unpack_q45_k_scale_pair_words(g, w0, w1, w2, sc_pair, m_pair);
+                    sc_all[2u * g + 0u] = (u8)sc_pair[0];
+                    sc_all[2u * g + 1u] = (u8)sc_pair[1];
+                    m_all[2u * g + 0u]  = (u8)m_pair[0];
+                    m_all[2u * g + 1u]  = (u8)m_pair[1];
+                }
             } else {
                 sm_d[r_loc] = 0.0f;
                 sm_dmin[r_loc] = 0.0f;
@@ -2799,35 +3064,38 @@ __device__ __forceinline__ void tile_q45_k_core(
         }
 
         const u32 qh0_word = (HAS_HIGH && wb != nullptr)
-            ? moe_smem_u32_le_aligned4(wb + 16u + 8u * q_lane)
+            ? fwe_load_u32_align4(wb + 16u + 8u * q_lane)
             : 0u;
         const u32 qh1_word = (HAS_HIGH && wb != nullptr)
-            ? moe_smem_u32_le_aligned4(wb + 16u + 8u * q_lane + 4u)
+            ? fwe_load_u32_align4(wb + 16u + 8u * q_lane + 4u)
             : 0u;
 
         #pragma unroll
         for (u32 half = 0u; half < 2u; ++half) {
             if (wb != nullptr) {
                 #pragma unroll
-                for (u32 ks = 0u; ks < 4u; ++ks) {
-                    const u32 s = half * 4u + ks;
-                    const u32 q_group = s / 2u;
-                    const u32 shift = 4u * (s % 2u);
+                for (u32 qg_loc = 0u; qg_loc < 2u; ++qg_loc) {
+                    const u32 q_group = half * 2u + qg_loc;
                     const u8* qs_group = wb + QS_OFF + 32u * q_group;
-                    u32 w0 = (moe_smem_u32_le_aligned4(qs_group + 8u * q_lane) >> shift) & 0x0f0f0f0fu;
-                    u32 w1 = (moe_smem_u32_le_aligned4(qs_group + 8u * q_lane + 4u) >> shift) & 0x0f0f0f0fu;
-                    if constexpr (HAS_HIGH) {
-                        w0 |= ((qh0_word >> s) & 0x01010101u) << 4;
-                        w1 |= ((qh1_word >> s) & 0x01010101u) << 4;
-                    }
-                    sm_w[r_loc][ks * 8u + 2u * q_lane + 0u] = (int)w0;
-                    sm_w[r_loc][ks * 8u + 2u * q_lane + 1u] = (int)w1;
-                    if (q_lane == 0u) {
-                        u8 sc;
-                        u8 m;
-                        fwe_get_scale_min_k4((int)s, wb + 4, &sc, &m);
-                        sm_sc[ks][r_loc] = sc;
-                        sm_m[ks][r_loc] = m;
+                    const u32 qs0 = fwe_load_u32_align4(qs_group + 8u * q_lane);
+                    const u32 qs1 = fwe_load_u32_align4(qs_group + 8u * q_lane + 4u);
+                    #pragma unroll
+                    for (u32 p = 0u; p < 2u; ++p) {
+                        const u32 ks = 2u * qg_loc + p;
+                        const u32 s = half * 4u + ks;
+                        const u32 shift = 4u * p;
+                        u32 w0 = (qs0 >> shift) & 0x0f0f0f0fu;
+                        u32 w1 = (qs1 >> shift) & 0x0f0f0f0fu;
+                        if constexpr (HAS_HIGH) {
+                            w0 |= ((qh0_word >> s) & 0x01010101u) << 4;
+                            w1 |= ((qh1_word >> s) & 0x01010101u) << 4;
+                        }
+                        sm_w[r_loc][ks * 8u + 2u * q_lane + 0u] = (int)w0;
+                        sm_w[r_loc][ks * 8u + 2u * q_lane + 1u] = (int)w1;
+                        if (q_lane == 0u) {
+                            sm_sc[ks][r_loc] = sc_all[s];
+                            sm_m[ks][r_loc] = m_all[s];
+                        }
                     }
                 }
             } else {
@@ -2845,11 +3113,18 @@ __device__ __forceinline__ void tile_q45_k_core(
                 y_q8_1, y_row_bytes, col_map, 8u * kbx + half * 4u, 4u, tid_lin,
                 sm_y, sm_dy, nullptr, nullptr, sm_sumy32
             );
-            __syncthreads(); // Barrier 2 (half=0) / Barrier 4 (half=1)
+            __syncthreads();
 
             if (warp_active_n) {
                 #pragma unroll
                 for (u32 ks = 0u; ks < 4u; ++ks) {
+                    float d8_reg[8];
+                    int sumy_reg[8];
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        d8_reg[l] = sm_dy[ks][c_col[l]];
+                        sumy_reg[l] = sm_sumy32[ks][c_col[l]];
+                    }
                     #pragma unroll
                     for (u32 m_sub = 0u; m_sub < 2u; ++m_sub) {
                         const u32 r_tile = wm * 32u + m_sub * 16u;
@@ -2862,21 +3137,19 @@ __device__ __forceinline__ void tile_q45_k_core(
                             );
                             #pragma unroll
                             for (int l = 0; l < 8; ++l) {
-                                const u32 r = r_tile + fwe_mma_c_row(lane, l);
-                                const u32 c = wn * 16u + fwe_mma_c_col(lane, l);
-                                const float d8 = sm_dy[ks][c];
+                                const u32 r = r_tile + r_off[l];
                                 sumf_d[m_sub][l] = fwe_fma_f32(
-                                    d8, (float)(dots[l] * (int)sm_sc[ks][r]), sumf_d[m_sub][l]
+                                    d8_reg[l], (float)(dots[l] * (int)sm_sc[ks][r]), sumf_d[m_sub][l]
                                 );
                                 sumf_m[m_sub][l] = fwe_fma_f32(
-                                    d8, (float)(sm_sumy32[ks][c] * (int)sm_m[ks][r]), sumf_m[m_sub][l]
+                                    d8_reg[l], (float)(sumy_reg[l] * (int)sm_m[ks][r]), sumf_m[m_sub][l]
                                 );
                             }
                         }
                     }
                 }
             }
-            if (half == 0u) __syncthreads(); // Barrier 3
+            if (half == 0u) __syncthreads();
         }
 
         if (warp_active_n) {
@@ -2886,7 +3159,7 @@ __device__ __forceinline__ void tile_q45_k_core(
                 if (row_cta + r_tile < out_dim) {
                     #pragma unroll
                     for (int l = 0; l < 8; ++l) {
-                        const u32 r = r_tile + fwe_mma_c_row(lane, l);
+                        const u32 r = r_tile + r_off[l];
                         const float term_min = fwe_ieee_mul_f32(sm_dmin[r], sumf_m[m_sub][l]);
                         const float block_val = fwe_fma_f32(sm_d[r], sumf_d[m_sub][l], -term_min);
                         acc[m_sub][l] = fwe_ieee_add_f32(acc[m_sub][l], block_val);
@@ -2894,6 +3167,7 @@ __device__ __forceinline__ void tile_q45_k_core(
                 }
             }
         }
+        if (kbx + 1u < nb) __syncthreads();
     }
 
     tile_store_32x16(acc, output, row_cta, wm, wn, out_dim, col_map, lane);
@@ -2923,7 +3197,7 @@ __device__ __forceinline__ void tile_q5_k_core(
     tile_q45_k_core<176u, 48u, true>(weights, y_q8_1, output, in_dim, out_dim, col_map);
 }
 
-// ---------- Q2_K core (`64x64`, `K_STAGE = 4`, static LDS = 27.75 KiB max w/ MoE) ----------
+// ---------- Q2_K core (`64x64`, `K_STAGE = 4`, static LDS = 22.00 KiB dense / 22.50 KiB MoE) ----------
 
 template <typename ColMap>
 __device__ __forceinline__ void tile_q2_k_core(
@@ -2934,8 +3208,6 @@ __device__ __forceinline__ void tile_q2_k_core(
     u32 out_dim,
     ColMap col_map
 ) {
-    constexpr u32 WB_STRIDE_U32 = TileWbStrideU32<84u>::VALUE;
-    __shared__ TileWbRow<WB_STRIDE_U32> sm_wb[64];
     alignas(16) __shared__ int sm_w[64][36];
     alignas(16) __shared__ int sm_y[64][36];
     __shared__ float sm_d[64];
@@ -2960,6 +3232,14 @@ __device__ __forceinline__ void tile_q2_k_core(
     const u32 r_gl = row_cta + r_loc;
     const bool warp_active_n = (wn * 16u) < col_map.valid_count();
 
+    u32 r_off[8];
+    u32 c_col[8];
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        r_off[l] = fwe_mma_c_row(lane, l);
+        c_col[l] = wn * 16u + fwe_mma_c_col(lane, l);
+    }
+
     float acc[2][8];
     #pragma unroll
     for (u32 m = 0u; m < 2u; ++m) {
@@ -2968,15 +3248,12 @@ __device__ __forceinline__ void tile_q2_k_core(
     }
 
     for (u32 kbx = 0u; kbx < nb; ++kbx) {
-        tile_stage_weight_blocks_64<84u, WB_STRIDE_U32>(
-            weights, row_cta, out_dim, nb, kbx, warp_id, lane, sm_wb
-        );
-        __syncthreads(); // Barrier 1
-
-        const u8* wb = (r_gl < out_dim) ? (const u8*)sm_wb[r_loc].data : nullptr;
+        const u8* wb = (r_gl < out_dim)
+            ? (weights + ((u64)r_gl * (u64)nb + (u64)kbx) * 84ull)
+            : nullptr;
         if (q_lane == 0u) {
             if (wb != nullptr) {
-                const u32 dm_bits = moe_smem_u32_le_aligned4(wb + 80u);
+                const u32 dm_bits = fwe_load_u32_align4(wb + 80u);
                 sm_d[r_loc] = fwe_f16_to_f32((u16)(dm_bits & 0xffffu));
                 sm_dmin[r_loc] = fwe_f16_to_f32((u16)(dm_bits >> 16));
             } else {
@@ -2996,21 +3273,24 @@ __device__ __forceinline__ void tile_q2_k_core(
         for (u32 half = 0u; half < 2u; ++half) {
             if (wb != nullptr) {
                 const u8* qs_half = wb + 16u + 32u * half;
-                const u32 qs_lo = moe_smem_u32_le_aligned4(qs_half + 8u * q_lane);
-                const u32 qs_hi = moe_smem_u32_le_aligned4(qs_half + 8u * q_lane + 4u);
+                const u32 qs_lo = fwe_load_u32_align4(qs_half + 8u * q_lane);
+                const u32 qs_hi = fwe_load_u32_align4(qs_half + 8u * q_lane + 4u);
+                const u32 sc_w0 = fwe_load_u32_align4(wb + 8u * half);
+                const u32 sc_w1 = fwe_load_u32_align4(wb + 8u * half + 4u);
                 #pragma unroll
                 for (u32 ks = 0u; ks < 4u; ++ks) {
-                    const u32 s = half * 4u + ks;
                     const u32 shift = 2u * ks;
-                    const u8 sc_byte = wb[2u * s + sub16];
+                    const u32 sc_w = (ks < 2u) ? sc_w0 : sc_w1;
+                    const u32 base_sh = 16u * (ks & 1u);
+                    const u8 sc_byte = (u8)((sc_w >> (base_sh + 8u * sub16)) & 0xffu);
                     const u32 sc = (u32)(sc_byte & 0x0fu);
                     const u32 q_lo = (qs_lo >> shift) & 0x03030303u;
                     const u32 q_hi = (qs_hi >> shift) & 0x03030303u;
                     sm_w[r_loc][ks * 8u + 2u * q_lane + 0u] = (int)(q_lo * sc);
                     sm_w[r_loc][ks * 8u + 2u * q_lane + 1u] = (int)(q_hi * sc);
                     if (q_lane == 0u) {
-                        sm_m0[ks][r_loc] = (u8)(wb[2u * s] >> 4);
-                        sm_m1[ks][r_loc] = (u8)(wb[2u * s + 1u] >> 4);
+                        sm_m0[ks][r_loc] = (u8)(((sc_w >> base_sh) & 0xffu) >> 4);
+                        sm_m1[ks][r_loc] = (u8)(((sc_w >> (base_sh + 8u)) & 0xffu) >> 4);
                     }
                 }
             } else {
@@ -3028,11 +3308,20 @@ __device__ __forceinline__ void tile_q2_k_core(
                 y_q8_1, y_row_bytes, col_map, 8u * kbx + half * 4u, 4u, tid_lin,
                 sm_y, sm_dy, sm_sumy0, sm_sumy1, nullptr
             );
-            __syncthreads(); // Barrier 2 / Barrier 4
+            __syncthreads();
 
             if (warp_active_n) {
                 #pragma unroll
                 for (u32 ks = 0u; ks < 4u; ++ks) {
+                    float d8_reg[8];
+                    int sumy0_reg[8];
+                    int sumy1_reg[8];
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        d8_reg[l] = sm_dy[ks][c_col[l]];
+                        sumy0_reg[l] = sm_sumy0[ks][c_col[l]];
+                        sumy1_reg[l] = sm_sumy1[ks][c_col[l]];
+                    }
                     #pragma unroll
                     for (u32 m_sub = 0u; m_sub < 2u; ++m_sub) {
                         const u32 r_tile = wm * 32u + m_sub * 16u;
@@ -3045,19 +3334,21 @@ __device__ __forceinline__ void tile_q2_k_core(
                             );
                             #pragma unroll
                             for (int l = 0; l < 8; ++l) {
-                                const u32 r = r_tile + fwe_mma_c_row(lane, l);
-                                const u32 c = wn * 16u + fwe_mma_c_col(lane, l);
-                                const float d8 = sm_dy[ks][c];
-                                const int sum_m = (int)sm_m0[ks][r] * sm_sumy0[ks][c]
-                                                + (int)sm_m1[ks][r] * sm_sumy1[ks][c];
-                                sumf_d[m_sub][l] = fwe_fma_f32(d8, (float)dots[l], sumf_d[m_sub][l]);
-                                sumf_m[m_sub][l] = fwe_fma_f32(d8, (float)sum_m, sumf_m[m_sub][l]);
+                                const u32 r = r_tile + r_off[l];
+                                const int sum_m = (int)sm_m0[ks][r] * sumy0_reg[l]
+                                                + (int)sm_m1[ks][r] * sumy1_reg[l];
+                                sumf_d[m_sub][l] = fwe_fma_f32(
+                                    d8_reg[l], (float)dots[l], sumf_d[m_sub][l]
+                                );
+                                sumf_m[m_sub][l] = fwe_fma_f32(
+                                    d8_reg[l], (float)sum_m, sumf_m[m_sub][l]
+                                );
                             }
                         }
                     }
                 }
             }
-            if (half == 0u) __syncthreads(); // Barrier 3
+            if (half == 0u) __syncthreads();
         }
 
         if (warp_active_n) {
@@ -3067,7 +3358,7 @@ __device__ __forceinline__ void tile_q2_k_core(
                 if (row_cta + r_tile < out_dim) {
                     #pragma unroll
                     for (int l = 0; l < 8; ++l) {
-                        const u32 r = r_tile + fwe_mma_c_row(lane, l);
+                        const u32 r = r_tile + r_off[l];
                         const float term_min = fwe_ieee_mul_f32(sm_dmin[r], sumf_m[m_sub][l]);
                         const float block_val = fwe_fma_f32(sm_d[r], sumf_d[m_sub][l], -term_min);
                         acc[m_sub][l] = fwe_ieee_add_f32(acc[m_sub][l], block_val);
@@ -3075,12 +3366,13 @@ __device__ __forceinline__ void tile_q2_k_core(
                 }
             }
         }
+        if (kbx + 1u < nb) __syncthreads();
     }
 
     tile_store_32x16(acc, output, row_cta, wm, wn, out_dim, col_map, lane);
 }
 
-// ---------- Q3_K core (`64x64`, `K_STAGE = 4`, static LDS = 28.00 KiB max w/ MoE) ----------
+// ---------- Q3_K core (`64x64`, `K_STAGE = 4`, static LDS = 20.25 KiB dense / 20.75 KiB MoE) ----------
 
 template <typename ColMap>
 __device__ __forceinline__ void tile_q3_k_core(
@@ -3091,8 +3383,6 @@ __device__ __forceinline__ void tile_q3_k_core(
     u32 out_dim,
     ColMap col_map
 ) {
-    constexpr u32 WB_STRIDE_U32 = TileWbStrideU32<110u>::VALUE;
-    __shared__ TileWbRow<WB_STRIDE_U32> sm_wb[64];
     alignas(16) __shared__ int sm_w[64][36];
     alignas(16) __shared__ int sm_y[64][36];
     __shared__ float sm_d[64];
@@ -3112,6 +3402,14 @@ __device__ __forceinline__ void tile_q3_k_core(
     const u32 r_gl = row_cta + r_loc;
     const bool warp_active_n = (wn * 16u) < col_map.valid_count();
 
+    u32 r_off[8];
+    u32 c_col[8];
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        r_off[l] = fwe_mma_c_row(lane, l);
+        c_col[l] = wn * 16u + fwe_mma_c_col(lane, l);
+    }
+
     float acc[2][8];
     #pragma unroll
     for (u32 m = 0u; m < 2u; ++m) {
@@ -3120,16 +3418,13 @@ __device__ __forceinline__ void tile_q3_k_core(
     }
 
     for (u32 kbx = 0u; kbx < nb; ++kbx) {
-        tile_stage_weight_blocks_64<110u, WB_STRIDE_U32>(
-            weights, row_cta, out_dim, nb, kbx, warp_id, lane, sm_wb
-        );
-        __syncthreads(); // Barrier 1
-
-        const u8* wb = (r_gl < out_dim) ? (const u8*)sm_wb[r_loc].data : nullptr;
+        const u8* wb = (r_gl < out_dim)
+            ? (weights + ((u64)r_gl * (u64)nb + (u64)kbx) * 110ull)
+            : nullptr;
         if (q_lane == 0u) {
             if (wb != nullptr) {
-                sm_d[r_loc] = moe_smem_f16_le(wb + 108);
-                moe_unpack_q3_k_scales_smem(wb + 96, sm_scales[r_loc]);
+                sm_d[r_loc] = moe_f16_le(wb + 108);
+                moe_unpack_q3_k_scales(wb + 96, sm_scales[r_loc]);
             } else {
                 sm_d[r_loc] = 0.0f;
                 #pragma unroll
@@ -3143,15 +3438,16 @@ __device__ __forceinline__ void tile_q3_k_core(
             for (int l = 0; l < 8; ++l) sumf[m][l] = 0.0f;
         }
 
-        const u32 hm0 = (wb != nullptr) ? moe_smem_u32_le_aligned4(wb + 8u * q_lane) : 0u;
-        const u32 hm1 = (wb != nullptr) ? moe_smem_u32_le_aligned4(wb + 8u * q_lane + 4u) : 0u;
+        const u64 hm64 = (wb != nullptr) ? fwe_load_u64_align2(wb + 8u * q_lane) : 0ull;
+        const u32 hm0 = (u32)(hm64 & 0xffffffffull);
+        const u32 hm1 = (u32)(hm64 >> 32u);
 
         #pragma unroll
         for (u32 half = 0u; half < 2u; ++half) {
             if (wb != nullptr) {
-                const u8* qs = wb + 32u + 32u * half + 8u * q_lane;
-                const u32 qs0 = moe_smem_u32_le_aligned4(qs);
-                const u32 qs1 = moe_smem_u32_le_aligned4(qs + 4u);
+                const u64 qs64 = fwe_load_u64_align2(wb + 32u + 32u * half + 8u * q_lane);
+                const u32 qs0 = (u32)(qs64 & 0xffffffffull);
+                const u32 qs1 = (u32)(qs64 >> 32u);
                 #pragma unroll
                 for (u32 ks = 0u; ks < 4u; ++ks) {
                     const u32 s = half * 4u + ks;
@@ -3174,12 +3470,17 @@ __device__ __forceinline__ void tile_q3_k_core(
                 y_q8_1, y_row_bytes, col_map, 8u * kbx + half * 4u, 4u, tid_lin,
                 sm_y, sm_dy, nullptr, nullptr, nullptr
             );
-            __syncthreads(); // Barrier 2 / Barrier 4
+            __syncthreads();
 
             if (warp_active_n) {
                 #pragma unroll
                 for (u32 ks = 0u; ks < 4u; ++ks) {
                     const u32 s = half * 4u + ks;
+                    float d8_reg[8];
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        d8_reg[l] = sm_dy[ks][c_col[l]];
+                    }
                     #pragma unroll
                     for (u32 m_sub = 0u; m_sub < 2u; ++m_sub) {
                         const u32 r_tile = wm * 32u + m_sub * 16u;
@@ -3198,20 +3499,19 @@ __device__ __forceinline__ void tile_q3_k_core(
                             );
                             #pragma unroll
                             for (int l = 0; l < 8; ++l) {
-                                const u32 r = r_tile + fwe_mma_c_row(lane, l);
-                                const u32 c = wn * 16u + fwe_mma_c_col(lane, l);
+                                const u32 r = r_tile + r_off[l];
                                 const int sc0 = (int)sm_scales[r][2u * s + 0u] - 32;
                                 const int sc1 = (int)sm_scales[r][2u * s + 1u] - 32;
                                 const int isum = dots_lo[l] * sc0 + dots_hi[l] * sc1;
                                 sumf[m_sub][l] = fwe_fma_f32(
-                                    sm_dy[ks][c], (float)isum, sumf[m_sub][l]
+                                    d8_reg[l], (float)isum, sumf[m_sub][l]
                                 );
                             }
                         }
                     }
                 }
             }
-            if (half == 0u) __syncthreads(); // Barrier 3
+            if (half == 0u) __syncthreads();
         }
 
         if (warp_active_n) {
@@ -3221,18 +3521,19 @@ __device__ __forceinline__ void tile_q3_k_core(
                 if (row_cta + r_tile < out_dim) {
                     #pragma unroll
                     for (int l = 0; l < 8; ++l) {
-                        const u32 r = r_tile + fwe_mma_c_row(lane, l);
+                        const u32 r = r_tile + r_off[l];
                         acc[m_sub][l] = fwe_fma_f32(sm_d[r], sumf[m_sub][l], acc[m_sub][l]);
                     }
                 }
             }
         }
+        if (kbx + 1u < nb) __syncthreads();
     }
 
     tile_store_32x16(acc, output, row_cta, wm, wn, out_dim, col_map, lane);
 }
 
-// ---------- Q6_K core (`64x64`, `K_STAGE = 4`, static LDS = 33.50 KiB max w/ MoE) ----------
+// ---------- Q6_K core (`64x64`, `K_STAGE = 4`, static LDS = 19.75 KiB dense / 20.25 KiB MoE) ----------
 
 template <typename ColMap>
 __device__ __forceinline__ void tile_q6_k_core(
@@ -3243,8 +3544,6 @@ __device__ __forceinline__ void tile_q6_k_core(
     u32 out_dim,
     ColMap col_map
 ) {
-    constexpr u32 WB_STRIDE_U32 = TileWbStrideU32<210u>::VALUE;
-    __shared__ TileWbRow<WB_STRIDE_U32> sm_wb[64];
     alignas(16) __shared__ int sm_w[64][36];
     alignas(16) __shared__ int sm_y[64][36];
     __shared__ float sm_d[64];
@@ -3265,6 +3564,14 @@ __device__ __forceinline__ void tile_q6_k_core(
     const u32 r_gl = row_cta + r_loc;
     const bool warp_active_n = (wn * 16u) < col_map.valid_count();
 
+    u32 r_off[8];
+    u32 c_col[8];
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        r_off[l] = fwe_mma_c_row(lane, l);
+        c_col[l] = wn * 16u + fwe_mma_c_col(lane, l);
+    }
+
     float acc[2][8];
     #pragma unroll
     for (u32 m = 0u; m < 2u; ++m) {
@@ -3273,14 +3580,11 @@ __device__ __forceinline__ void tile_q6_k_core(
     }
 
     for (u32 kbx = 0u; kbx < nb; ++kbx) {
-        tile_stage_weight_blocks_64<210u, WB_STRIDE_U32>(
-            weights, row_cta, out_dim, nb, kbx, warp_id, lane, sm_wb
-        );
-        __syncthreads(); // Barrier 1
-
-        const u8* wb = (r_gl < out_dim) ? (const u8*)sm_wb[r_loc].data : nullptr;
+        const u8* wb = (r_gl < out_dim)
+            ? (weights + ((u64)r_gl * (u64)nb + (u64)kbx) * 210ull)
+            : nullptr;
         if (q_lane == 0u) {
-            sm_d[r_loc] = (wb != nullptr) ? moe_smem_f16_le(wb + 208) : 0.0f;
+            sm_d[r_loc] = (wb != nullptr) ? moe_f16_le(wb + 208) : 0.0f;
         }
         float sumf[2][8];
         #pragma unroll
@@ -3292,18 +3596,18 @@ __device__ __forceinline__ void tile_q6_k_core(
         #pragma unroll
         for (u32 half = 0u; half < 2u; ++half) {
             if (wb != nullptr) {
-                const u8* ql_p0 = wb + 64u * half + 8u * q_lane;
-                const u8* ql_p1 = wb + 64u * half + 32u + 8u * q_lane;
-                const u8* qh = wb + 128u + 32u * half + 8u * q_lane;
-                const u32 ql0_p0 = moe_smem_u32_le_aligned4(ql_p0);
-                const u32 ql1_p0 = moe_smem_u32_le_aligned4(ql_p0 + 4u);
-                const u32 ql0_p1 = moe_smem_u32_le_aligned4(ql_p1);
-                const u32 ql1_p1 = moe_smem_u32_le_aligned4(ql_p1 + 4u);
-                const u32 qh0 = moe_smem_u32_le_aligned4(qh);
-                const u32 qh1 = moe_smem_u32_le_aligned4(qh + 4u);
+                const u64 ql64_p0 = fwe_load_u64_align2(wb + 64u * half + 8u * q_lane);
+                const u64 ql64_p1 = fwe_load_u64_align2(wb + 64u * half + 32u + 8u * q_lane);
+                const u64 qh64 = fwe_load_u64_align2(wb + 128u + 32u * half + 8u * q_lane);
+                const u32 ql0_p0 = (u32)(ql64_p0 & 0xffffffffull);
+                const u32 ql1_p0 = (u32)(ql64_p0 >> 32u);
+                const u32 ql0_p1 = (u32)(ql64_p1 & 0xffffffffull);
+                const u32 ql1_p1 = (u32)(ql64_p1 >> 32u);
+                const u32 qh0 = (u32)(qh64 & 0xffffffffull);
+                const u32 qh1 = (u32)(qh64 >> 32u);
+                const u64 sc64 = (q_lane == 0u) ? fwe_load_u64_align2(wb + 192u + 8u * half) : 0ull;
                 #pragma unroll
                 for (u32 ks = 0u; ks < 4u; ++ks) {
-                    const u32 s = half * 4u + ks;
                     const u32 i = ks / 2u;
                     const u32 q_pair = ks % 2u;
                     const u32 ql_shift = 4u * i;
@@ -3321,8 +3625,8 @@ __device__ __forceinline__ void tile_q6_k_core(
                     sm_w[r_loc][ks * 8u + 2u * q_lane + 1u] =
                         (int)((u1 & 0x1f1f1f1fu) | neg1 | (neg1 << 1) | (neg1 << 2));
                     if (q_lane == 0u) {
-                        sm_sc0[ks][r_loc] = (i8)wb[192u + 2u * s + 0u];
-                        sm_sc1[ks][r_loc] = (i8)wb[192u + 2u * s + 1u];
+                        sm_sc0[ks][r_loc] = (i8)(u8)((sc64 >> (16u * ks)) & 0xffull);
+                        sm_sc1[ks][r_loc] = (i8)(u8)((sc64 >> (16u * ks + 8u)) & 0xffull);
                     }
                 }
             } else {
@@ -3340,11 +3644,16 @@ __device__ __forceinline__ void tile_q6_k_core(
                 y_q8_1, y_row_bytes, col_map, 8u * kbx + half * 4u, 4u, tid_lin,
                 sm_y, sm_dy, nullptr, nullptr, nullptr
             );
-            __syncthreads(); // Barrier 2 / Barrier 4
+            __syncthreads();
 
             if (warp_active_n) {
                 #pragma unroll
                 for (u32 ks = 0u; ks < 4u; ++ks) {
+                    float d8_reg[8];
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        d8_reg[l] = sm_dy[ks][c_col[l]];
+                    }
                     #pragma unroll
                     for (u32 m_sub = 0u; m_sub < 2u; ++m_sub) {
                         const u32 r_tile = wm * 32u + m_sub * 16u;
@@ -3363,19 +3672,18 @@ __device__ __forceinline__ void tile_q6_k_core(
                             );
                             #pragma unroll
                             for (int l = 0; l < 8; ++l) {
-                                const u32 r = r_tile + fwe_mma_c_row(lane, l);
-                                const u32 c = wn * 16u + fwe_mma_c_col(lane, l);
+                                const u32 r = r_tile + r_off[l];
                                 const int isum = dots_lo[l] * (int)sm_sc0[ks][r]
                                                + dots_hi[l] * (int)sm_sc1[ks][r];
                                 sumf[m_sub][l] = fwe_fma_f32(
-                                    sm_dy[ks][c], (float)isum, sumf[m_sub][l]
+                                    d8_reg[l], (float)isum, sumf[m_sub][l]
                                 );
                             }
                         }
                     }
                 }
             }
-            if (half == 0u) __syncthreads(); // Barrier 3
+            if (half == 0u) __syncthreads();
         }
 
         if (warp_active_n) {
@@ -3385,18 +3693,19 @@ __device__ __forceinline__ void tile_q6_k_core(
                 if (row_cta + r_tile < out_dim) {
                     #pragma unroll
                     for (int l = 0; l < 8; ++l) {
-                        const u32 r = r_tile + fwe_mma_c_row(lane, l);
+                        const u32 r = r_tile + r_off[l];
                         acc[m_sub][l] = fwe_fma_f32(sm_d[r], sumf[m_sub][l], acc[m_sub][l]);
                     }
                 }
             }
         }
+        if (kbx + 1u < nb) __syncthreads();
     }
 
     tile_store_32x16(acc, output, row_cta, wm, wn, out_dim, col_map, lane);
 }
 
-// ---------- IQ2_XS core (`64x64`, `K_STAGE = 4`, static LDS = 29.00 KiB max w/ MoE) ----------
+// ---------- IQ2_XS core (`64x64`, `K_STAGE = 4`, static LDS = 23.75 KiB dense / 24.25 KiB MoE) ----------
 
 template <typename ColMap>
 __device__ __forceinline__ void tile_iq2_xs_core(
@@ -3408,8 +3717,6 @@ __device__ __forceinline__ void tile_iq2_xs_core(
     u32 out_dim,
     ColMap col_map
 ) {
-    constexpr u32 WB_STRIDE_U32 = TileWbStrideU32<74u>::VALUE;
-    __shared__ TileWbRow<WB_STRIDE_U32> sm_wb[64];
     alignas(16) __shared__ int sm_w[64][36];
     alignas(16) __shared__ int sm_y[64][36];
     __shared__ u64 sm_iq2_grid[512];
@@ -3431,9 +3738,18 @@ __device__ __forceinline__ void tile_iq2_xs_core(
     const u32 r_gl = row_cta + r_loc;
     const bool warp_active_n = (wn * 16u) < col_map.valid_count();
 
-    // Stage 4 KiB IQ2 grid once per CTA; synchronized by kbx=0 Barrier 1.
+    u32 r_off[8];
+    u32 c_col[8];
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        r_off[l] = fwe_mma_c_row(lane, l);
+        c_col[l] = wn * 16u + fwe_mma_c_col(lane, l);
+    }
+
+    // Stage 4 KiB IQ2 grid once per CTA before entering the super-block loop.
     sm_iq2_grid[tid_lin] = fwe_ldg(iq2_grid + tid_lin);
     sm_iq2_grid[tid_lin + 256u] = fwe_ldg(iq2_grid + tid_lin + 256u);
+    __syncthreads();
 
     float acc[2][8];
     #pragma unroll
@@ -3443,23 +3759,22 @@ __device__ __forceinline__ void tile_iq2_xs_core(
     }
 
     for (u32 kbx = 0u; kbx < nb; ++kbx) {
-        tile_stage_weight_blocks_64<74u, WB_STRIDE_U32>(
-            weights, row_cta, out_dim, nb, kbx, warp_id, lane, sm_wb
-        );
-        __syncthreads(); // Barrier 1 (also synchronizes sm_iq2_grid on kbx == 0)
-
-        const u8* wb = (r_gl < out_dim) ? (const u8*)sm_wb[r_loc].data : nullptr;
+        const u8* wb = (r_gl < out_dim)
+            ? (weights + ((u64)r_gl * (u64)nb + (u64)kbx) * 74ull)
+            : nullptr;
         if (q_lane == 0u) {
-            sm_d[r_loc] = (wb != nullptr) ? moe_smem_f16_le(wb) : 0.0f;
+            sm_d[r_loc] = (wb != nullptr) ? moe_f16_le(wb) : 0.0f;
         }
 
+        float d_reg[2][8] = {};
         #pragma unroll
         for (u32 half = 0u; half < 2u; ++half) {
             if (wb != nullptr) {
+                const u32 sc4 = (q_lane == 0u) ? fwe_load_u32_align2(wb + 66u + 4u * half) : 0u;
                 #pragma unroll
                 for (u32 ks = 0u; ks < 4u; ++ks) {
                     const u32 s = half * 4u + ks;
-                    const u16 code = moe_smem_u16_le(wb + 2u + 8u * s + 2u * q_lane);
+                    const u16 code = fwe_load_u16_align2(wb + 2u + 8u * s + 2u * q_lane);
                     const u64 grid = sm_iq2_grid[code & 511u];
                     const u8 signs = fwe_iq_signs_parity((u8)(code >> 9));
                     sm_w[r_loc][ks * 8u + 2u * q_lane + 0u] =
@@ -3467,7 +3782,7 @@ __device__ __forceinline__ void tile_iq2_xs_core(
                     sm_w[r_loc][ks * 8u + 2u * q_lane + 1u] =
                         fwe_apply_signs4((u32)(grid >> 32), (u8)(signs >> 4));
                     if (q_lane == 0u) {
-                        const u8 sc_byte = wb[66u + s];
+                        const u8 sc_byte = (u8)((sc4 >> (8u * ks)) & 0xffu);
                         sm_ls0[ks][r_loc] = (u8)(2u * (u32)(sc_byte & 0x0fu) + 1u);
                         sm_ls1[ks][r_loc] = (u8)(2u * (u32)(sc_byte >> 4) + 1u);
                     }
@@ -3487,11 +3802,26 @@ __device__ __forceinline__ void tile_iq2_xs_core(
                 y_q8_1, y_row_bytes, col_map, 8u * kbx + half * 4u, 4u, tid_lin,
                 sm_y, sm_dy, nullptr, nullptr, nullptr
             );
-            __syncthreads(); // Barrier 2 / Barrier 4
+            __syncthreads();
 
             if (warp_active_n) {
+                if (half == 0u) {
+                    #pragma unroll
+                    for (u32 m_sub = 0u; m_sub < 2u; ++m_sub) {
+                        const u32 r_tile = wm * 32u + m_sub * 16u;
+                        #pragma unroll
+                        for (int l = 0; l < 8; ++l) {
+                            d_reg[m_sub][l] = sm_d[r_tile + r_off[l]];
+                        }
+                    }
+                }
                 #pragma unroll
                 for (u32 ks = 0u; ks < 4u; ++ks) {
+                    float d8_reg[8];
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        d8_reg[l] = sm_dy[ks][c_col[l]];
+                    }
                     #pragma unroll
                     for (u32 m_sub = 0u; m_sub < 2u; ++m_sub) {
                         const u32 r_tile = wm * 32u + m_sub * 16u;
@@ -3510,12 +3840,11 @@ __device__ __forceinline__ void tile_iq2_xs_core(
                             );
                             #pragma unroll
                             for (int l = 0; l < 8; ++l) {
-                                const u32 r = r_tile + fwe_mma_c_row(lane, l);
-                                const u32 c = wn * 16u + fwe_mma_c_col(lane, l);
+                                const u32 r = r_tile + r_off[l];
                                 const int isum = (int)sm_ls0[ks][r] * dots_lo[l]
                                                + (int)sm_ls1[ks][r] * dots_hi[l];
                                 const float scale = fwe_ieee_mul_f32(
-                                    fwe_ieee_mul_f32(sm_d[r], sm_dy[ks][c]), 0.125f
+                                    fwe_ieee_mul_f32(d_reg[m_sub][l], d8_reg[l]), 0.125f
                                 );
                                 acc[m_sub][l] = fwe_fma_f32(scale, (float)isum, acc[m_sub][l]);
                             }
@@ -3523,14 +3852,15 @@ __device__ __forceinline__ void tile_iq2_xs_core(
                     }
                 }
             }
-            if (half == 0u) __syncthreads(); // Barrier 3
+            if (half == 0u) __syncthreads();
         }
+        if (kbx + 1u < nb) __syncthreads();
     }
 
     tile_store_32x16(acc, output, row_cta, wm, wn, out_dim, col_map, lane);
 }
 
-// ---------- IQ3_XXS core (`64x64`, `K_STAGE = 4`, static LDS = 27.25 KiB max w/ MoE) ----------
+// ---------- IQ3_XXS core (`64x64`, `K_STAGE = 4`, static LDS = 20.50 KiB dense / 21.00 KiB MoE) ----------
 
 template <typename ColMap>
 __device__ __forceinline__ void tile_iq3_xxs_core(
@@ -3542,8 +3872,6 @@ __device__ __forceinline__ void tile_iq3_xxs_core(
     u32 out_dim,
     ColMap col_map
 ) {
-    constexpr u32 WB_STRIDE_U32 = TileWbStrideU32<98u>::VALUE;
-    __shared__ TileWbRow<WB_STRIDE_U32> sm_wb[64];
     alignas(16) __shared__ int sm_w[64][36];
     alignas(16) __shared__ int sm_y[64][36];
     __shared__ u32 sm_iq3_grid[256];
@@ -3564,8 +3892,17 @@ __device__ __forceinline__ void tile_iq3_xxs_core(
     const u32 r_gl = row_cta + r_loc;
     const bool warp_active_n = (wn * 16u) < col_map.valid_count();
 
-    // Stage 1 KiB IQ3 grid once per CTA; synchronized by kbx=0 Barrier 1.
+    u32 r_off[8];
+    u32 c_col[8];
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        r_off[l] = fwe_mma_c_row(lane, l);
+        c_col[l] = wn * 16u + fwe_mma_c_col(lane, l);
+    }
+
+    // Stage 1 KiB IQ3 grid once per CTA before entering the super-block loop.
     sm_iq3_grid[tid_lin] = fwe_ldg(iq3_grid + tid_lin);
+    __syncthreads();
 
     float acc[2][8];
     #pragma unroll
@@ -3575,27 +3912,25 @@ __device__ __forceinline__ void tile_iq3_xxs_core(
     }
 
     for (u32 kbx = 0u; kbx < nb; ++kbx) {
-        tile_stage_weight_blocks_64<98u, WB_STRIDE_U32>(
-            weights, row_cta, out_dim, nb, kbx, warp_id, lane, sm_wb
-        );
-        __syncthreads(); // Barrier 1 (also synchronizes sm_iq3_grid on kbx == 0)
-
-        const u8* wb = (r_gl < out_dim) ? (const u8*)sm_wb[r_loc].data : nullptr;
+        const u8* wb = (r_gl < out_dim)
+            ? (weights + ((u64)r_gl * (u64)nb + (u64)kbx) * 98ull)
+            : nullptr;
         if (q_lane == 0u) {
-            sm_d[r_loc] = (wb != nullptr) ? moe_smem_f16_le(wb) : 0.0f;
+            sm_d[r_loc] = (wb != nullptr) ? moe_f16_le(wb) : 0.0f;
         }
 
+        float d_reg[2][8] = {};
         #pragma unroll
         for (u32 half = 0u; half < 2u; ++half) {
             if (wb != nullptr) {
                 #pragma unroll
                 for (u32 ks = 0u; ks < 4u; ++ks) {
                     const u32 s = half * 4u + ks;
-                    const u8* qs = wb + 2u + 8u * s;
-                    const u32 aux32 = moe_smem_u32_le(wb + 66u + 4u * s);
+                    const u16 qs16 = fwe_load_u16_align2(wb + 2u + 8u * s + 2u * q_lane);
+                    const u32 aux32 = fwe_load_u32_align2(wb + 66u + 4u * s);
                     const u8 signs = fwe_iq_signs_parity((u8)((aux32 >> (7u * q_lane)) & 127u));
-                    const u32 grid1 = sm_iq3_grid[qs[2u * q_lane]];
-                    const u32 grid2 = sm_iq3_grid[qs[2u * q_lane + 1u]];
+                    const u32 grid1 = sm_iq3_grid[qs16 & 0xffu];
+                    const u32 grid2 = sm_iq3_grid[qs16 >> 8u];
                     sm_w[r_loc][ks * 8u + 2u * q_lane + 0u] =
                         fwe_apply_signs4(grid1, (u8)(signs & 0x0fu));
                     sm_w[r_loc][ks * 8u + 2u * q_lane + 1u] =
@@ -3616,11 +3951,26 @@ __device__ __forceinline__ void tile_iq3_xxs_core(
                 y_q8_1, y_row_bytes, col_map, 8u * kbx + half * 4u, 4u, tid_lin,
                 sm_y, sm_dy, nullptr, nullptr, nullptr
             );
-            __syncthreads(); // Barrier 2 / Barrier 4
+            __syncthreads();
 
             if (warp_active_n) {
+                if (half == 0u) {
+                    #pragma unroll
+                    for (u32 m_sub = 0u; m_sub < 2u; ++m_sub) {
+                        const u32 r_tile = wm * 32u + m_sub * 16u;
+                        #pragma unroll
+                        for (int l = 0; l < 8; ++l) {
+                            d_reg[m_sub][l] = sm_d[r_tile + r_off[l]];
+                        }
+                    }
+                }
                 #pragma unroll
                 for (u32 ks = 0u; ks < 4u; ++ks) {
+                    float d8_reg[8];
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        d8_reg[l] = sm_dy[ks][c_col[l]];
+                    }
                     #pragma unroll
                     for (u32 m_sub = 0u; m_sub < 2u; ++m_sub) {
                         const u32 r_tile = wm * 32u + m_sub * 16u;
@@ -3633,11 +3983,10 @@ __device__ __forceinline__ void tile_iq3_xxs_core(
                             );
                             #pragma unroll
                             for (int l = 0; l < 8; ++l) {
-                                const u32 r = r_tile + fwe_mma_c_row(lane, l);
-                                const u32 c = wn * 16u + fwe_mma_c_col(lane, l);
+                                const u32 r = r_tile + r_off[l];
                                 const int isum = (int)sm_ls[ks][r] * dots[l];
                                 const float scale = fwe_ieee_mul_f32(
-                                    fwe_ieee_mul_f32(sm_d[r], sm_dy[ks][c]), 0.25f
+                                    fwe_ieee_mul_f32(d_reg[m_sub][l], d8_reg[l]), 0.25f
                                 );
                                 acc[m_sub][l] = fwe_fma_f32(scale, (float)isum, acc[m_sub][l]);
                             }
@@ -3645,14 +3994,15 @@ __device__ __forceinline__ void tile_iq3_xxs_core(
                     }
                 }
             }
-            if (half == 0u) __syncthreads(); // Barrier 3
+            if (half == 0u) __syncthreads();
         }
+        if (kbx + 1u < nb) __syncthreads();
     }
 
     tile_store_32x16(acc, output, row_cta, wm, wn, out_dim, col_map, lane);
 }
 
-// ---------- IQ4_XS core (`64x64`, `K_STAGE = 4`, static LDS = 28.75 KiB max w/ MoE) ----------
+// ---------- IQ4_XS core (`64x64`, `K_STAGE = 4`, static LDS = 19.50 KiB dense / 20.00 KiB MoE) ----------
 
 template <typename ColMap>
 __device__ __forceinline__ void tile_iq4_xs_core(
@@ -3663,8 +4013,6 @@ __device__ __forceinline__ void tile_iq4_xs_core(
     u32 out_dim,
     ColMap col_map
 ) {
-    constexpr u32 WB_STRIDE_U32 = TileWbStrideU32<136u>::VALUE;
-    __shared__ TileWbRow<WB_STRIDE_U32> sm_wb[64];
     alignas(16) __shared__ int sm_w[64][36];
     alignas(16) __shared__ int sm_y[64][36];
     __shared__ float sm_d[64];
@@ -3684,6 +4032,14 @@ __device__ __forceinline__ void tile_iq4_xs_core(
     const u32 r_gl = row_cta + r_loc;
     const bool warp_active_n = (wn * 16u) < col_map.valid_count();
 
+    u32 r_off[8];
+    u32 c_col[8];
+    #pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        r_off[l] = fwe_mma_c_row(lane, l);
+        c_col[l] = wn * 16u + fwe_mma_c_col(lane, l);
+    }
+
     float acc[2][8];
     #pragma unroll
     for (u32 m = 0u; m < 2u; ++m) {
@@ -3692,35 +4048,37 @@ __device__ __forceinline__ void tile_iq4_xs_core(
     }
 
     for (u32 kbx = 0u; kbx < nb; ++kbx) {
-        tile_stage_weight_blocks_64<136u, WB_STRIDE_U32>(
-            weights, row_cta, out_dim, nb, kbx, warp_id, lane, sm_wb
-        );
-        __syncthreads(); // Barrier 1
-
-        const u8* wb = (r_gl < out_dim) ? (const u8*)sm_wb[r_loc].data : nullptr;
+        const u8* wb = (r_gl < out_dim)
+            ? (weights + ((u64)r_gl * (u64)nb + (u64)kbx) * 136ull)
+            : nullptr;
+        u16 scales_h = 0u;
+        u32 sc_l32 = 0u;
         if (q_lane == 0u) {
-            sm_d[r_loc] = (wb != nullptr) ? moe_smem_f16_le(wb) : 0.0f;
+            if (wb != nullptr) {
+                const u32 hdr0 = fwe_load_u32_align4(wb);
+                sm_d[r_loc] = fwe_f16_to_f32((u16)(hdr0 & 0xffffu));
+                scales_h = (u16)(hdr0 >> 16);
+                sc_l32 = fwe_load_u32_align4(wb + 4u);
+            } else {
+                sm_d[r_loc] = 0.0f;
+            }
         }
 
+        float d_reg[2][8] = {};
         #pragma unroll
         for (u32 half = 0u; half < 2u; ++half) {
             if (wb != nullptr) {
-                const u16 scales_h = (q_lane == 0u) ? moe_smem_u16_le(wb + 2) : 0u;
-                const u8* scales_l = wb + 4;
                 #pragma unroll
                 for (u32 ks = 0u; ks < 4u; ++ks) {
                     const u32 s = half * 4u + ks;
-                    const u8* qs_sub = wb + 8u + 16u * s;
-                    const u32 q4 = moe_smem_u32_le_aligned4(qs_sub + 4u * q_lane);
+                    const u32 q4 = fwe_load_u32_align4(wb + 8u + 16u * s + 4u * q_lane);
                     int w_lo;
                     int w_hi;
                     fwe_unpack_iq4nl_x8(q4, &w_lo, &w_hi);
                     sm_w[r_loc][ks * 8u + q_lane] = w_lo;
                     sm_w[r_loc][ks * 8u + 4u + q_lane] = w_hi;
                     if (q_lane == 0u) {
-                        const int low = ((s % 2u) == 0u)
-                            ? (int)(scales_l[s / 2u] & 0x0fu)
-                            : (int)(scales_l[s / 2u] >> 4);
+                        const int low = (int)((sc_l32 >> (4u * s)) & 0x0fu);
                         const int high = (int)((scales_h >> (2u * s)) & 0x03u);
                         sm_sub_scale[ks][r_loc] = (i8)((int)((u32)(low | (high << 4))) - 32);
                     }
@@ -3737,11 +4095,26 @@ __device__ __forceinline__ void tile_iq4_xs_core(
                 y_q8_1, y_row_bytes, col_map, 8u * kbx + half * 4u, 4u, tid_lin,
                 sm_y, sm_dy, nullptr, nullptr, nullptr
             );
-            __syncthreads(); // Barrier 2 / Barrier 4
+            __syncthreads();
 
             if (warp_active_n) {
+                if (half == 0u) {
+                    #pragma unroll
+                    for (u32 m_sub = 0u; m_sub < 2u; ++m_sub) {
+                        const u32 r_tile = wm * 32u + m_sub * 16u;
+                        #pragma unroll
+                        for (int l = 0; l < 8; ++l) {
+                            d_reg[m_sub][l] = sm_d[r_tile + r_off[l]];
+                        }
+                    }
+                }
                 #pragma unroll
                 for (u32 ks = 0u; ks < 4u; ++ks) {
+                    float d8_reg[8];
+                    #pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        d8_reg[l] = sm_dy[ks][c_col[l]];
+                    }
                     #pragma unroll
                     for (u32 m_sub = 0u; m_sub < 2u; ++m_sub) {
                         const u32 r_tile = wm * 32u + m_sub * 16u;
@@ -3754,18 +4127,18 @@ __device__ __forceinline__ void tile_iq4_xs_core(
                             );
                             #pragma unroll
                             for (int l = 0; l < 8; ++l) {
-                                const u32 r = r_tile + fwe_mma_c_row(lane, l);
-                                const u32 c = wn * 16u + fwe_mma_c_col(lane, l);
+                                const u32 r = r_tile + r_off[l];
                                 const int isum = (int)sm_sub_scale[ks][r] * dots[l];
-                                const float scale = fwe_ieee_mul_f32(sm_d[r], sm_dy[ks][c]);
+                                const float scale = fwe_ieee_mul_f32(d_reg[m_sub][l], d8_reg[l]);
                                 acc[m_sub][l] = fwe_fma_f32(scale, (float)isum, acc[m_sub][l]);
                             }
                         }
                     }
                 }
             }
-            if (half == 0u) __syncthreads(); // Barrier 3
+            if (half == 0u) __syncthreads();
         }
+        if (kbx + 1u < nb) __syncthreads();
     }
 
     tile_store_32x16(acc, output, row_cta, wm, wn, out_dim, col_map, lane);

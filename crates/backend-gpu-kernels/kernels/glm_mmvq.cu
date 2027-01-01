@@ -10,11 +10,7 @@
 // `quantize_q8_1_row` output (`nb * 36` bytes each, `nb = in_dim / 32`); `output` holds
 // `k * out_dim` f32 results in `[column][row]` order.
 
-#if defined(__HIP_DEVICE_COMPILE__)
-#define FWE_GLM_K1_LAUNCH_BOUNDS __launch_bounds__(128, 8)
-#else
 #define FWE_GLM_K1_LAUNCH_BOUNDS __launch_bounds__(128)
-#endif
 
 __device__ __forceinline__ int glm_load_i32_align4(const u8* p) {
     return (int)fwe_load_u32_align4(p);
@@ -22,6 +18,41 @@ __device__ __forceinline__ int glm_load_i32_align4(const u8* p) {
 
 __device__ __forceinline__ float glm_f16_le(const u8* p) {
     return fwe_f16_to_f32(fwe_load_u16_align2(p));
+}
+
+__device__ __forceinline__ void glm_unpack_q45_k_scale_pair_words(
+    u32 q_group,
+    u32 w0,
+    u32 w1,
+    u32 w2,
+    int (&sc_out)[2],
+    int (&m_out)[2]
+) {
+    if (q_group < 2u) {
+        const u32 sh = 16u * q_group;
+        sc_out[0] = (int)((w0 >> sh) & 63u);
+        sc_out[1] = (int)((w0 >> (sh + 8u)) & 63u);
+        m_out[0]  = (int)((w1 >> sh) & 63u);
+        m_out[1]  = (int)((w1 >> (sh + 8u)) & 63u);
+    } else {
+        const u32 sh = 16u * (q_group - 2u);
+        sc_out[0] = (int)(((w2 >> sh) & 0x0fu) | (((w0 >> (sh + 6u)) & 0x03u) << 4u));
+        sc_out[1] = (int)(((w2 >> (sh + 8u)) & 0x0fu) | (((w0 >> (sh + 14u)) & 0x03u) << 4u));
+        m_out[0]  = (int)(((w2 >> (sh + 4u)) & 0x0fu) | (((w1 >> (sh + 6u)) & 0x03u) << 4u));
+        m_out[1]  = (int)(((w2 >> (sh + 12u)) & 0x0fu) | (((w1 >> (sh + 14u)) & 0x03u) << 4u));
+    }
+}
+
+__device__ __forceinline__ void glm_unpack_q45_k_scale_pair(
+    u32 q_group,
+    const u8* scales_align4,
+    int (&sc_out)[2],
+    int (&m_out)[2]
+) {
+    const u32 w0 = fwe_load_u32_align4(scales_align4);
+    const u32 w1 = fwe_load_u32_align4(scales_align4 + 4u);
+    const u32 w2 = (q_group >= 2u) ? fwe_load_u32_align4(scales_align4 + 8u) : 0u;
+    glm_unpack_q45_k_scale_pair_words(q_group, w0, w1, w2, sc_out, m_out);
 }
 
 __device__ __forceinline__ i8 glm_ieee_round_ties_even_i8(float v) {
@@ -213,6 +244,36 @@ __device__ __forceinline__ void glm_gemv_q8_0_k1_rows(
     #pragma unroll
     for (u32 r = 0u; r < N_ROWS; ++r) acc[r] = 0.0f;
 
+    if constexpr (N_ROWS > 1u) {
+        if (row0 + N_ROWS <= out_dim) {
+            for (u32 kbx = kbx0; kbx < nb; kbx += 8u) {
+                const u8* yb = y_q8_1 + (u64)kbx * 36ull;
+                const float d8 = glm_f16_le(yb);
+                const int y0 = glm_load_i32_align4(yb + 4u + elem_off);
+                const int y1 = glm_load_i32_align4(yb + 8u + elem_off);
+                u16 dw_bits[N_ROWS];
+                u64 w64[N_ROWS];
+                #pragma unroll
+                for (u32 r = 0u; r < N_ROWS; ++r) {
+                    const u8* wb = row_ptr0 + (u64)r * row_bytes + (u64)kbx * 34ull;
+                    dw_bits[r] = fwe_load_u16_align2(wb);
+                    w64[r] = fwe_load_u64_align2(wb + 2u + elem_off);
+                }
+                #pragma unroll
+                for (u32 r = 0u; r < N_ROWS; ++r) {
+                    const float dw = fwe_f16_to_f32(dw_bits[r]);
+                    const int w0 = (int)(u32)(w64[r] & 0xffffffffull);
+                    const int w1 = (int)(u32)(w64[r] >> 32u);
+                    const int sumi = fwe_dp4a(w1, y1, fwe_dp4a(w0, y0, 0));
+                    const float scale = fwe_ieee_mul_f32(dw, d8);
+                    acc[r] = fwe_fma_f32(scale, (float)sumi, acc[r]);
+                }
+            }
+            glm_store_rows_k1<N_ROWS>(acc, lane, row0, out_dim, output);
+            return;
+        }
+    }
+
     for (u32 kbx = kbx0; kbx < nb; kbx += 8u) {
         const u8* yb = y_q8_1 + (u64)kbx * 36ull;
         const float d8 = glm_f16_le(yb);
@@ -273,16 +334,12 @@ __device__ __forceinline__ void glm_gemv_q45_k_impl(
 
         int sc[2];
         int mv[2];
+        glm_unpack_q45_k_scale_pair(q_group, scales, sc, mv);
         int w0[2];
         int w1[2];
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const u32 s = 2u * q_group + (u32)i;
-            u8 sc_u8;
-            u8 m_u8;
-            fwe_get_scale_min_k4((int)s, scales, &sc_u8, &m_u8);
-            sc[i] = (int)sc_u8;
-            mv[i] = (int)m_u8;
             const u32 shift = 4u * (u32)i;
             const u32 lo0 = (qs_h0 >> shift) & 0x0f0f0f0fu;
             const u32 lo1 = (qs_h1 >> shift) & 0x0f0f0f0fu;
@@ -340,6 +397,80 @@ __device__ __forceinline__ void glm_gemv_q45_k_k1_rows(
     #pragma unroll
     for (u32 r = 0u; r < N_ROWS; ++r) acc[r] = 0.0f;
 
+    if constexpr (N_ROWS > 1u) {
+        if (row0 + N_ROWS <= out_dim) {
+            for (u32 kbx = kbx0; kbx < nb; kbx += 2u) {
+                float d8[2];
+                int y0[2];
+                int y1[2];
+                int dot2[2];
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const u32 s = 2u * q_group + (u32)i;
+                    const u8* yb = y_q8_1 + (u64)(8u * kbx + s) * 36ull;
+                    d8[i] = glm_f16_le(yb);
+                    y0[i] = glm_load_i32_align4(yb + 4u + sub);
+                    y1[i] = glm_load_i32_align4(yb + 20u + sub);
+                    dot2[i] = fwe_dp4a(0x01010101, y1[i], fwe_dp4a(0x01010101, y0[i], 0));
+                }
+
+                u32 dm_bits[N_ROWS];
+                u32 sc_w0[N_ROWS];
+                u32 sc_w1[N_ROWS];
+                u32 sc_w2[N_ROWS];
+                u32 qs_h0[N_ROWS];
+                u32 qs_h1[N_ROWS];
+                u32 qh_h0[N_ROWS];
+                u32 qh_h1[N_ROWS];
+                #pragma unroll
+                for (u32 r = 0u; r < N_ROWS; ++r) {
+                    const u8* wb = row_ptr0 + (u64)r * row_bytes + (u64)kbx * (u64)ROW_STRIDE;
+                    const u8* qs_group = wb + QS_OFF + 32u * q_group;
+                    dm_bits[r] = fwe_load_u32_align4(wb);
+                    sc_w0[r] = fwe_load_u32_align4(wb + 4u);
+                    sc_w1[r] = fwe_load_u32_align4(wb + 8u);
+                    sc_w2[r] = (q_group >= 2u) ? fwe_load_u32_align4(wb + 12u) : 0u;
+                    qs_h0[r] = fwe_load_u32_align4(qs_group + sub);
+                    qs_h1[r] = fwe_load_u32_align4(qs_group + 16u + sub);
+                    qh_h0[r] = HAS_HIGH ? fwe_load_u32_align4(wb + 16u + sub) : 0u;
+                    qh_h1[r] = HAS_HIGH ? fwe_load_u32_align4(wb + 32u + sub) : 0u;
+                }
+
+                #pragma unroll
+                for (u32 r = 0u; r < N_ROWS; ++r) {
+                    const float d = fwe_f16_to_f32((u16)(dm_bits[r] & 0xffffu));
+                    const float dmin = fwe_f16_to_f32((u16)(dm_bits[r] >> 16));
+                    int sc[2];
+                    int mv[2];
+                    glm_unpack_q45_k_scale_pair_words(
+                        q_group, sc_w0[r], sc_w1[r], sc_w2[r], sc, mv
+                    );
+                    float sumf_d = 0.0f;
+                    float sumf_m = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const u32 s = 2u * q_group + (u32)i;
+                        const u32 shift = 4u * (u32)i;
+                        const u32 lo0 = (qs_h0[r] >> shift) & 0x0f0f0f0fu;
+                        const u32 lo1 = (qs_h1[r] >> shift) & 0x0f0f0f0fu;
+                        const u32 hi0 = HAS_HIGH ? (((qh_h0[r] >> s) & 0x01010101u) << 4) : 0u;
+                        const u32 hi1 = HAS_HIGH ? (((qh_h1[r] >> s) & 0x01010101u) << 4) : 0u;
+                        const int w0 = (int)(lo0 | hi0);
+                        const int w1 = (int)(lo1 | hi1);
+                        const int dot1 = fwe_dp4a(w1, y1[i], fwe_dp4a(w0, y0[i], 0));
+                        sumf_d = fwe_fma_f32(d8[i], (float)(dot1 * sc[i]), sumf_d);
+                        sumf_m = fwe_fma_f32(d8[i], (float)(dot2[i] * mv[i]), sumf_m);
+                    }
+                    const float term_min = fwe_ieee_mul_f32(dmin, sumf_m);
+                    const float block_val = fwe_fma_f32(d, sumf_d, -term_min);
+                    acc[r] = fwe_ieee_add_f32(acc[r], block_val);
+                }
+            }
+            glm_store_rows_k1<N_ROWS>(acc, lane, row0, out_dim, output);
+            return;
+        }
+    }
+
     for (u32 kbx = kbx0; kbx < nb; kbx += 2u) {
         float d8[2];
         int y0[2];
@@ -362,7 +493,9 @@ __device__ __forceinline__ void glm_gemv_q45_k_k1_rows(
                 const u32 dm_bits = fwe_load_u32_align4(wb);
                 const float d = fwe_f16_to_f32((u16)(dm_bits & 0xffffu));
                 const float dmin = fwe_f16_to_f32((u16)(dm_bits >> 16));
-                const u8* scales = wb + 4;
+                int sc[2];
+                int mv[2];
+                glm_unpack_q45_k_scale_pair(q_group, wb + 4u, sc, mv);
                 const u8* qs_group = wb + QS_OFF + 32u * q_group;
                 const u32 qs_h0 = fwe_load_u32_align4(qs_group + sub);
                 const u32 qs_h1 = fwe_load_u32_align4(qs_group + 16u + sub);
@@ -374,9 +507,6 @@ __device__ __forceinline__ void glm_gemv_q45_k_k1_rows(
                 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
                     const u32 s = 2u * q_group + (u32)i;
-                    u8 sc_u8;
-                    u8 m_u8;
-                    fwe_get_scale_min_k4((int)s, scales, &sc_u8, &m_u8);
                     const u32 shift = 4u * (u32)i;
                     const u32 lo0 = (qs_h0 >> shift) & 0x0f0f0f0fu;
                     const u32 lo1 = (qs_h1 >> shift) & 0x0f0f0f0fu;
@@ -385,8 +515,8 @@ __device__ __forceinline__ void glm_gemv_q45_k_k1_rows(
                     const int w0 = (int)(lo0 | hi0);
                     const int w1 = (int)(lo1 | hi1);
                     const int dot1 = fwe_dp4a(w1, y1[i], fwe_dp4a(w0, y0[i], 0));
-                    sumf_d = fwe_fma_f32(d8[i], (float)(dot1 * (int)sc_u8), sumf_d);
-                    sumf_m = fwe_fma_f32(d8[i], (float)(dot2[i] * (int)m_u8), sumf_m);
+                    sumf_d = fwe_fma_f32(d8[i], (float)(dot1 * sc[i]), sumf_d);
+                    sumf_m = fwe_fma_f32(d8[i], (float)(dot2[i] * mv[i]), sumf_m);
                 }
                 const float term_min = fwe_ieee_mul_f32(dmin, sumf_m);
                 const float block_val = fwe_fma_f32(d, sumf_d, -term_min);
@@ -499,6 +629,69 @@ __device__ __forceinline__ void glm_gemv_q6_k_k1_rows(
     float acc[N_ROWS];
     #pragma unroll
     for (u32 r = 0u; r < N_ROWS; ++r) acc[r] = 0.0f;
+
+    if constexpr (N_ROWS > 1u) {
+        if (row0 + N_ROWS <= out_dim) {
+            for (u32 kbx = kbx0; kbx < nb; kbx += 2u) {
+                float d8[2];
+                int y0[2];
+                int y1[2];
+                #pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const u8* yb =
+                        y_q8_1 + (u64)(8u * kbx + bq8_offset + 2u * (u32)i) * 36ull;
+                    d8[i] = glm_f16_le(yb);
+                    y0[i] = glm_load_i32_align4(yb + 4u + sub8);
+                    y1[i] = glm_load_i32_align4(yb + 8u + sub8);
+                }
+
+                u16 d_bits[N_ROWS];
+                u64 ql64[N_ROWS];
+                u64 qh64[N_ROWS];
+                i8 sc0[N_ROWS];
+                i8 sc1[N_ROWS];
+                #pragma unroll
+                for (u32 r = 0u; r < N_ROWS; ++r) {
+                    const u8* wb = row_ptr0 + (u64)r * row_bytes + (u64)kbx * 210ull;
+                    d_bits[r] = fwe_load_u16_align2(wb + 208u);
+                    ql64[r] = fwe_load_u64_align2(wb + 64u * half_128 + 32u * q_pair + sub8);
+                    qh64[r] = fwe_load_u64_align2(wb + 128u + 32u * half_128 + sub8);
+                    sc0[r] = (i8)wb[192u + scale_offset];
+                    sc1[r] = (i8)wb[192u + scale_offset + 4u];
+                }
+
+                #pragma unroll
+                for (u32 r = 0u; r < N_ROWS; ++r) {
+                    const float d = fwe_f16_to_f32(d_bits[r]);
+                    const u32 ql0 = (u32)(ql64[r] & 0xffffffffull);
+                    const u32 ql1 = (u32)(ql64[r] >> 32u);
+                    const u32 qh0 = (u32)(qh64[r] & 0xffffffffull);
+                    const u32 qh1 = (u32)(qh64[r] >> 32u);
+                    const int sc_pair[2] = { (int)sc0[r], (int)sc1[r] };
+
+                    float sumf = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const u32 ql_shift = 4u * (u32)i;
+                        const u32 qh_shift = 2u * (2u * (u32)i + q_pair);
+                        const u32 u0 =
+                            ((ql0 >> ql_shift) & 0x0f0f0f0fu) | (((qh0 >> qh_shift) & 0x03030303u) << 4);
+                        const u32 u1 =
+                            ((ql1 >> ql_shift) & 0x0f0f0f0fu) | (((qh1 >> qh_shift) & 0x03030303u) << 4);
+                        const u32 neg0 = (~u0) & 0x20202020u;
+                        const u32 neg1 = (~u1) & 0x20202020u;
+                        const int w0 = (int)((u0 & 0x1f1f1f1fu) | neg0 | (neg0 << 1) | (neg0 << 2));
+                        const int w1 = (int)((u1 & 0x1f1f1f1fu) | neg1 | (neg1 << 1) | (neg1 << 2));
+                        const int sumi = fwe_dp4a(w1, y1[i], fwe_dp4a(w0, y0[i], 0));
+                        sumf = fwe_fma_f32(d8[i], (float)(sumi * sc_pair[i]), sumf);
+                    }
+                    acc[r] = fwe_fma_f32(d, sumf, acc[r]);
+                }
+            }
+            glm_store_rows_k1<N_ROWS>(acc, lane, row0, out_dim, output);
+            return;
+        }
+    }
 
     for (u32 kbx = kbx0; kbx < nb; kbx += 2u) {
         float d8[2];
@@ -708,6 +901,68 @@ __device__ __forceinline__ void glm_gemv_q2_k_k1_rows(
     #pragma unroll
     for (u32 r = 0u; r < N_ROWS; ++r) acc[r] = 0.0f;
 
+    if constexpr (N_ROWS > 1u) {
+        if (row0 + N_ROWS <= out_dim) {
+            for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
+                float d8[4];
+                int y0[4];
+                int y1[4];
+                int sumi_m[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const u8* yb = y_q8_1 + (u64)(8u * kbx + 4u * half_128 + (u32)j) * 36ull;
+                    d8[j] = glm_f16_le(yb);
+                    y0[j] = glm_load_i32_align4(yb + 4u + sub8);
+                    y1[j] = glm_load_i32_align4(yb + 8u + sub8);
+                    sumi_m[j] = fwe_dp4a(0x01010101, y1[j], fwe_dp4a(0x01010101, y0[j], 0));
+                }
+
+                u32 sc_lo[N_ROWS];
+                u32 sc_hi[N_ROWS];
+                u32 q_lo[N_ROWS];
+                u32 q_hi[N_ROWS];
+                u32 dm_bits[N_ROWS];
+                #pragma unroll
+                for (u32 r = 0u; r < N_ROWS; ++r) {
+                    const u8* wb = row_ptr0 + (u64)r * row_bytes + (u64)kbx * 84ull;
+                    const u8* qs_half = wb + 16u + 32u * half_128;
+                    sc_lo[r] = fwe_load_u32_align4(wb + 8u * half_128);
+                    sc_hi[r] = fwe_load_u32_align4(wb + 8u * half_128 + 4u);
+                    q_lo[r] = fwe_load_u32_align4(qs_half + sub8);
+                    q_hi[r] = fwe_load_u32_align4(qs_half + sub8 + 4u);
+                    dm_bits[r] = fwe_load_u32_align4(wb + 80u);
+                }
+
+                #pragma unroll
+                for (u32 r = 0u; r < N_ROWS; ++r) {
+                    const float d = fwe_f16_to_f32((u16)(dm_bits[r] & 0xffffu));
+                    const float dmin = fwe_f16_to_f32((u16)(dm_bits[r] >> 16));
+                    float sumf_d = 0.0f;
+                    float sumf_m = 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const u32 sc_w = (j < 2) ? sc_lo[r] : sc_hi[r];
+                        const u32 sc_sh = 16u * (u32)(j & 1) + 8u * sub16;
+                        const u8 sc_byte = (u8)((sc_w >> sc_sh) & 0xffu);
+                        const int sc = (int)(sc_byte & 0x0fu);
+                        const int mv = (int)(sc_byte >> 4);
+                        const u32 shift = 2u * (u32)j;
+                        const int w0 = (int)((q_lo[r] >> shift) & 0x03030303u);
+                        const int w1 = (int)((q_hi[r] >> shift) & 0x03030303u);
+                        const int sumi_d = fwe_dp4a(w1, y1[j], fwe_dp4a(w0, y0[j], 0));
+                        sumf_d = fwe_fma_f32(d8[j], (float)(sumi_d * sc), sumf_d);
+                        sumf_m = fwe_fma_f32(d8[j], (float)(sumi_m[j] * mv), sumf_m);
+                    }
+                    const float term_min = fwe_ieee_mul_f32(dmin, sumf_m);
+                    const float block_val = fwe_fma_f32(d, sumf_d, -term_min);
+                    acc[r] = fwe_ieee_add_f32(acc[r], block_val);
+                }
+            }
+            glm_store_rows_k1<N_ROWS>(acc, lane, row0, out_dim, output);
+            return;
+        }
+    }
+
     for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
         float d8[4];
         int y0[4];
@@ -870,6 +1125,84 @@ __device__ __forceinline__ void glm_gemv_q3_k_k1_rows(
     #pragma unroll
     for (u32 r = 0u; r < N_ROWS; ++r) acc[r] = 0.0f;
 
+    if constexpr (N_ROWS > 1u) {
+        if (row0 + N_ROWS <= out_dim) {
+            for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
+                float d8[4];
+                int y0[4];
+                int y1[4];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const u8* yb = y_q8_1 + (u64)(8u * kbx + 4u * half_128 + (u32)j) * 36ull;
+                    d8[j] = glm_f16_le(yb);
+                    y0[j] = glm_load_i32_align4(yb + 4u + sub8);
+                    y1[j] = glm_load_i32_align4(yb + 8u + sub8);
+                }
+
+                u32 sc_a0[N_ROWS];
+                u32 sc_a1[N_ROWS];
+                u32 sc_tmp[N_ROWS];
+                u16 d_bits[N_ROWS];
+                u64 hm64[N_ROWS];
+                u64 qs64[N_ROWS];
+                #pragma unroll
+                for (u32 r = 0u; r < N_ROWS; ++r) {
+                    const u8* wb = row_ptr0 + (u64)r * row_bytes + (u64)kbx * 110ull;
+                    sc_a0[r] = fwe_load_u32_align2(wb + 96u);
+                    sc_a1[r] = fwe_load_u32_align2(wb + 100u);
+                    sc_tmp[r] = fwe_load_u32_align2(wb + 104u);
+                    d_bits[r] = fwe_load_u16_align2(wb + 108u);
+                    hm64[r] = fwe_load_u64_align2(wb + sub8);
+                    qs64[r] = fwe_load_u64_align2(wb + 32u + 32u * half_128 + sub8);
+                }
+
+                #pragma unroll
+                for (u32 r = 0u; r < N_ROWS; ++r) {
+                    const u32 kmask1 = 0x03030303u;
+                    const u32 kmask2 = 0x0f0f0f0fu;
+                    const u32 u0 = (sc_a0[r] & kmask2) | ((sc_tmp[r] & kmask1) << 4);
+                    const u32 u1 = (sc_a1[r] & kmask2) | (((sc_tmp[r] >> 2) & kmask1) << 4);
+                    const u32 u2 = ((sc_a0[r] >> 4) & kmask2) | (((sc_tmp[r] >> 4) & kmask1) << 4);
+                    const u32 u3 = ((sc_a1[r] >> 4) & kmask2) | (((sc_tmp[r] >> 6) & kmask1) << 4);
+                    u8 scales[16];
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) scales[b] = (u8)(u0 >> (8 * b));
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) scales[4 + b] = (u8)(u1 >> (8 * b));
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) scales[8 + b] = (u8)(u2 >> (8 * b));
+                    #pragma unroll
+                    for (int b = 0; b < 4; ++b) scales[12 + b] = (u8)(u3 >> (8 * b));
+                    const float d = fwe_f16_to_f32(d_bits[r]);
+
+                    const u32 hm0 = (u32)(hm64[r] & 0xffffffffull);
+                    const u32 hm1 = (u32)(hm64[r] >> 32u);
+                    const u32 qs0 = (u32)(qs64[r] & 0xffffffffull);
+                    const u32 qs1 = (u32)(qs64[r] >> 32u);
+
+                    float sumf = 0.0f;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int sc = (int)scales[8u * half_128 + 2u * (u32)j + sub16] - 32;
+                        const u32 shift = 2u * (u32)j;
+                        const u32 hbit = 4u * half_128 + (u32)j;
+                        const u32 lo0 = (qs0 >> shift) & 0x03030303u;
+                        const u32 lo1 = (qs1 >> shift) & 0x03030303u;
+                        const u32 neg0 = ((~(hm0 >> hbit)) & 0x01010101u) * 0xfcu;
+                        const u32 neg1 = ((~(hm1 >> hbit)) & 0x01010101u) * 0xfcu;
+                        const int w0 = (int)(lo0 | neg0);
+                        const int w1 = (int)(lo1 | neg1);
+                        const int sumi = fwe_dp4a(w1, y1[j], fwe_dp4a(w0, y0[j], 0));
+                        sumf = fwe_fma_f32(d8[j], (float)(sumi * sc), sumf);
+                    }
+                    acc[r] = fwe_fma_f32(d, sumf, acc[r]);
+                }
+            }
+            glm_store_rows_k1<N_ROWS>(acc, lane, row0, out_dim, output);
+            return;
+        }
+    }
+
     for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
         float d8[4];
         int y0[4];
@@ -1019,6 +1352,73 @@ __device__ __forceinline__ void glm_gemv_iq2_xs_k1_rows(
     #pragma unroll
     for (u32 r = 0u; r < N_ROWS; ++r) acc[r] = 0.0f;
 
+    if constexpr (N_ROWS > 1u) {
+        if (row0 + N_ROWS <= out_dim) {
+            for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
+                const u8* yb = y_q8_1 + (u64)(8u * kbx + t) * 36ull;
+                const float d8 = glm_f16_le(yb);
+                const int yv0 = glm_load_i32_align4(yb + 4u);
+                const int yv1 = glm_load_i32_align4(yb + 8u);
+                const int yv2 = glm_load_i32_align4(yb + 12u);
+                const int yv3 = glm_load_i32_align4(yb + 16u);
+                const int yv4 = glm_load_i32_align4(yb + 20u);
+                const int yv5 = glm_load_i32_align4(yb + 24u);
+                const int yv6 = glm_load_i32_align4(yb + 28u);
+                const int yv7 = glm_load_i32_align4(yb + 32u);
+
+                u16 d_bits[N_ROWS];
+                u64 codes64[N_ROWS];
+                u8 sc_byte[N_ROWS];
+                #pragma unroll
+                for (u32 r = 0u; r < N_ROWS; ++r) {
+                    const u8* wb = row_ptr0 + (u64)r * row_bytes + (u64)kbx * 74ull;
+                    d_bits[r] = fwe_load_u16_align2(wb);
+                    codes64[r] = fwe_load_u64_align2(wb + 2u + 8u * t);
+                    sc_byte[r] = wb[66u + t];
+                }
+
+                #pragma unroll
+                for (u32 r = 0u; r < N_ROWS; ++r) {
+                    const float d = fwe_f16_to_f32(d_bits[r]);
+                    const int ls0 = 2 * (int)(sc_byte[r] & 0x0fu) + 1;
+                    const int ls1 = 2 * (int)(sc_byte[r] >> 4) + 1;
+
+                    int sumi0 = 0;
+                    {
+                        const u16 c0 = (u16)(codes64[r] & 0xffffu);
+                        const u64 g0 = iq2_grid_sm[c0 & 511u];
+                        const u8 s0 = fwe_iq_signs_parity((u8)(c0 >> 9));
+                        sumi0 = fwe_dp4a(fwe_apply_signs4((u32)(g0 & 0xffffffffull), (u8)(s0 & 0x0fu)), yv0, 0);
+                        sumi0 = fwe_dp4a(fwe_apply_signs4((u32)(g0 >> 32), (u8)(s0 >> 4)), yv1, sumi0);
+                        const u16 c1 = (u16)((codes64[r] >> 16u) & 0xffffu);
+                        const u64 g1 = iq2_grid_sm[c1 & 511u];
+                        const u8 s1 = fwe_iq_signs_parity((u8)(c1 >> 9));
+                        sumi0 = fwe_dp4a(fwe_apply_signs4((u32)(g1 & 0xffffffffull), (u8)(s1 & 0x0fu)), yv2, sumi0);
+                        sumi0 = fwe_dp4a(fwe_apply_signs4((u32)(g1 >> 32), (u8)(s1 >> 4)), yv3, sumi0);
+                    }
+                    int sumi1 = 0;
+                    {
+                        const u16 c2 = (u16)((codes64[r] >> 32u) & 0xffffu);
+                        const u64 g2 = iq2_grid_sm[c2 & 511u];
+                        const u8 s2 = fwe_iq_signs_parity((u8)(c2 >> 9));
+                        sumi1 = fwe_dp4a(fwe_apply_signs4((u32)(g2 & 0xffffffffull), (u8)(s2 & 0x0fu)), yv4, 0);
+                        sumi1 = fwe_dp4a(fwe_apply_signs4((u32)(g2 >> 32), (u8)(s2 >> 4)), yv5, sumi1);
+                        const u16 c3 = (u16)((codes64[r] >> 48u) & 0xffffu);
+                        const u64 g3 = iq2_grid_sm[c3 & 511u];
+                        const u8 s3 = fwe_iq_signs_parity((u8)(c3 >> 9));
+                        sumi1 = fwe_dp4a(fwe_apply_signs4((u32)(g3 & 0xffffffffull), (u8)(s3 & 0x0fu)), yv6, sumi1);
+                        sumi1 = fwe_dp4a(fwe_apply_signs4((u32)(g3 >> 32), (u8)(s3 >> 4)), yv7, sumi1);
+                    }
+                    const int isum = ls0 * sumi0 + ls1 * sumi1;
+                    const float scale = fwe_ieee_mul_f32(fwe_ieee_mul_f32(d, d8), 0.125f);
+                    acc[r] = fwe_fma_f32(scale, (float)isum, acc[r]);
+                }
+            }
+            glm_store_rows_k1<N_ROWS>(acc, lane, row0, out_dim, output);
+            return;
+        }
+    }
+
     for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
         const u8* yb = y_q8_1 + (u64)(8u * kbx + t) * 36ull;
         const float d8 = glm_f16_le(yb);
@@ -1157,6 +1557,52 @@ __device__ __forceinline__ void glm_gemv_iq3_xxs_k1_rows(
     #pragma unroll
     for (u32 r = 0u; r < N_ROWS; ++r) acc[r] = 0.0f;
 
+    if constexpr (N_ROWS > 1u) {
+        if (row0 + N_ROWS <= out_dim) {
+            for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
+                const u8* yb = y_q8_1 + (u64)(8u * kbx + t) * 36ull;
+                const float d8 = glm_f16_le(yb);
+                int yv[8];
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    yv[i] = glm_load_i32_align4(yb + 4u + 4u * (u32)i);
+                }
+
+                u16 d_bits[N_ROWS];
+                u64 qs64[N_ROWS];
+                u32 aux32[N_ROWS];
+                #pragma unroll
+                for (u32 r = 0u; r < N_ROWS; ++r) {
+                    const u8* wb = row_ptr0 + (u64)r * row_bytes + (u64)kbx * 98ull;
+                    d_bits[r] = fwe_load_u16_align2(wb);
+                    qs64[r] = fwe_load_u64_align2(wb + 2u + 8u * t);
+                    aux32[r] = fwe_load_u32_align2(wb + 66u + 4u * t);
+                }
+
+                #pragma unroll
+                for (u32 r = 0u; r < N_ROWS; ++r) {
+                    const float d = fwe_f16_to_f32(d_bits[r]);
+                    const int ls = (int)(aux32[r] >> 28) * 2 + 1;
+
+                    int sumi = 0;
+                    #pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        const u8 signs = fwe_iq_signs_parity((u8)((aux32[r] >> (7 * l)) & 127u));
+                        const u32 grid1 = iq3_grid_sm[(qs64[r] >> (16u * (u32)l)) & 0xffu];
+                        const u32 grid2 = iq3_grid_sm[(qs64[r] >> (16u * (u32)l + 8u)) & 0xffu];
+                        sumi = fwe_dp4a(fwe_apply_signs4(grid1, (u8)(signs & 0x0fu)), yv[2 * l], sumi);
+                        sumi = fwe_dp4a(fwe_apply_signs4(grid2, (u8)(signs >> 4)), yv[2 * l + 1], sumi);
+                    }
+                    const int isum = ls * sumi;
+                    const float scale = fwe_ieee_mul_f32(fwe_ieee_mul_f32(d, d8), 0.25f);
+                    acc[r] = fwe_fma_f32(scale, (float)isum, acc[r]);
+                }
+            }
+            glm_store_rows_k1<N_ROWS>(acc, lane, row0, out_dim, output);
+            return;
+        }
+    }
+
     for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
         const u8* yb = y_q8_1 + (u64)(8u * kbx + t) * 36ull;
         const float d8 = glm_f16_le(yb);
@@ -1274,6 +1720,61 @@ __device__ __forceinline__ void glm_gemv_iq4_xs_k1_rows(
     float acc[N_ROWS];
     #pragma unroll
     for (u32 r = 0u; r < N_ROWS; ++r) acc[r] = 0.0f;
+
+    if constexpr (N_ROWS > 1u) {
+        if (row0 + N_ROWS <= out_dim) {
+            for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
+                const u8* yb = y_q8_1 + (u64)(8u * kbx + t) * 36ull;
+                const float d8 = glm_f16_le(yb);
+                int y_lo[4];
+                int y_hi[4];
+                #pragma unroll
+                for (int g = 0; g < 4; ++g) {
+                    y_lo[g] = glm_load_i32_align4(yb + 4u + 4u * (u32)g);
+                    y_hi[g] = glm_load_i32_align4(yb + 20u + 4u * (u32)g);
+                }
+
+                u32 hdr0[N_ROWS];
+                u32 sc_l32[N_ROWS];
+                u32 q4[N_ROWS][4];
+                #pragma unroll
+                for (u32 r = 0u; r < N_ROWS; ++r) {
+                    const u8* wb = row_ptr0 + (u64)r * row_bytes + (u64)kbx * 136ull;
+                    const u8* qs_t = wb + 8u + 16u * t;
+                    hdr0[r] = fwe_load_u32_align4(wb);
+                    sc_l32[r] = fwe_load_u32_align4(wb + 4u);
+                    #pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        q4[r][g] = fwe_load_u32_align4(qs_t + 4u * (u32)g);
+                    }
+                }
+
+                #pragma unroll
+                for (u32 r = 0u; r < N_ROWS; ++r) {
+                    const float d = fwe_f16_to_f32((u16)(hdr0[r] & 0xffffu));
+                    const u16 scales_h = (u16)(hdr0[r] >> 16);
+                    const int low = (int)((sc_l32[r] >> (4u * t)) & 0x0fu);
+                    const int high = (int)((scales_h >> (2u * t)) & 0x03u);
+                    const int sub_scale = (int)((u32)(low | (high << 4))) - 32;
+
+                    int sumi = 0;
+                    #pragma unroll
+                    for (int g = 0; g < 4; ++g) {
+                        int w_lo;
+                        int w_hi;
+                        fwe_unpack_iq4nl_x8(q4[r][g], &w_lo, &w_hi);
+                        sumi = fwe_dp4a(w_lo, y_lo[g], sumi);
+                        sumi = fwe_dp4a(w_hi, y_hi[g], sumi);
+                    }
+                    const int isum = sub_scale * sumi;
+                    const float scale = fwe_ieee_mul_f32(d, d8);
+                    acc[r] = fwe_fma_f32(scale, (float)isum, acc[r]);
+                }
+            }
+            glm_store_rows_k1<N_ROWS>(acc, lane, row0, out_dim, output);
+            return;
+        }
+    }
 
     for (u32 kbx = kbx0; kbx < nb; kbx += 4u) {
         const u8* yb = y_q8_1 + (u64)(8u * kbx + t) * 36ull;

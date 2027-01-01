@@ -17,6 +17,7 @@ hip = []
 hip-device-tests = ["hip"]
 
 [dependencies]
+blake3.workspace = true
 fwe-backend-gpu-kernels.workspace = true
 fwe-core.workspace = true
 

@@ -8,6 +8,11 @@
 
 use core::ffi::CStr;
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::ffi::OsStr;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
 use fwe_backend_gpu_kernels::{REQUIRED_WARP_LANES as HIP_WAVE32_LANES, SharedGpuKernelBundle};
 pub use fwe_core::backend::KernelUnit;
@@ -304,9 +309,165 @@ impl DeviceCodeCompiler for HiprtcCompiler {
     }
 }
 
+const HIPRTC_ELF_CACHE_MAGIC: &[u8] = b"fwe-hiprtc-elf-cache-v1\0";
+const HIPRTC_CACHE_FILE_MAGIC: &[u8; 4] = b"FWEH";
+const HIPRTC_CACHE_HEADER_BYTES: usize = 4 + 32;
+const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
+const MIN_ELF_BYTES: usize = 64;
+const CACHE_SUBDIR_NAME: &str = "fwe-hiprtc";
+
+static CACHE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Version of the loaded `libhiprtc.so.7` reported by `hiprtcVersion`.
 pub fn hiprtc_version() -> Result<(u32, u32), BackendError> {
     imp::hiprtc_version()
+}
+
+fn is_valid_elf_code_object(bytes: &[u8]) -> bool {
+    bytes.len() >= MIN_ELF_BYTES && bytes.starts_with(ELF_MAGIC)
+}
+
+fn compute_cache_key_hex(
+    hiprtc_ver: (u32, u32),
+    options: &HipOptions,
+    unit_name: &str,
+    prelude: &str,
+    unit_source: &str,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(HIPRTC_ELF_CACHE_MAGIC);
+    hasher.update(&hiprtc_ver.0.to_le_bytes());
+    hasher.update(&hiprtc_ver.1.to_le_bytes());
+
+    let flags = options.compiler_flags();
+    hasher.update(&(flags.len() as u64).to_le_bytes());
+    for flag in &flags {
+        hasher.update(&(flag.len() as u64).to_le_bytes());
+        hasher.update(flag.as_bytes());
+    }
+
+    for field in [unit_name, prelude, unit_source] {
+        hasher.update(&(field.len() as u64).to_le_bytes());
+        hasher.update(field.as_bytes());
+    }
+
+    hasher.finalize().to_hex().to_string()
+}
+
+fn resolve_cache_dir_from(
+    cache_dir_env: Option<&OsStr>,
+    xdg_cache_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(val) = cache_dir_env {
+        if let Some(s) = val.to_str() {
+            let trimmed = s.trim_ascii();
+            if trimmed.is_empty()
+                || trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("false")
+            {
+                return None;
+            }
+            return Some(PathBuf::from(trimmed));
+        }
+        return if val.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(val))
+        };
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(xdg) = xdg_cache_home
+            && !xdg.is_empty()
+        {
+            return Some(PathBuf::from(xdg).join(CACHE_SUBDIR_NAME));
+        }
+        if let Some(home_dir) = home
+            && !home_dir.is_empty()
+        {
+            return Some(
+                PathBuf::from(home_dir)
+                    .join(".cache")
+                    .join(CACHE_SUBDIR_NAME),
+            );
+        }
+        None
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (xdg_cache_home, home);
+        None
+    }
+}
+
+fn resolve_cache_dir() -> Option<PathBuf> {
+    let cache_dir_env = std::env::var_os("FWE_HIPRTC_CACHE_DIR");
+    let xdg_cache_home = std::env::var_os("XDG_CACHE_HOME");
+    let home = std::env::var_os("HOME");
+    resolve_cache_dir_from(
+        cache_dir_env.as_deref(),
+        xdg_cache_home.as_deref(),
+        home.as_deref(),
+    )
+}
+
+fn read_cached_elf(cache_dir: &Path, key_hex: &str) -> Option<Vec<u8>> {
+    let path = cache_dir.join(format!("{key_hex}.hsaco"));
+    let raw = fs::read(path).ok()?;
+    if raw.len() < HIPRTC_CACHE_HEADER_BYTES + MIN_ELF_BYTES
+        || !raw.starts_with(HIPRTC_CACHE_FILE_MAGIC)
+    {
+        return None;
+    }
+    let stored_digest = &raw[4..HIPRTC_CACHE_HEADER_BYTES];
+    let payload = &raw[HIPRTC_CACHE_HEADER_BYTES..];
+    if !is_valid_elf_code_object(payload) {
+        return None;
+    }
+    if blake3::hash(payload).as_bytes() != stored_digest {
+        return None;
+    }
+    Some(payload.to_vec())
+}
+
+fn write_cached_elf(cache_dir: &Path, key_hex: &str, bytes: &[u8]) {
+    if !is_valid_elf_code_object(bytes) {
+        return;
+    }
+    if fs::create_dir_all(cache_dir).is_err() {
+        return;
+    }
+
+    let pid = std::process::id();
+    let seq = CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let short_hex = key_hex.get(..16).unwrap_or(key_hex);
+    let tmp_path = cache_dir.join(format!(".tmp-{pid}-{seq}-{short_hex}.hsaco"));
+    let final_path = cache_dir.join(format!("{key_hex}.hsaco"));
+    let digest = blake3::hash(bytes);
+
+    let write_ok = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(HIPRTC_CACHE_FILE_MAGIC)?;
+        file.write_all(digest.as_bytes())?;
+        file.write_all(bytes)?;
+        file.sync_data()?;
+        Ok(())
+    })();
+
+    if write_ok.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return;
+    }
+    if fs::rename(&tmp_path, &final_path).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
 }
 
 fn compile_source_to_code_object(
@@ -315,8 +476,20 @@ fn compile_source_to_code_object(
     prelude: &str,
     options: &HipOptions,
 ) -> Result<Vec<u8>, BackendError> {
-    if prelude.is_empty() {
-        imp::compile_to_code(unit_name, unit_source, options)
+    let cache_slot = resolve_cache_dir().and_then(|dir| {
+        let ver = imp::hiprtc_version().ok()?;
+        let key_hex = compute_cache_key_hex(ver, options, unit_name, prelude, unit_source);
+        Some((dir, key_hex))
+    });
+
+    if let Some((ref dir, ref key_hex)) = cache_slot
+        && let Some(cached) = read_cached_elf(dir, key_hex)
+    {
+        return Ok(cached);
+    }
+
+    let code = if prelude.is_empty() {
+        imp::compile_to_code(unit_name, unit_source, options)?
     } else {
         let mut combined = String::with_capacity(prelude.len() + 1 + unit_source.len());
         combined.push_str(prelude);
@@ -324,8 +497,13 @@ fn compile_source_to_code_object(
             combined.push('\n');
         }
         combined.push_str(unit_source);
-        imp::compile_to_code(unit_name, &combined, options)
+        imp::compile_to_code(unit_name, &combined, options)?
+    };
+
+    if let Some((ref dir, ref key_hex)) = cache_slot {
+        write_cached_elf(dir, key_hex, &code);
     }
+    Ok(code)
 }
 
 #[cfg(all(feature = "hip", target_os = "linux"))]
@@ -584,5 +762,147 @@ mod tests {
             Err(BackendError::InvalidCapability(_))
         ));
         Ok(())
+    }
+
+    #[test]
+    fn elf_cache_key_is_deterministic_and_sensitive_to_every_input() -> Result<(), BackendError> {
+        let arch1 = GfxArch::parse("gfx1151")?;
+        let arch2 = GfxArch::parse("gfx1201")?;
+        let opts_wgp = HipOptions::engine(arch1.clone());
+        let opts_cu = HipOptions::engine(arch1).with_scheduling_mode(CuSchedulingMode::Cu);
+        let opts_arch2 = HipOptions::engine(arch2);
+
+        let base = compute_cache_key_hex((7, 1), &opts_wgp, "unit_a", "prelude_a", "source_a");
+        let repeat = compute_cache_key_hex((7, 1), &opts_wgp, "unit_a", "prelude_a", "source_a");
+        assert_eq!(base, repeat);
+        assert_eq!(base.len(), 64);
+
+        let diff_ver_major =
+            compute_cache_key_hex((8, 1), &opts_wgp, "unit_a", "prelude_a", "source_a");
+        let diff_ver_minor =
+            compute_cache_key_hex((7, 2), &opts_wgp, "unit_a", "prelude_a", "source_a");
+        let diff_arch =
+            compute_cache_key_hex((7, 1), &opts_arch2, "unit_a", "prelude_a", "source_a");
+        let diff_sched = compute_cache_key_hex((7, 1), &opts_cu, "unit_a", "prelude_a", "source_a");
+        let diff_unit = compute_cache_key_hex((7, 1), &opts_wgp, "unit_b", "prelude_a", "source_a");
+        let diff_prelude =
+            compute_cache_key_hex((7, 1), &opts_wgp, "unit_a", "prelude_b", "source_a");
+        let diff_source =
+            compute_cache_key_hex((7, 1), &opts_wgp, "unit_a", "prelude_a", "source_b");
+        let diff_boundary =
+            compute_cache_key_hex((7, 1), &opts_wgp, "unit_a", "prelude_", "asource_a");
+
+        for other in [
+            diff_ver_major,
+            diff_ver_minor,
+            diff_arch,
+            diff_sched,
+            diff_unit,
+            diff_prelude,
+            diff_source,
+            diff_boundary,
+        ] {
+            assert_ne!(base, other);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn elf_cache_round_trip_and_rejects_corrupt_entries() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let arch = GfxArch::parse("gfx1151")?;
+        let key = compute_cache_key_hex(
+            (7, 0),
+            &HipOptions::engine(arch),
+            "glm_small",
+            "// prelude",
+            "// kernel",
+        );
+
+        assert!(read_cached_elf(dir.path(), &key).is_none());
+
+        let mut valid_elf = vec![0u8; 128];
+        valid_elf[..4].copy_from_slice(b"\x7fELF");
+        valid_elf[64] = 0x5a;
+        write_cached_elf(dir.path(), &key, &valid_elf);
+
+        let loaded = read_cached_elf(dir.path(), &key);
+        assert_eq!(loaded.as_deref(), Some(valid_elf.as_slice()));
+
+        // Flipping a single byte inside the cached ELF body must fail BLAKE3 verification.
+        let cached_path = dir.path().join(format!("{key}.hsaco"));
+        let mut disk_bytes = fs::read(&cached_path)?;
+        let last_idx = disk_bytes.len() - 1;
+        disk_bytes[last_idx] ^= 0x01;
+        fs::write(&cached_path, &disk_bytes)?;
+        assert!(read_cached_elf(dir.path(), &key).is_none());
+
+        // Verify no temporary files linger after atomic rename.
+        for entry in fs::read_dir(dir.path())? {
+            let name = entry?.file_name();
+            let name_str = name.to_string_lossy();
+            assert!(!name_str.starts_with(".tmp-"), "stale temp file {name_str}");
+        }
+
+        // Corrupt non-ELF file must be rejected as a miss.
+        let bad_magic_key = "1111111111111111111111111111111111111111111111111111111111111111";
+        fs::write(
+            dir.path().join(format!("{bad_magic_key}.hsaco")),
+            vec![0xaa; 128],
+        )?;
+        assert!(read_cached_elf(dir.path(), bad_magic_key).is_none());
+
+        // Truncated ELF (< 64 bytes) must be rejected on both write and read.
+        let short_key = "2222222222222222222222222222222222222222222222222222222222222222";
+        let mut short_elf = vec![0u8; 32];
+        short_elf[..4].copy_from_slice(b"\x7fELF");
+        write_cached_elf(dir.path(), short_key, &short_elf);
+        assert!(!dir.path().join(format!("{short_key}.hsaco")).exists());
+        fs::write(dir.path().join(format!("{short_key}.hsaco")), &short_elf)?;
+        assert!(read_cached_elf(dir.path(), short_key).is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn elf_cache_dir_resolution_respects_disable_values_and_fallbacks() {
+        for disabled in ["", "   ", "0", " 0 ", "off", "OFF", "Off", "false", "FALSE"] {
+            assert_eq!(
+                resolve_cache_dir_from(
+                    Some(OsStr::new(disabled)),
+                    Some(OsStr::new("/tmp/xdg")),
+                    Some(OsStr::new("/tmp/home")),
+                ),
+                None,
+                "disable value `{disabled}` must disable cache"
+            );
+        }
+
+        assert_eq!(
+            resolve_cache_dir_from(
+                Some(OsStr::new("/tmp/custom-hiprtc-cache")),
+                Some(OsStr::new("/tmp/xdg")),
+                Some(OsStr::new("/tmp/home")),
+            ),
+            Some(PathBuf::from("/tmp/custom-hiprtc-cache"))
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                resolve_cache_dir_from(
+                    None,
+                    Some(OsStr::new("/tmp/xdg-cache")),
+                    Some(OsStr::new("/tmp/home")),
+                ),
+                Some(PathBuf::from("/tmp/xdg-cache/fwe-hiprtc"))
+            );
+            assert_eq!(
+                resolve_cache_dir_from(None, Some(OsStr::new("")), Some(OsStr::new("/tmp/home")),),
+                Some(PathBuf::from("/tmp/home/.cache/fwe-hiprtc"))
+            );
+            assert_eq!(resolve_cache_dir_from(None, None, None), None);
+        }
     }
 }

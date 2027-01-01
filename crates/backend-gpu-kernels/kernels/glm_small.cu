@@ -871,7 +871,7 @@ extern "C" __global__ void fwe_glm_moe_accumulate_with_shared_f32(
 // Launch: blockDim = (32, warps_per_block, 1),
 //         gridDim  = (ceil_div(out_dim, warps_per_block), cols, 1).
 
-extern "C" __global__ void fwe_glm_gemv_f32_scaled(
+extern "C" __global__ __launch_bounds__(128) void fwe_glm_gemv_f32_scaled(
     const float* __restrict__ weights,
     const float* __restrict__ x,
     float* __restrict__ out,
@@ -888,7 +888,7 @@ extern "C" __global__ void fwe_glm_gemv_f32_scaled(
     const float* w_row = weights + row * (u64)in_dim;
     const float* x_col = x + col * (u64)in_dim;
     float acc = 0.0f;
-    #pragma unroll 4
+    #pragma unroll 8
     for (u32 i = lane; i < in_dim; i += FWE_WARP) {
         acc = fwe_fma_f32(fwe_ldg(w_row + i), fwe_ldg(x_col + i), acc);
     }
@@ -1029,7 +1029,7 @@ extern "C" __global__ __launch_bounds__(128) void fwe_glm_gemm_f32_scaled_tiled(
 // ---------- Fused RMSNorm + Q8_1 quantization: 1 CTA of 8 warps per row ----------
 // Launch: grid = (n_rows, 1, 1), block = (32, 8, 1). `n` is a positive multiple of 32.
 
-extern "C" __global__ void fwe_glm_rms_norm_q8_1(
+extern "C" __global__ __launch_bounds__(256) void fwe_glm_rms_norm_q8_1(
     const float* __restrict__ x,
     const float* __restrict__ weight,
     float* __restrict__ normed_out,
@@ -1045,31 +1045,16 @@ extern "C" __global__ void fwe_glm_rms_norm_q8_1(
     const u32 warp = threadIdx.y;
     if (row >= (u64)n_rows || n == 0u) return;
 
-    __shared__ float sm_tile[2048];
     __shared__ float sm_scale;
     const float* x_row = x + row * (u64)n;
-    const u32 tid = warp * FWE_WARP + lane;
-    const u32 stride = blockDim.y * FWE_WARP;
-
-    float acc = 0.0f;
-    for (u32 base = 0u; base < n; base += 2048u) {
-        const u32 tile_len = ((n - base) < 2048u) ? (n - base) : 2048u;
-        #pragma unroll 8
-        for (u32 off = tid; off < tile_len; off += stride) {
-            sm_tile[off] = fwe_ldg(x_row + base + off);
-        }
-        __syncthreads();
-        if (warp == 0u) {
-            #pragma unroll 8
-            for (u32 off = lane; off < tile_len; off += FWE_WARP) {
-                const float v = sm_tile[off];
-                acc = fwe_fma_f32(v, v, acc);
-            }
-        }
-        __syncthreads();
-    }
 
     if (warp == 0u) {
+        float acc = 0.0f;
+        #pragma unroll 16
+        for (u32 off = lane; off < n; off += FWE_WARP) {
+            const float v = fwe_ldg(x_row + off);
+            acc = fwe_fma_f32(v, v, acc);
+        }
         const float sum_sq = fwe_warp_reduce_sum_xor_f32(acc);
         const float inv_n = fwe_ieee_rcp_f32((float)n);
         const float mean = fwe_ieee_mul_f32(sum_sq, inv_n);
@@ -1081,14 +1066,39 @@ extern "C" __global__ void fwe_glm_rms_norm_q8_1(
     const float scale = sm_scale;
     const u32 nb = n / 32u;
     u8* y_row = y_q8_1 + row * (u64)nb * 36ull;
-    for (u32 blk = warp; blk < nb; blk += blockDim.y) {
+    float* normed_row = (write_normed != 0u) ? (normed_out + row * (u64)n) : nullptr;
+    const u32 b_stride = blockDim.y;
+    const u32 b_step = 8u * b_stride;
+    u32 blk0 = warp;
+    for (; blk0 + 7u * b_stride < nb; blk0 += b_step) {
+        float v_batch[8];
+        #pragma unroll
+        for (u32 k = 0u; k < 8u; ++k) {
+            const u32 i = (blk0 + k * b_stride) * 32u + lane;
+            float v = fwe_ieee_mul_f32(fwe_ldg(x_row + i), scale);
+            if (has_weight != 0u) {
+                v = fwe_ieee_mul_f32(v, fwe_ldg(weight + i));
+            }
+            if (write_normed != 0u) {
+                normed_row[i] = v;
+            }
+            v_batch[k] = v;
+        }
+        #pragma unroll
+        for (u32 k = 0u; k < 8u; ++k) {
+            glm_quantize_q8_1_warp(
+                v_batch[k], y_row + (u64)(blk0 + k * b_stride) * 36ull, lane
+            );
+        }
+    }
+    for (u32 blk = blk0; blk < nb; blk += b_stride) {
         const u32 i = blk * 32u + lane;
         float v = fwe_ieee_mul_f32(fwe_ldg(x_row + i), scale);
         if (has_weight != 0u) {
             v = fwe_ieee_mul_f32(v, fwe_ldg(weight + i));
         }
         if (write_normed != 0u) {
-            normed_out[row * (u64)n + (u64)i] = v;
+            normed_row[i] = v;
         }
         glm_quantize_q8_1_warp(v, y_row + (u64)blk * 36ull, lane);
     }
@@ -1097,7 +1107,7 @@ extern "C" __global__ void fwe_glm_rms_norm_q8_1(
 // ---------- Fused mHC Sinkhorn coefficients + stream collapse + RMSNorm + Q8_1 ----------
 // Launch: grid = (cols, 1, 1), block = (32, 8, 1), dynamic shared bytes = `hidden * sizeof(float)`.
 
-extern "C" __global__ void fwe_glm_hc_pre_norm_q8_1(
+extern "C" __global__ __launch_bounds__(256) void fwe_glm_hc_pre_norm_q8_1(
     const float* __restrict__ streams_cur,
     const float* __restrict__ mixes,
     const float* __restrict__ hc_scale,
@@ -1144,6 +1154,7 @@ extern "C" __global__ void fwe_glm_hc_pre_norm_q8_1(
     const float p1 = sm_pre[1];
     const float p2 = sm_pre[2];
     const float p3 = sm_pre[3];
+    #pragma unroll 4
     for (u32 elem = tid; elem < hidden; elem += stride) {
         float sum = 0.0f;
         sum = fwe_fma_f32(fwe_ldg(st_col + 0ull * (u64)hidden + elem), p0, sum);
@@ -1156,7 +1167,7 @@ extern "C" __global__ void fwe_glm_hc_pre_norm_q8_1(
 
     if (warp == 0u) {
         float acc = 0.0f;
-        #pragma unroll 8
+        #pragma unroll 16
         for (u32 i = lane; i < hidden; i += FWE_WARP) {
             const float v = sm_collapsed[i];
             acc = fwe_fma_f32(v, v, acc);
@@ -1173,7 +1184,27 @@ extern "C" __global__ void fwe_glm_hc_pre_norm_q8_1(
     const u32 nb = hidden / 32u;
     float* out_col = normed_out + col * (u64)hidden;
     u8* y_col = y_q8_1 + col * (u64)nb * 36ull;
-    for (u32 blk = warp; blk < nb; blk += blockDim.y) {
+    const u32 b_stride = blockDim.y;
+    const u32 b_step = 4u * b_stride;
+    u32 blk0 = warp;
+    for (; blk0 + 3u * b_stride < nb; blk0 += b_step) {
+        float v_batch[4];
+        #pragma unroll
+        for (u32 k = 0u; k < 4u; ++k) {
+            const u32 i = (blk0 + k * b_stride) * 32u + lane;
+            const float normed = fwe_ieee_mul_f32(sm_collapsed[i], inv_rms);
+            const float v = fwe_ieee_mul_f32(normed, fwe_ldg(norm_weight + i));
+            out_col[i] = v;
+            v_batch[k] = v;
+        }
+        #pragma unroll
+        for (u32 k = 0u; k < 4u; ++k) {
+            glm_quantize_q8_1_warp(
+                v_batch[k], y_col + (u64)(blk0 + k * b_stride) * 36ull, lane
+            );
+        }
+    }
+    for (u32 blk = blk0; blk < nb; blk += b_stride) {
         const u32 i = blk * 32u + lane;
         const float normed = fwe_ieee_mul_f32(sm_collapsed[i], inv_rms);
         const float v = fwe_ieee_mul_f32(normed, fwe_ldg(norm_weight + i));
@@ -1271,7 +1302,6 @@ extern "C" __global__ __launch_bounds__(256) void fwe_glm_hc_combine_rms_norm_q8
     const u32 warp = threadIdx.y;
     if (col >= (u64)cols || hidden == 0u) return;
 
-    __shared__ float sm_tile[2048];
     __shared__ float sm_scale;
 
     const u32 tid = warp * FWE_WARP + lane;
@@ -1296,6 +1326,7 @@ extern "C" __global__ __launch_bounds__(256) void fwe_glm_hc_combine_rms_norm_q8
     }
 
     // Step 1: 4-stream mHC combine into `streams_out`.
+    #pragma unroll 4
     for (u32 elem = tid; elem < hidden; elem += stride) {
         const float yi = fwe_ldg(y_col + elem);
         float r[GLM_HC_STREAMS];
@@ -1316,25 +1347,13 @@ extern "C" __global__ __launch_bounds__(256) void fwe_glm_hc_combine_rms_norm_q8
     __syncthreads();
 
     // Step 2: Unweighted RMSNorm + Q8_1 on `streams_out` (plain loads for intra-CTA coherence).
-    float acc = 0.0f;
-    for (u32 base = 0u; base < hc_dim; base += 2048u) {
-        const u32 tile_len = ((hc_dim - base) < 2048u) ? (hc_dim - base) : 2048u;
-        #pragma unroll 8
-        for (u32 off = tid; off < tile_len; off += stride) {
-            sm_tile[off] = out_col[base + off];
-        }
-        __syncthreads();
-        if (warp == 0u) {
-            #pragma unroll 8
-            for (u32 off = lane; off < tile_len; off += FWE_WARP) {
-                const float v = sm_tile[off];
-                acc = fwe_fma_f32(v, v, acc);
-            }
-        }
-        __syncthreads();
-    }
-
     if (warp == 0u) {
+        float acc = 0.0f;
+        #pragma unroll 16
+        for (u32 off = lane; off < hc_dim; off += FWE_WARP) {
+            const float v = out_col[off];
+            acc = fwe_fma_f32(v, v, acc);
+        }
         const float sum_sq = fwe_warp_reduce_sum_xor_f32(acc);
         const float inv_n = fwe_ieee_rcp_f32((float)hc_dim);
         const float mean = fwe_ieee_mul_f32(sum_sq, inv_n);
@@ -1343,10 +1362,28 @@ extern "C" __global__ __launch_bounds__(256) void fwe_glm_hc_combine_rms_norm_q8
     }
     __syncthreads();
 
+    // Step 3: Q8_1 quantization across all warps in register-pipelined bursts of 8 blocks.
     const float scale = sm_scale;
     const u32 nb = hc_dim / 32u;
     u8* y_row = y_q8_1 + col * (u64)nb * 36ull;
-    for (u32 blk = warp; blk < nb; blk += blockDim.y) {
+    const u32 b_stride = blockDim.y;
+    const u32 b_step = 8u * b_stride;
+    u32 blk0 = warp;
+    for (; blk0 + 7u * b_stride < nb; blk0 += b_step) {
+        float v_batch[8];
+        #pragma unroll
+        for (u32 k = 0u; k < 8u; ++k) {
+            const u32 i = (blk0 + k * b_stride) * 32u + lane;
+            v_batch[k] = fwe_ieee_mul_f32(out_col[i], scale);
+        }
+        #pragma unroll
+        for (u32 k = 0u; k < 8u; ++k) {
+            glm_quantize_q8_1_warp(
+                v_batch[k], y_row + (u64)(blk0 + k * b_stride) * 36ull, lane
+            );
+        }
+    }
+    for (u32 blk = blk0; blk < nb; blk += b_stride) {
         const u32 i = blk * 32u + lane;
         const float v = fwe_ieee_mul_f32(out_col[i], scale);
         glm_quantize_q8_1_warp(v, y_row + (u64)blk * 36ull, lane);
