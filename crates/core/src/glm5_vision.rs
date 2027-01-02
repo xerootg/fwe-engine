@@ -45,6 +45,13 @@ pub enum Glm5VisionError {
     MaxPixelsBelowMin { max_pixels: u64, min_pixels: u64 },
     /// A pixel budget is over the [`MAX_VISION_BUDGET_PIXELS`] sanity ceiling.
     MaxPixelsAboveCeiling { max_pixels: u64, ceiling: u64 },
+    /// A requested token budget (`what` names the side) is over the
+    /// [`MAX_VISION_BUDGET_PIXELS`] sanity ceiling.
+    TokenBudgetAboveCeiling {
+        what: &'static str,
+        pixels: u64,
+        ceiling: u64,
+    },
     /// A value that must be strictly positive is not.
     NonPositive(&'static str),
     /// A normalization constant is not finite.
@@ -100,6 +107,14 @@ impl fmt::Display for Glm5VisionError {
             } => write!(
                 f,
                 "image_max_pixels {max_pixels} is over the {ceiling}-pixel sanity ceiling"
+            ),
+            Self::TokenBudgetAboveCeiling {
+                what,
+                pixels,
+                ceiling,
+            } => write!(
+                f,
+                "{what} of {pixels} pixels is over the {ceiling}-pixel sanity ceiling"
             ),
             Self::NonPositive(what) => write!(f, "{what} must be positive"),
             Self::NonFinite(what) => write!(f, "{what} must be finite"),
@@ -351,14 +366,15 @@ impl Glm5VisionConfig {
         self.model_max_pixels
     }
 
-    /// Active single-frame pixel floor of the canvas budget: the checkpoint floor clamped under
-    /// the active ceiling (production `12_544`).
+    /// Active single-frame pixel floor of the canvas budget: the checkpoint floor, or the
+    /// explicit floor from [`Self::with_token_budget`], clamped under the active ceiling
+    /// (production `12_544`).
     pub const fn image_min_pixels(&self) -> u64 {
         self.image_min_pixels
     }
 
     /// Active single-frame pixel ceiling of the canvas budget: the checkpoint ceiling capped at
-    /// [`DEFAULT_MAX_IMAGE_TOKENS`] merge blocks unless [`Self::with_token_budget`] raised it
+    /// [`DEFAULT_MAX_IMAGE_TOKENS`] merge blocks unless [`Self::with_token_budget`] replaced it
     /// (production default `1_658_944`, `2_116` tokens; the checkpoint's own ceiling is
     /// `6_272_000`, 8000 tokens).
     pub const fn image_max_pixels(&self) -> u64 {
@@ -416,8 +432,9 @@ impl Glm5VisionConfig {
             .checked_mul(u64::from(tokens))
             .ok_or(Glm5VisionError::GeometryOverflow(what))?;
         if pixels > MAX_VISION_BUDGET_PIXELS {
-            return Err(Glm5VisionError::MaxPixelsAboveCeiling {
-                max_pixels: pixels,
+            return Err(Glm5VisionError::TokenBudgetAboveCeiling {
+                what,
+                pixels,
                 ceiling: MAX_VISION_BUDGET_PIXELS,
             });
         }
@@ -841,10 +858,11 @@ fn merge_block_positions(
 }
 
 /// One resampling axis: the fixed filter span, the `ksize`-capacity scratch every output
-/// coordinate rewrites, and the window of the coordinate computed last. Weights are computed
-/// one output coordinate at a time instead of materializing `out_size * ksize` entries, so an
-/// extreme downscale (a `20_000_000 x 1` strip to 28 columns) costs `ksize` scratch elements,
-/// not one table entry per source pixel.
+/// coordinate rewrites, and the window of the coordinate computed last. The vertical pass and
+/// the horizontal fallback use the scratch directly, one output coordinate at a time, so an
+/// extreme downscale (a `20_000_000 x 1` strip to 28 columns) costs `ksize` scratch elements.
+/// The horizontal pass copies each window into an `out_size * ksize` table only while that
+/// table fits [`MAX_HORIZONTAL_TABLE_ENTRIES`].
 struct AxisWindow {
     support: f64,
     ss: f64,
@@ -943,6 +961,12 @@ fn clip8(v: i32) -> u8 {
 /// for extreme downscale ratios, where the pass falls back to one window at a time.
 const MAX_HORIZONTAL_TABLE_ENTRIES: usize = 4 << 20;
 
+/// Whether the horizontal pass materializes its `out_nx * ksize` weight table and sweeps rows
+/// (`true`) or falls back to one window per column (`false`).
+fn uses_row_major_table(out_nx: usize, ksize: usize, table_cap: usize) -> bool {
+    out_nx.saturating_mul(ksize) <= table_cap
+}
+
 /// Horizontal pass: resamples width to `out_nx`, preserving height, on interleaved RGB8. When
 /// the per-column weight table is small (every non-extreme aspect), it is built once and the
 /// source is swept row by row for cache locality; otherwise each output column's window is
@@ -982,7 +1006,7 @@ fn resample_horizontal_with_table_cap(
         dst[2] = clip8(s2 >> PRECISION_BITS);
     };
 
-    if out_nx.saturating_mul(ksize) <= table_cap {
+    if uses_row_major_table(out_nx, ksize, table_cap) {
         let mut bounds = Vec::with_capacity(out_nx);
         let mut table = vec![0i32; out_nx * ksize];
         for (xx, row) in table.chunks_exact_mut(ksize).enumerate() {
@@ -1178,11 +1202,17 @@ mod tests {
         );
         assert!(matches!(
             cfg.with_token_budget(None, Some(over)),
-            Err(Glm5VisionError::MaxPixelsAboveCeiling { .. })
+            Err(Glm5VisionError::TokenBudgetAboveCeiling {
+                what: "max image tokens",
+                ..
+            })
         ));
         assert!(matches!(
             cfg.with_token_budget(Some(over), None),
-            Err(Glm5VisionError::MaxPixelsAboveCeiling { .. })
+            Err(Glm5VisionError::TokenBudgetAboveCeiling {
+                what: "min image tokens",
+                ..
+            })
         ));
         // A ceiling below the active floor clamps the floor down to it.
         let low = cfg.with_token_budget(None, Some(10))?;
@@ -1195,6 +1225,14 @@ mod tests {
         // The largest budget the sanity ceiling allows is accepted.
         let max_full = cfg.with_token_budget(None, Some(81_632))?;
         assert_eq!(max_full.image_max_pixels(), 63_999_488);
+        // An explicit floor replaces the checkpoint floor, below it or between it and the
+        // ceiling.
+        let low_floor = cfg.with_token_budget(Some(1), None)?;
+        assert_eq!(low_floor.image_min_pixels(), 784);
+        assert_eq!(low_floor.image_max_pixels(), 1_658_944);
+        let mid_floor = cfg.with_token_budget(Some(100), None)?;
+        assert_eq!(mid_floor.image_min_pixels(), 78_400);
+        assert_eq!(mid_floor.image_max_pixels(), 1_658_944);
         // Calls start from the checkpoint budget, so an earlier clamp never carries over.
         let rechained = low.with_token_budget(None, Some(8_000))?;
         assert_eq!(rechained.image_min_pixels(), 12_544);
@@ -1457,6 +1495,7 @@ mod tests {
     -> Result<(), Glm5VisionError> {
         let default_budget = production_config()?;
         let full_budget = default_budget.with_token_budget(None, Some(8_000))?;
+        let pinned_budget = default_budget.with_token_budget(Some(16), Some(16))?;
         struct GeometryCase<'a> {
             size: (u32, u32),
             budget: &'a Glm5VisionConfig,
@@ -1466,6 +1505,15 @@ mod tests {
         }
         // Canvas and content geometry computed from the reference server's canvas sizing.
         let cases = [
+            // The floor upscale lands exactly on the ceiling (112 x 112 = 12_544 with floor and
+            // ceiling both 16 tokens): the reference keeps it, since its ceiling check is strict.
+            GeometryCase {
+                size: (10, 10),
+                budget: &pinned_budget,
+                canvas: (112, 112),
+                content: (112, 112),
+                tokens: 16,
+            },
             // Aligns to exactly the pixel floor (56 x 224 = 12_544): the reference keeps the
             // aligned canvas rather than upscaling, since its floor check is strict.
             GeometryCase {
@@ -1629,6 +1677,22 @@ mod tests {
             })
         ));
         Ok(())
+    }
+
+    #[test]
+    fn horizontal_sweep_order_follows_the_table_cap() {
+        let cap = MAX_HORIZONTAL_TABLE_ENTRIES;
+        assert_eq!(cap, 4 << 20);
+        // A normal downscale (4032 to 1456 columns, ksize 13) uses the table.
+        let normal = AxisWindow::new(4032, 1456);
+        assert!(uses_row_major_table(1456, normal.weights.len(), cap));
+        // An extreme strip (20,000,000 to 28 columns) falls back to per-column windows.
+        let extreme = AxisWindow::new(20_000_000, 28);
+        assert!(!uses_row_major_table(28, extreme.weights.len(), cap));
+        // Exactly at the cap uses the table; one entry over does not.
+        assert!(uses_row_major_table(cap / 4, 4, cap));
+        assert!(!uses_row_major_table(cap / 4 + 1, 4, cap));
+        assert!(!uses_row_major_table(usize::MAX, 2, cap));
     }
 
     #[test]

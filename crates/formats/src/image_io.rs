@@ -22,8 +22,12 @@ pub const MAX_DECODED_IMAGE_SIDE: u32 = 32_768;
 
 /// Hard cap on the decoders' native pixel buffer (192 MiB), enforced before the buffer is
 /// allocated: 64 Mpx as RGB8 or L8, 48 Mpx as RGBA8 or GIF (GIF always decodes to RGBA8), and
-/// 24 Mpx as RGBA16. `into_rgb8()` conversions of non-RGB8 sources allocate a second RGB8
-/// buffer on top, so peak memory can approach twice the cap for an allowed image.
+/// 24 Mpx as RGBA16. The cap counts only that output buffer: `into_rgb8()` conversions of
+/// non-RGB8 sources allocate a second RGB8 buffer on top, and codec-internal buffers come on
+/// top of both. Measured peak memory for one decode stays near the cap for baseline JPEG and
+/// RGB PNG, about 1.8 times the cap for RGBA PNG, and up to about 3.7 times the cap (roughly
+/// 0.75 GB) for progressive JPEG and WebP at the 64 Mpx pixel cap. Size concurrent decodes
+/// for that worst case.
 pub const MAX_DECODED_ALLOC_BYTES: u64 = 192 * 1024 * 1024;
 
 /// Hard cap on decoded image pixels (64 Mpx); re-checked on the decoded image after decoding,
