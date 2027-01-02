@@ -43,7 +43,7 @@ fn cpu_vision_ops_match_sequential_bits_on_the_tiny_projector() -> Result<(), Bo
                     &weights,
                     &img,
                     precision,
-                    &mut CpuVisionOps(&mut backend),
+                    &mut CpuVisionOps::new(&mut backend),
                     &mut Glm5VisionScratch::new(),
                 )?;
                 assert_eq!(

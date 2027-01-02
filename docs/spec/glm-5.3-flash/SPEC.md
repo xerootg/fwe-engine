@@ -449,6 +449,8 @@ Tower `[hf:1546-1905]`:
 
 The fork's production servers load a separate `--mmproj`; the fork code read for this spec covers the text model only.
 
+`gelu_erf` and libm: the fork's `ggml_vec_gelu_erf_f32` calls the C library's `erff`, so its bits depend on the libm the reference build links. fwe's `erff_f32` (`crates/core/src/ggml_ops.rs`) is correctly rounded (at most 0.5 ulp) and matches CORE-MATH's `erff`, which glibc ships from 2.41 on, bit for bit. Bit parity of the projector with the fork therefore holds against a build linked to glibc >= 2.41 (or another correctly rounded `erff`). A build linked to an older libm, such as glibc 2.39, differs by a few ulps (up to about 15) on about 2 % of order-1 `gelu_erf` inputs, and the differences carry through the projector MLP. Golds whose post-norm activations stay near zero cannot show this: there `1 + erff(x / sqrt 2)` absorbs the low bits of `erff`.
+
 ## 12. What the third-party papers add
 
 - 2609.15030 (hybrid-state cache recovery for GLM-5.3-Flash, vLLM + LMCache): the 45-layer hybrid's reusable state is the MLA latent cache plus per-layer recurrent and conv states plus the indexer tails; restoring a cache for N tokens while the scheduler credits N-1 produced divergent output at generated token 11; the fix was strict-prefix lookup and exact token alignment (§2.2, Fig. 2). For fwe: a prefix snapshot must capture, at one exact token boundary, every KDA `S` and conv window, every DSA latent row, the indexer key/gate rows of the open pool and the pooled keys. A token count alone cannot reconstruct a recurrent state.

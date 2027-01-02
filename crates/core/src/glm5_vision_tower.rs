@@ -32,6 +32,11 @@
 //!   online softmax below [`crate::glm5_mla::FA_TILE`] patches and the tiled path from there on.
 //!   Neither allocates anything quadratic in the patch count.
 //! * Norm weights and biases are separate ops, each rounding on its own.
+//! * `gelu_erf` takes a correctly rounded `erff` ([`crate::ggml_ops::erff_f32`], at most 0.5 ulp,
+//!   the bits of CORE-MATH's `erff` as glibc 2.41 and later ship it). The fork calls the C
+//!   library's `erff`, so bit parity holds against a reference build linked to such a libm; a
+//!   build against an older `erff` (glibc 2.39, for one) differs by a few ulps on about 2 % of
+//!   order-1 `gelu_erf` inputs, and those differences carry through the projector MLP.
 //!
 //! The matrix products and the attention go through [`VisionMatrixOps`], so a backend can spread
 //! them over threads; every implementation must give the bits [`SequentialVisionOps`] gives.
@@ -529,14 +534,25 @@ pub fn prepare_convolution_input(
     Ok(())
 }
 
+/// Widens a `Bf16` convolution kernel to `F32` into `widened` (exactly, once per call) so every
+/// output's dot reads its row from there ([`convolve_one`]); an `F32` kernel leaves `widened`
+/// empty. The buffer keeps its capacity for the next call.
+pub fn prepare_convolution_kernel(kernel: VisionMatrix<'_>, widened: &mut Vec<f32>) {
+    widened.clear();
+    if let VisionTensorSlice::Bf16(w) = kernel.slice {
+        widened.extend(w.iter().map(|&b| bf16_to_f32(b)));
+    }
+}
+
 /// One output of a convolution: kernel row `row` against `im2col` column `col` (its `F32`
-/// values and, for an `F32` kernel, its `F16` values from [`prepare_convolution_input`]).
+/// values and, for an `F32` kernel, its `F16` values from [`prepare_convolution_input`]). A
+/// `Bf16` kernel reads its row from `widened_kernel`, filled by [`prepare_convolution_kernel`].
 pub fn convolve_one(
     kernel: VisionMatrix<'_>,
     row: usize,
     im2col_col: &[f32],
     im2col_col_f16: &[u16],
-    widened_row_scratch: &mut Vec<f32>,
+    widened_kernel: &[f32],
 ) -> Result<f32, Glm5VisionTowerError> {
     let cols = kernel.cols;
     let start = mul("kernel row", row, cols)?;
@@ -551,17 +567,16 @@ pub fn convolve_one(
                 })?;
             Ok(vec_dot_f16_f32_any_len(im2col_col_f16, w)?)
         }
-        VisionTensorSlice::Bf16(w) => {
-            let w = w
-                .get(start..start + cols)
-                .ok_or(Glm5VisionTowerError::Length {
-                    what: "kernel row",
-                    expected: start + cols,
-                    actual: w.len(),
-                })?;
-            widened_row_scratch.clear();
-            widened_row_scratch.extend(w.iter().map(|&b| bf16_to_f32(b)));
-            Ok(vec_dot_f32_any_len(im2col_col, widened_row_scratch)?)
+        VisionTensorSlice::Bf16(_) => {
+            let w =
+                widened_kernel
+                    .get(start..start + cols)
+                    .ok_or(Glm5VisionTowerError::Length {
+                        what: "widened kernel row",
+                        expected: start + cols,
+                        actual: widened_kernel.len(),
+                    })?;
+            Ok(vec_dot_f32_any_len(im2col_col, w)?)
         }
     }
 }
@@ -600,7 +615,8 @@ pub fn check_attention(
 
 /// Gathers keys and values head-major (`[head][patch][d_head]`) into `k_out` and `v_out`, rounded
 /// to `F16` (and widened back, exactly) for [`VisionAttnPrecision::F16Kv`]: the `ggml_cast` of
-/// the fork's projector. Call after [`check_attention`].
+/// the fork's projector. `k` and `v` are `[n_patches][n_heads * d_head]`; zero heads, a zero head
+/// width or a length mismatch is refused. The output buffers keep their capacity.
 #[allow(clippy::too_many_arguments)]
 pub fn gather_head_major_kv(
     k: &[f32],
@@ -611,21 +627,31 @@ pub fn gather_head_major_kv(
     precision: VisionAttnPrecision,
     k_out: &mut Vec<f32>,
     v_out: &mut Vec<f32>,
-) {
-    let width = n_heads * d_head;
+) -> Result<(), Glm5VisionTowerError> {
+    if n_heads == 0 {
+        return Err(Glm5VisionTowerError::ZeroSize("attention heads"));
+    }
+    if d_head == 0 {
+        return Err(Glm5VisionTowerError::ZeroSize("attention head width"));
+    }
+    let width = mul("attention width", n_heads, d_head)?;
+    let len = mul("attention rows", width, n_patches)?;
+    check_len("attention keys", len, k.len())?;
+    check_len("attention values", len, v.len())?;
     let round = |x: f32| match precision {
         VisionAttnPrecision::F16Kv => f16_to_f32(f32_to_f16(x)),
         VisionAttnPrecision::F32 => x,
     };
     for (src, dst) in [(k, &mut *k_out), (v, &mut *v_out)] {
         dst.clear();
-        dst.reserve(n_patches * width);
+        dst.reserve(len);
         for h in 0..n_heads {
-            for row in src.chunks_exact(width).take(n_patches) {
+            for row in src.chunks_exact(width) {
                 dst.extend(row[h * d_head..(h + 1) * d_head].iter().map(|&x| round(x)));
             }
         }
     }
+    Ok(())
 }
 
 /// Per-query scratch of the tiled attention path: one tile's scores and its value rows.
@@ -641,8 +667,38 @@ impl VisionAttnTile {
     pub fn new(d_head: usize) -> Self {
         Self {
             kq: [0.0; FA_TILE],
-            rows: vec![0.0; FA_TILE * d_head],
+            rows: vec![0.0; FA_TILE.saturating_mul(d_head)],
         }
+    }
+
+    /// Values of buffer capacity held (the score row is inline).
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.rows.capacity()
+    }
+
+    /// The head width this tile serves.
+    #[must_use]
+    pub const fn head_width(&self) -> usize {
+        self.rows.len() / FA_TILE
+    }
+
+    /// Resizes the tile for heads of `d_head` values, keeping its capacity (it only allocates
+    /// when `d_head` grows past every earlier width).
+    pub fn set_head_width(&mut self, d_head: usize) -> Result<(), Glm5VisionTowerError> {
+        let len = mul("attention tile", FA_TILE, d_head)?;
+        self.rows
+            .try_reserve_exact(len.saturating_sub(self.rows.len()))
+            .map_err(|_| Glm5VisionTowerError::Overflow("attention tile"))?;
+        self.rows.resize(len, 0.0);
+        Ok(())
+    }
+}
+
+impl Default for VisionAttnTile {
+    /// An empty tile; size it with [`Self::set_head_width`].
+    fn default() -> Self {
+        Self::new(0)
     }
 }
 
@@ -675,10 +731,18 @@ pub fn attend_one_query(
     out: &mut [f32],
 ) -> Result<(), Glm5VisionTowerError> {
     let d = q.len();
+    if d == 0 {
+        return Err(Glm5VisionTowerError::ZeroSize("attention head width"));
+    }
     check_len("attention output head", d, out.len())?;
-    check_len("attention key head", n_patches * d, k_head.len())?;
-    check_len("attention value head", n_patches * d, v_head.len())?;
-    check_len("attention tile", FA_TILE * d, tile.rows.len())?;
+    let head_len = mul("attention head", n_patches, d)?;
+    check_len("attention key head", head_len, k_head.len())?;
+    check_len("attention value head", head_len, v_head.len())?;
+    check_len(
+        "attention tile",
+        mul("attention tile", FA_TILE, d)?,
+        tile.rows.len(),
+    )?;
     out.fill(0.0);
     let mut sum = 0.0_f32;
     let mut max = f32::NEG_INFINITY;
@@ -775,11 +839,12 @@ fn dot_f16_keys(key: &[f32], q: &[f32]) -> Result<f32, OpError> {
 }
 
 /// The single-threaded reference implementation of [`VisionMatrixOps`], with its own reusable
-/// key and value buffers.
+/// key, value, attention-tile and widened-kernel buffers.
 #[derive(Debug, Clone, Default)]
 pub struct SequentialVisionOps {
     k_heads: Vec<f32>,
     v_heads: Vec<f32>,
+    tile: VisionAttnTile,
     widened: Vec<f32>,
 }
 
@@ -827,6 +892,7 @@ impl VisionMatrixOps for SequentialVisionOps {
     ) -> Result<(), Glm5VisionTowerError> {
         check_convolution(kernel, im2col, n_cols, f16_scratch, out)?;
         prepare_convolution_input(kernel, im2col, f16_scratch)?;
+        prepare_convolution_kernel(kernel, &mut self.widened);
         let (cols, rows) = (kernel.cols, kernel.rows);
         for (c, out_col) in out.chunks_exact_mut(rows).enumerate() {
             let x = &im2col[c * cols..(c + 1) * cols];
@@ -835,7 +901,7 @@ impl VisionMatrixOps for SequentialVisionOps {
                 VisionTensorSlice::Bf16(_) => &[][..],
             };
             for (r, o) in out_col.iter_mut().enumerate() {
-                *o = convolve_one(kernel, r, x, xh, &mut self.widened)?;
+                *o = convolve_one(kernel, r, x, xh, &self.widened)?;
             }
         }
         Ok(())
@@ -863,9 +929,9 @@ impl VisionMatrixOps for SequentialVisionOps {
             precision,
             &mut self.k_heads,
             &mut self.v_heads,
-        );
+        )?;
+        self.tile.set_head_width(d_head)?;
         let head_len = n_patches * d_head;
-        let mut tile = VisionAttnTile::new(d_head);
         for (p, out_row) in out.chunks_exact_mut(n_heads * d_head).enumerate() {
             let q_row = &q[p * n_heads * d_head..(p + 1) * n_heads * d_head];
             for (h, out_head) in out_row.chunks_exact_mut(d_head).enumerate() {
@@ -876,7 +942,7 @@ impl VisionMatrixOps for SequentialVisionOps {
                     n_patches,
                     scale,
                     precision,
-                    &mut tile,
+                    &mut self.tile,
                     out_head,
                 )?;
             }
@@ -1265,7 +1331,13 @@ impl OwnedGlm5VisionTower {
     }
 }
 
-/// Reusable activations of one encoding; buffers grow to the largest image seen and are kept.
+/// Reusable activations of one encoding.
+///
+/// Each call resizes the buffers to the image at hand without releasing capacity: they grow to
+/// the largest image seen and stay allocated for reuse (about 1 GB at the real tower's largest
+/// canvas), and a call at the same or a smaller size allocates nothing. Values are not re-zeroed
+/// between calls; every buffer is fully written before it is read. Keep one per encoding thread
+/// and drop it to give the memory back.
 #[derive(Debug, Clone, Default)]
 pub struct Glm5VisionScratch {
     im2col: Vec<f32>,
@@ -1317,15 +1389,27 @@ impl Glm5VisionScratch {
     }
 }
 
-fn resize(buf: &mut Vec<f32>, len: usize) {
-    buf.clear();
-    buf.resize(len, 0.0);
+/// Sets `buf` to `len` elements, keeping its capacity; only elements beyond the old length are
+/// zeroed (every caller overwrites the whole buffer before reading it).
+fn resize<T: Copy + Default>(buf: &mut Vec<T>, len: usize) {
+    buf.resize(len, T::default());
 }
 
-fn resize_u16(buf: &mut Vec<u16>, len: usize) {
-    if buf.len() < len {
-        buf.resize(len, 0);
-    }
+/// Values the `Bf16` activation scratch must hold: the largest input of any projection, over the
+/// patches (`n_embd` for `qkv` and `attn_out`, `ff` for `ffn_down`) and over the output tokens
+/// (`proj_dim` for `fc` and the projector's `up`/`gate`, `merger_ffn` for its `down`).
+fn bf16_scratch_len(
+    n_patches: usize,
+    n_tokens: usize,
+    n_embd: usize,
+    ff: usize,
+    proj_dim: usize,
+    merger_ffn: usize,
+) -> Result<usize, Glm5VisionTowerError> {
+    Ok(mul("bf16 scratch", n_patches, n_embd)?
+        .max(mul("bf16 scratch", n_patches, ff)?)
+        .max(mul("bf16 scratch", n_tokens, proj_dim)?)
+        .max(mul("bf16 scratch", n_tokens, merger_ffn)?))
 }
 
 /// Preprocesses `img` with the weights' configuration ([`preprocess_glm5_image`]) and encodes it
@@ -1422,7 +1506,7 @@ pub fn encode_glm5_preprocessed_image<O: VisionMatrixOps + ?Sized>(
         }
     }
     let x_len = mul("hidden states", n_patches, n)?;
-    resize_u16(&mut scratch.im2col_f16, n_patches * kdim);
+    resize(&mut scratch.im2col_f16, mul("im2col", n_patches, kdim)?);
     resize(&mut scratch.x, x_len);
     resize(&mut scratch.normed, x_len);
     ops.convolve_columns(
@@ -1447,12 +1531,10 @@ pub fn encode_glm5_preprocessed_image<O: VisionMatrixOps + ?Sized>(
     }
 
     // 2. Vision transformer blocks.
-    let bf16_len = [n, ff, p, mf]
-        .iter()
-        .map(|&c| n_patches * c)
-        .max()
-        .unwrap_or(0);
-    resize_u16(&mut scratch.bf16, bf16_len);
+    resize(
+        &mut scratch.bf16,
+        bf16_scratch_len(n_patches, n_tokens, n, ff, p, mf)?,
+    );
     resize(&mut scratch.qkv, mul("qkv", x_len, 3)?);
     resize(&mut scratch.q, x_len);
     resize(&mut scratch.k, x_len);
@@ -1608,7 +1690,10 @@ pub fn encode_glm5_preprocessed_image<O: VisionMatrixOps + ?Sized>(
             }
         }
     }
-    resize_u16(&mut scratch.im2col_f16, n_tokens * merge_cols);
+    resize(
+        &mut scratch.im2col_f16,
+        mul("merger im2col", n_tokens, merge_cols)?,
+    );
     let out_len = mul("projector output", n_tokens, p)?;
     resize(&mut scratch.merged, out_len);
     ops.convolve_columns(
@@ -1679,10 +1764,11 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    /// Patch 2, merge 2, width 8 in two heads of 4, one block, projection 8.
-    fn tiny_config() -> Result<Glm5VisionConfig, Glm5VisionError> {
+    /// Patch 2, merge 2, width 8 in two heads of 4, one block, projection 8, projector MLP
+    /// `merger_ffn` wide.
+    fn tiny_config(merger_ffn: u32) -> Result<Glm5VisionConfig, Glm5VisionError> {
         Glm5VisionConfig::new(
-            2, 2, 16, 8, 8, 1, 2, 8, 8, 16, 4096, 10.0, 1e-6, 10_000.0, [0.0; 3], [1.0; 3],
+            2, 2, 16, 8, 8, 1, 2, 8, merger_ffn, 16, 4096, 10.0, 1e-6, 10_000.0, [0.0; 3], [1.0; 3],
         )
     }
 
@@ -1705,9 +1791,17 @@ mod tests {
         seed: u64,
         quiet_blocks: bool,
     ) -> Result<OwnedGlm5VisionTower, Box<dyn std::error::Error>> {
-        let cfg = tiny_config()?;
+        tiny_tower_with_merger_ffn(seed, quiet_blocks, 8)
+    }
+
+    fn tiny_tower_with_merger_ffn(
+        seed: u64,
+        quiet_blocks: bool,
+        mf: usize,
+    ) -> Result<OwnedGlm5VisionTower, Box<dyn std::error::Error>> {
+        let cfg = tiny_config(u32::try_from(mf)?)?;
         let mut rng = SplitMix64::new(seed);
-        let (n, f, p, mf, hd) = (8, 8, 8, 8, 4);
+        let (n, f, p, hd) = (8, 8, 8, 4);
         let mut mat = |rows: usize, cols: usize, bf16: bool, zero: bool| {
             let v = if zero {
                 vec![0.0; rows * cols]
@@ -2200,6 +2294,157 @@ mod tests {
             VisionVector::new(VisionTensorSlice::Bf16(&[])),
             Err(Glm5VisionTowerError::ZeroSize(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn attention_helpers_refuse_zero_widths() -> TestResult {
+        let mut tile = VisionAttnTile::new(0);
+        let mut out = [0.0_f32; 0];
+        assert_eq!(
+            attend_one_query(
+                &[],
+                &[],
+                &[],
+                0,
+                1.0,
+                VisionAttnPrecision::F16Kv,
+                &mut tile,
+                &mut out
+            ),
+            Err(Glm5VisionTowerError::ZeroSize("attention head width"))
+        );
+        assert_eq!(
+            attend_one_query(
+                &[],
+                &[],
+                &[],
+                3,
+                1.0,
+                VisionAttnPrecision::F32,
+                &mut tile,
+                &mut out
+            ),
+            Err(Glm5VisionTowerError::ZeroSize("attention head width"))
+        );
+        // A tile sized for another width is refused, not indexed out of bounds.
+        let mut out = [0.0_f32; 4];
+        assert!(matches!(
+            attend_one_query(
+                &[1.0; 4],
+                &[1.0; 4],
+                &[1.0; 4],
+                1,
+                1.0,
+                VisionAttnPrecision::F32,
+                &mut tile,
+                &mut out
+            ),
+            Err(Glm5VisionTowerError::Length {
+                what: "attention tile",
+                ..
+            })
+        ));
+        tile.set_head_width(4)?;
+        assert_eq!(tile.head_width(), 4);
+        attend_one_query(
+            &[1.0; 4],
+            &[1.0; 4],
+            &[2.0; 4],
+            1,
+            1.0,
+            VisionAttnPrecision::F32,
+            &mut tile,
+            &mut out,
+        )?;
+        assert_eq!(out, [2.0; 4]);
+
+        let (mut k_out, mut v_out) = (Vec::new(), Vec::new());
+        for (heads, d_head, what) in [
+            (0, 4, "attention heads"),
+            (2, 0, "attention head width"),
+            (0, 0, "attention heads"),
+        ] {
+            assert_eq!(
+                gather_head_major_kv(
+                    &[],
+                    &[],
+                    0,
+                    heads,
+                    d_head,
+                    VisionAttnPrecision::F16Kv,
+                    &mut k_out,
+                    &mut v_out
+                ),
+                Err(Glm5VisionTowerError::ZeroSize(what))
+            );
+        }
+        assert!(matches!(
+            gather_head_major_kv(
+                &[0.0; 7],
+                &[0.0; 8],
+                1,
+                2,
+                4,
+                VisionAttnPrecision::F32,
+                &mut k_out,
+                &mut v_out
+            ),
+            Err(Glm5VisionTowerError::Length {
+                what: "attention keys",
+                ..
+            })
+        ));
+        assert!(matches!(
+            gather_head_major_kv(
+                &[0.0; 4],
+                &[0.0; 4],
+                usize::MAX,
+                2,
+                4,
+                VisionAttnPrecision::F32,
+                &mut k_out,
+                &mut v_out
+            ),
+            Err(Glm5VisionTowerError::Overflow(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn bf16_scratch_holds_exactly_the_largest_projection_input() -> TestResult {
+        // merger_ffn 64 over 8 patch channels: the old per-patch sizing would ask for
+        // n_patches * 64, the largest real input is n_tokens * 64 = n_patches * 16.
+        let tower = tiny_tower_with_merger_ffn(9, false, 64)?;
+        let weights = tower.weights();
+        let (n, ff, p, mf) = (8, 8, 8, 64);
+        let mut ops = SequentialVisionOps::new();
+        let mut scratch = Glm5VisionScratch::new();
+        let mut first_capacity = 0;
+        for (w, h) in [(20, 12), (8, 8)] {
+            let pre = preprocess_glm5_image(&test_image(w, h)?, weights.config())?;
+            let n_tokens = pre.n_output_tokens() as usize;
+            let n_patches = n_tokens * 4;
+            encode_glm5_preprocessed_image(
+                &weights,
+                &pre,
+                VisionAttnPrecision::F16Kv,
+                &mut ops,
+                &mut scratch,
+            )?;
+            let want = (n_patches * n)
+                .max(n_patches * ff)
+                .max(n_tokens * p)
+                .max(n_tokens * mf);
+            assert_eq!(scratch.bf16.len(), want, "{w}x{h}");
+            assert!(want < n_patches * mf);
+            if first_capacity == 0 {
+                first_capacity = scratch.bf16.capacity();
+            } else {
+                // A smaller image shrinks the length and keeps the capacity.
+                assert_eq!(scratch.bf16.capacity(), first_capacity);
+            }
+        }
         Ok(())
     }
 }

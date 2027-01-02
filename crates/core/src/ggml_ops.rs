@@ -283,6 +283,12 @@ pub const SQRT_2_INV: f32 = 0.707_106_77_f32;
 /// (fdlibm's `s_erf.c` rational approximations, well under one `f64` ulp) and rounded to `f32`
 /// once. `±0` is returned unchanged, a NaN comes back as a quiet NaN, and `erff` saturates to
 /// `±1` for `|x| >= 4` (where `1 - erf(|x|)` is below half an `f32` ulp of 1).
+///
+/// Correctly rounded means at most 0.5 ulp: the bits of CORE-MATH's `erff`, which glibc ships
+/// from 2.41 on. Older libm `erff` implementations (glibc 2.39, for one) are not correctly
+/// rounded and differ from this by a few ulps on a few percent of order-1 inputs, so `gelu_erf`
+/// matches the fork bit for bit only when the fork links a correctly rounded `erff`
+/// (`docs/spec/glm-5.3-flash/SPEC.md` §11).
 #[must_use]
 pub fn erff_f32(x: f32) -> f32 {
     if x.is_nan() {

@@ -2270,6 +2270,10 @@ impl Drop for Glm5Cache {
 
 /// Projected image embeddings waiting to replace `<|image|>` placeholder tokens during prefill,
 /// consumed one `[hidden]` row per placeholder, in order, across prefill chunks.
+///
+/// The cursor has no rewind of its own: `Clone` it to save its progress next to a
+/// rollback point or a [`Glm5PrefixSnapshot`] ([`Glm5Runner::restore_prefix_snapshot`]), and
+/// restore the clone together with the sequence state.
 #[derive(Debug, Clone)]
 pub struct ImageEmbeddingCursor<'a> {
     embeddings: &'a [f32],
@@ -2379,6 +2383,11 @@ struct PassColumns<'a> {
 
 /// Writes column `tok`'s input embedding into `dst`: the next image row when `tok` is the
 /// image placeholder (advancing `placed`), the token embedding otherwise.
+///
+/// Running out of rows is a defence-in-depth guard only: the public entry point counts the
+/// placeholders against the remaining rows before the pass, so this cannot fire from there. If
+/// it ever does, the numbers are within the pass (rows handed to this pass, placeholders seen so
+/// far in it) and the trunk pass fails like any other mid-pass error, poisoning the cache.
 fn embed_column<W: Glm5WeightProvider + ?Sized>(
     weights: &W,
     tok: u32,
@@ -2757,11 +2766,13 @@ impl Glm5Runner {
     /// instead of a token embedding, on the CPU path and on a GPU trunk alike. The placeholder id
     /// itself is accepted even when it lies outside the vocabulary.
     ///
-    /// Everything is checked before any state changes: the rows' width must be the model's
-    /// hidden width and the chunk may not hold more placeholders than rows remain
-    /// ([`Glm5RunnerError::ImageTokenCountMismatch`], which leaves the sequence usable). `images`
-    /// advances past the placed rows only when the chunk succeeds, so a prompt may be split into
-    /// chunks anywhere, including inside an image's placeholder run.
+    /// The image rows are checked before the pass touches the sequence: the rows' width must be
+    /// the model's hidden width and the chunk may not hold more placeholders than rows remain
+    /// ([`Glm5RunnerError::ImageTokenCountMismatch`], which leaves the sequence usable; like any
+    /// rejected pass it clears the previous pass's stage digests). `images` advances past the
+    /// placed rows only when the chunk succeeds, so a prompt may be split into chunks anywhere,
+    /// including inside an image's placeholder run; a pass that fails midway poisons the cache
+    /// and leaves `images` where it was.
     pub fn forward_prefill_chunk_with_images<W: Glm5WeightProvider + ?Sized>(
         &mut self,
         weights: &mut W,
@@ -7728,6 +7739,21 @@ mod state_stream_tests {
     struct DigestTrunk {
         digest: u64,
         columns: Vec<Vec<f32>>,
+        /// Prefill passes run so far.
+        calls: usize,
+        /// The prefill pass (counted from 1) that fails instead of running.
+        fail_on_call: Option<usize>,
+    }
+
+    impl DigestTrunk {
+        fn new(fail_on_call: Option<usize>) -> Self {
+            Self {
+                digest: fwe_core::digest::FORK_FNV_BASIS,
+                columns: Vec::new(),
+                calls: 0,
+                fail_on_call,
+            }
+        }
     }
 
     impl Glm5GpuTrunk for DigestTrunk {
@@ -7755,6 +7781,10 @@ mod state_stream_tests {
             last_logits_out: Option<&mut [f32]>,
             _stage_out: Option<&mut Vec<(StageId, u64)>>,
         ) -> Result<(u64, u64), Glm5RunnerError> {
+            self.calls += 1;
+            if self.fail_on_call == Some(self.calls) {
+                return Err(Glm5RunnerError::ConfigMismatch);
+            }
             let hidden = last_hc_mean.len().max(1);
             for (col, out) in embeddings
                 .chunks_exact(hidden)
@@ -7894,10 +7924,7 @@ mod state_stream_tests {
         let run = |chunk: usize| -> Result<(Vec<f32>, DigestTrunk), Box<dyn std::error::Error>> {
             let mut weights = DigestTrunkWeights {
                 inner: SyntheticGlm5Weights::new(cfg.clone())?,
-                trunk: DigestTrunk {
-                    digest: fwe_core::digest::FORK_FNV_BASIS,
-                    columns: Vec::new(),
-                },
+                trunk: DigestTrunk::new(None),
             };
             let mut runner = Glm5Runner::new_gpu_boxed(cfg.clone(), 64, KvPrecision::F16)?;
             let mut cursor = ImageEmbeddingCursor::for_glm5(&rows, hidden)?;
@@ -7925,6 +7952,132 @@ mod state_stream_tests {
             }
         }
         assert_eq!(row, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn image_prefill_failing_midway_poisons_the_cache_and_keeps_the_cursor() -> TestResult {
+        let cfg = tiny_test_config(4, 1, 0)?;
+        let hidden = cfg.hidden();
+        let img = GLM5_IMAGE_TOKEN_ID;
+        let rows = image_rows(4, hidden);
+        let mut weights = DigestTrunkWeights {
+            inner: SyntheticGlm5Weights::new(cfg.clone())?,
+            trunk: DigestTrunk::new(Some(2)),
+        };
+        let mut runner = Glm5Runner::new_gpu_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut cursor = ImageEmbeddingCursor::for_glm5(&rows, hidden)?;
+        runner.forward_prefill_chunk_with_images(
+            &mut weights,
+            &[7, img, img],
+            &mut cursor,
+            false,
+        )?;
+        assert_eq!(cursor.consumed_tokens(), 2);
+        assert_eq!(runner.seq.cache().seq_len(), 3);
+
+        // The second pass passes every pre-check, then the trunk fails inside it.
+        let second = [img, 8, img];
+        assert!(matches!(
+            runner.forward_prefill_chunk_with_images(&mut weights, &second, &mut cursor, true),
+            Err(Glm5RunnerError::ConfigMismatch)
+        ));
+        assert_eq!(weights.trunk.calls, 2);
+        assert_eq!(
+            cursor.consumed_tokens(),
+            2,
+            "cursor advanced by a failed pass"
+        );
+        assert_eq!(runner.seq.cache().seq_len(), 3);
+        assert!(runner.seq.cache().poisoned);
+
+        // A retry is refused as poisoned and still does not move the cursor or reach the trunk.
+        assert!(matches!(
+            runner.forward_prefill_chunk_with_images(&mut weights, &second, &mut cursor, true),
+            Err(Glm5RunnerError::CachePoisoned)
+        ));
+        assert_eq!(weights.trunk.calls, 2);
+        assert_eq!(cursor.consumed_tokens(), 2);
+        assert_eq!(runner.seq.cache().seq_len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn image_prefill_follows_a_custom_placeholder_id() -> TestResult {
+        let cfg = tiny_test_config(4, 1, 0)?;
+        let hidden = cfg.hidden();
+        let custom = 6_u32;
+        assert_ne!(custom, GLM5_IMAGE_TOKEN_ID);
+        assert!((custom as usize) < cfg.vocab_size());
+        let glm5 = GLM5_IMAGE_TOKEN_ID;
+        let rows = image_rows(3, hidden);
+        let mut weights = SyntheticGlm5Weights::new(cfg.clone())?;
+
+        // The same prompt spelled with the default placeholder is the reference.
+        let mut reference = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut cursor = ImageEmbeddingCursor::for_glm5(&rows, hidden)?;
+        let want = prefill_with_images(
+            &mut reference,
+            &mut weights,
+            &[1, glm5, glm5, 2, glm5, 3],
+            &mut cursor,
+            6,
+        )?;
+
+        let tokens = [1, custom, custom, 2, custom, 3];
+        let mut runner = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut cursor = ImageEmbeddingCursor::new(&rows, hidden, custom)?;
+        assert_eq!(cursor.image_token_id(), custom);
+        let got = prefill_with_images(&mut runner, &mut weights, &tokens, &mut cursor, 4)?;
+        cursor.require_exhausted()?;
+        assert_eq!(
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        // With other rows the custom placeholders change the logits: they are scattered, not
+        // embedded as token 6.
+        let other: Vec<f32> = rows.iter().map(|v| -v).collect();
+        let mut flipped = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut cursor = ImageEmbeddingCursor::new(&other, hidden, custom)?;
+        assert_ne!(
+            prefill_with_images(&mut flipped, &mut weights, &tokens, &mut cursor, 6)?,
+            want
+        );
+
+        // Placeholders are counted by the cursor's id: three against two rows is refused before
+        // the pass, without poisoning, and the default id is no placeholder here.
+        let mut runner = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut cursor = ImageEmbeddingCursor::new(&rows[..2 * hidden], hidden, custom)?;
+        assert!(matches!(
+            runner.forward_prefill_chunk_with_images(
+                &mut weights,
+                &[custom, custom, custom],
+                &mut cursor,
+                false
+            ),
+            Err(Glm5RunnerError::ImageTokenCountMismatch {
+                expected_tokens: 2,
+                actual_tokens: 3
+            })
+        ));
+        assert_eq!(cursor.consumed_tokens(), 0);
+        assert_eq!(runner.seq.cache().seq_len(), 0);
+        assert!(!runner.seq.cache().poisoned);
+        assert!(
+            runner
+                .forward_prefill_chunk_with_images(&mut weights, &[1, glm5], &mut cursor, false)
+                .is_err()
+        );
+        assert_eq!(cursor.consumed_tokens(), 0);
+        assert_eq!(runner.seq.cache().seq_len(), 0);
+        runner.forward_prefill_chunk_with_images(
+            &mut weights,
+            &[custom, custom],
+            &mut cursor,
+            false,
+        )?;
+        assert!(cursor.is_exhausted());
+        assert_eq!(runner.seq.cache().seq_len(), 2);
         Ok(())
     }
 }
