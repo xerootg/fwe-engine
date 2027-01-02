@@ -6,9 +6,12 @@
 //! set (patch 14, spatial merge 2, clamped SwiGLU, the pixel budget, the CLIP normalization
 //! constants), the exact tensor names and GGML dimension order of the vision tower and merger,
 //! and the storage type per tensor role — the patch embeddings and the spatial-merge
-//! convolution are `F32` (the conversion forces those dense kernels wide), every other tensor is
-//! `Bf16`. Only the widths shrink: 2 blocks, embedding 64, one head of 64, merger FFN 384, and a
-//! projection width equal to the tiny text model's hidden size so the projector pairs with it.
+//! convolution are `F32` (the conversion forces those dense kernels wide), every vector (norm
+//! weights and biases) is `F32` as the conversion writes every one-dimensional tensor, and every
+//! other matrix is `Bf16`. The reference CPU backend has no `F32 + Bf16` add or multiply, so a
+//! `Bf16` vector would not even run there. Only the widths shrink: 2 blocks, embedding 64, one
+//! head of 64, merger FFN 384, and a projection width equal to the tiny text model's hidden size
+//! so the projector pairs with it.
 //!
 //! Tensor values are uniform draws from a seeded `SplitMix64`, so the bytes are identical on
 //! every machine.
@@ -44,6 +47,66 @@ pub mod vision_shape {
     pub const IMAGE_MIN_PIXELS: u64 = 16 * (PATCH_SIZE * SPATIAL_MERGE_SIZE).pow(2);
     /// Single-frame pixel ceiling of the token budget (8000 output tokens' worth, unchanged).
     pub const IMAGE_MAX_PIXELS: u64 = 8000 * (PATCH_SIZE * SPATIAL_MERGE_SIZE).pow(2);
+}
+
+/// [`crate::fnv1a64`] of the bytes [`tiny_glm5v_mmproj_gguf`] returns. The image golds are only
+/// valid for these bytes.
+pub const TINY_MMPROJ_FORK_FNV: u64 = 0xd689_c905_eb50_a984;
+
+/// One image gold: the fork's `mtmd` embeddings of [`synthetic_rgb`]`(width, height)` through
+/// [`tiny_glm5v_mmproj_gguf`] (`tools/glm5-ref/mmprojdump.cpp`, aarch64 CPU build at
+/// [`crate::FORK_COMMIT`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageGold {
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Embedding rows (`<|image|>` placeholders) the image becomes.
+    pub tokens: usize,
+    /// [`crate::fnv1a64`] of the embeddings' little-endian `f32` bytes.
+    pub fnv: u64,
+}
+
+/// The fork's embeddings of three synthetic images: the pixel floor, a wide image and a tall one
+/// (both resized up to the floor's pixel count, with black canvas padding). Generated with an
+/// `aarch64-linux-gnu` build linked to glibc 2.44 (CORE-MATH correctly rounded `erff`; the tiny
+/// projector's `1 / sqrt(256)` post-norm scale keeps `gelu_erf` inputs near zero, so glibc 2.39
+/// produces the same digests).
+pub const IMAGE_GOLDS: [ImageGold; 3] = [
+    ImageGold {
+        width: 28,
+        height: 28,
+        tokens: 16,
+        fnv: 0x31e9_0b71_21f2_ebfa,
+    },
+    ImageGold {
+        width: 60,
+        height: 40,
+        tokens: 20,
+        fnv: 0x9833_7126_e57a_71a5,
+    },
+    ImageGold {
+        width: 56,
+        height: 84,
+        tokens: 20,
+        fnv: 0x4f6e_35f0_bcca_85dd,
+    },
+];
+
+/// Packed RGB bytes of the synthetic test image: pixel `(x, y)`, channel `c` is
+/// `(37 x + 101 y + 67 c + (x y) mod 251) mod 256`.
+#[must_use]
+pub fn synthetic_rgb(width: u32, height: u32) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..3 {
+                rgb.push(((x * 37 + y * 101 + c * 67 + (x * y) % 251) & 255) as u8);
+            }
+        }
+    }
+    rgb
 }
 
 /// Builds the tiny `glm5v` mmproj GGUF in memory.
@@ -245,18 +308,31 @@ fn u32_of(v: u64) -> Result<u32, GgufError> {
     u32::try_from(v).map_err(|_| GgufError::SizeOverflow)
 }
 
-/// A Bf16 tensor of uniform values in `[-rms, rms)` with `rms = 1 / sqrt(fan_in)`, so any
-/// consumer sees activations of order one.
+/// A tensor of uniform values in `[-rms, rms)` with `rms = 1 / sqrt(fan_in)`, so any consumer
+/// sees activations of order one. Matrices are stored `Bf16`; vectors (one dimension) are stored
+/// `F32`, as the conversion writes every one-dimensional tensor.
 fn bf16_tensor(rng: &mut Generator, name: String, dims: &[u64]) -> OwnedTensor {
     let n: u64 = dims.iter().product();
     let rms = 1.0 / (dims[0] as f32).sqrt();
+    let vector = dims.len() == 1;
     let payload = (0..n)
-        .flat_map(|_| f32_to_bf16(rms * (2.0 * rng.unit() - 1.0)).to_le_bytes())
+        .flat_map(|_| {
+            let v = rms * (2.0 * rng.unit() - 1.0);
+            if vector {
+                v.to_le_bytes().to_vec()
+            } else {
+                f32_to_bf16(v).to_le_bytes().to_vec()
+            }
+        })
         .collect();
     OwnedTensor {
         name,
         dims: dims.to_vec(),
-        ggml_type: GgmlType::Bf16,
+        ggml_type: if vector {
+            GgmlType::F32
+        } else {
+            GgmlType::Bf16
+        },
         payload,
     }
 }
@@ -322,6 +398,7 @@ mod tests {
         assert_eq!(spec.patch_embd().ggml_type(), GgmlType::F32);
         assert_eq!(spec.patch_embd_alt().ggml_type(), GgmlType::F32);
         assert_eq!(spec.patch_embd_bias().dims(), &[64]);
+        assert_eq!(spec.patch_embd_bias().ggml_type(), GgmlType::F32);
         assert_eq!(spec.blocks().len(), 2);
         let blk = &spec.blocks()[1];
         assert_eq!(blk.attn_qkv().dims(), &[64, 192]);
@@ -330,11 +407,16 @@ mod tests {
         assert_eq!(blk.ffn_down().dims(), &[128, 64]);
         assert_eq!(blk.ffn_down_bias().dims(), &[64]);
         assert_eq!(blk.attn_qkv().ggml_type(), GgmlType::Bf16);
+        assert_eq!(blk.attn_qkv_bias().ggml_type(), GgmlType::F32);
+        assert_eq!(blk.attn_q_norm().ggml_type(), GgmlType::F32);
+        assert_eq!(blk.ln1().ggml_type(), GgmlType::F32);
         assert_eq!(spec.patch_merger().dims(), &[2, 2, 64, 256]);
         assert_eq!(spec.patch_merger().ggml_type(), GgmlType::F32);
         assert_eq!(spec.patch_merger_bias().dims(), &[256]);
         assert_eq!(spec.fc().dims(), &[256, 256]);
         assert_eq!(spec.post_norm().dims(), &[256]);
+        assert_eq!(spec.post_norm().ggml_type(), GgmlType::F32);
+        assert_eq!(spec.post_norm_bias().ggml_type(), GgmlType::F32);
         assert_eq!(spec.gate().dims(), &[256, 384]);
         assert_eq!(spec.up().dims(), &[256, 384]);
         assert_eq!(spec.down().dims(), &[384, 256]);
@@ -712,11 +794,20 @@ mod tests {
     }
 
     #[test]
-    fn byte_digest_is_stable_across_rebuilds() -> Result<(), GgufError> {
+    fn byte_digest_is_pinned_to_the_golds() -> Result<(), GgufError> {
         let a = tiny_glm5v_mmproj_gguf()?;
         let b = tiny_glm5v_mmproj_gguf()?;
-        assert_eq!(fnv1a64(&a), fnv1a64(&b));
-        assert!(!a.is_empty());
+        assert_eq!(fnv1a64(&a), TINY_MMPROJ_FORK_FNV);
+        assert_eq!(fnv1a64(&b), TINY_MMPROJ_FORK_FNV);
         Ok(())
+    }
+
+    #[test]
+    fn synthetic_rgb_follows_its_formula() {
+        let rgb = synthetic_rgb(3, 2);
+        assert_eq!(rgb.len(), 18);
+        // (x, y) = (2, 1), channel 2: 74 + 101 + 134 + 2 = 311 = 55 mod 256.
+        assert_eq!(rgb[(3 + 2) * 3 + 2], 55);
+        assert_eq!(&rgb[..3], &[0, 67, 134]);
     }
 }

@@ -11,6 +11,7 @@ fork's CPU build at the commit and flags pinned in `docs/spec/glm-5.3-flash/READ
 | `quantdump.cpp` | For every quantized tensor: digests of the dequantized rows, of the `vec_dot` results against a fixed activation and of that activation's quantized bytes, one long `vec_dot` over the whole tensor, and the quantization of an activation built to hit rounding ties. Line format in its header. `run_fork.sh` writes its output as `ggml_dots.txt`. |
 | `dump_ops.sh FORK_DIR OUT NAMES [SEQS [TOKENS]]` | Named graph tensors of the tiny GGUF for the component tests: the first three tokens of the first prompt as one batch, then two decode steps, one thread (opdump `--observe --dump`). With `SEQS` > 1, that many sequences of three tokens share every batch (opdump `--seqs`). With `TOKENS` (one sequence only), the batch is the first `TOKENS` tokens of the first prompt that long. |
 | `clampdump.cpp` | The fork's `ggml_swiglu_clamp` on a built row with values on, inside and past both limits, and layer 0's dense FFN on built inputs scaled until most gate and up values are clamped (the tiny GGUF's own activations never reach the limit). Built values and file names in its header. |
+| `mmprojdump.cpp` | The fork's `mtmd` embeddings of synthetic images through the tiny `glm5v` projector: one line per image with the row count and the digest, plus the raw rows. Usage and image pattern in its header. |
 | `fattndump.cpp` | The fork's CPU flash attention at the real latent width (512) on built inputs: one query at a time with 64 heads, the tiled path, queries that see no cell, the split-KV path of one query over 512 and 700 cells at several thread counts, and several queries over 700 cells (not split). Built values and file names in its header. |
 | `prompts.txt` | The three prompts of the golds, as token ids (5, 37 and 131 tokens). |
 | `inventory.py OUT SHARD...` | Metadata, per-role tensor types and the embedded chat template of a GGUF, from its headers only. Needs the fork's `gguf-py`. |
@@ -137,4 +138,22 @@ cargo run -p fwe-glm5-fixture --bin fwe-glm5-tiny -- --tokenizer /tmp/glm4_tok.g
 /path/to/llama-fork/build-cpu/bin/llama-tokenize -m /tmp/glm4_tok.gguf \
   -f crates/glm5-fixture/data/tokenizer/corpus.txt --no-parse-special --no-escape --ids \
   > crates/glm5-fixture/data/tokenizer/fixture_no_special_ids.txt
+```
+
+## Projector golds
+
+`crates/glm5-fixture/src/mmproj.rs` pins the fork's embeddings of three synthetic images
+(`IMAGE_GOLDS`) through the tiny projector (fork 028082ef8, `aarch64-linux-gnu` CPU build linked
+to glibc 2.44's CORE-MATH `erff`, flags as in `golden.json`; the digests are the same at 1 and 4
+threads, and the tiny projector's `1 / sqrt(256)` post-norm scale keeps `gelu_erf` inputs near
+zero where glibc 2.39 and 2.41+ agree). The fork build must include the `mtmd` library:
+
+```sh
+cargo run -p fwe-glm5-fixture --bin fwe-glm5-tiny -- /tmp/mm/tiny.gguf
+cargo run -p fwe-glm5-fixture --bin fwe-glm5-tiny -- --mmproj /tmp/mm/mmproj.gguf
+g++ -O2 -std=c++17 -I /path/to/llama-fork/include -I /path/to/llama-fork/ggml/include \
+  -I /path/to/llama-fork/tools/mtmd tools/glm5-ref/mmprojdump.cpp -o /tmp/mmprojdump \
+  -L /path/to/llama-fork/build-cpu/bin -Wl,-rpath,/path/to/llama-fork/build-cpu/bin \
+  -lmtmd -lllama -lggml -lggml-base -lggml-cpu
+/tmp/mmprojdump /tmp/mm/tiny.gguf /tmp/mm/mmproj.gguf 4 /tmp/mm 28x28 60x40 56x84
 ```

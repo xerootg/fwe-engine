@@ -20,6 +20,16 @@ pub const HC_STREAMS: usize = 4;
 /// Projection rows per hyper-connection: 4 `pre`, 4 `post`, 16 `comb`.
 pub const HC_MIX: usize = (2 + HC_STREAMS) * HC_STREAMS;
 
+/// `<|begin_of_image|>`: opens an image span in the chat template (`SPEC.md` §9).
+pub const GLM5_BEGIN_OF_IMAGE_TOKEN_ID: u32 = 154_830;
+
+/// `<|end_of_image|>`: closes an image span in the chat template (`SPEC.md` §9).
+pub const GLM5_END_OF_IMAGE_TOKEN_ID: u32 = 154_831;
+
+/// `<|image|>` (`image_token_id`): one placeholder per projector output row; the text model sees
+/// the projected image embedding in its place (`SPEC.md` §9, §11).
+pub const GLM5_IMAGE_TOKEN_ID: u32 = 154_854;
+
 /// The token mixer of one trunk layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Glm5Mixer {

@@ -14,6 +14,9 @@ pub use crate::pool::moe_swiglu_merge_rows;
 pub(crate) mod scalar_fma_x86;
 pub(crate) mod simd_mixed_x86;
 pub(crate) mod simd_x86;
+pub mod vision;
+
+pub use crate::vision::{CpuVisionOps, CpuVisionScratch};
 
 use fwe_core::attention::{AttentionError, KvCacheView, KvPrecision, SparseGqaColumn};
 use fwe_core::backend::{
