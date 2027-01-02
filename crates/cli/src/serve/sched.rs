@@ -46,6 +46,7 @@ use std::fmt;
 use fwe_core::tensor::MAX_DECODE_COLUMNS;
 
 use super::slot::{SlotConflict, SlotPin};
+use super::vision::{ImageSpan, max_compatible_prefix_len, prefix_matches_with_spans};
 
 /// Priority of a client's class; higher preempts lower. Clients without a class have 0.
 pub(super) type ClassPriority = i32;
@@ -196,8 +197,12 @@ pub(super) struct SlotInfo<'a> {
     pub(super) t_last_used: u64,
     /// Tokens resident from the conversation this slot holds.
     pub(super) prompt_tokens: &'a [u32],
+    /// Image spans resident in `prompt_tokens`.
+    pub(super) image_spans: &'a [ImageSpan],
     /// Tokens of the slot's newest sequence checkpoint.
     pub(super) latest_checkpoint_tokens: &'a [u32],
+    /// Image spans of the slot's newest sequence checkpoint.
+    pub(super) latest_checkpoint_image_spans: &'a [ImageSpan],
     /// Strictly ascending token counts of the slot's sequence checkpoints.
     pub(super) checkpoint_lengths: &'a [usize],
     /// Prompt tokens of the request in flight (0 when idle).
@@ -252,7 +257,9 @@ impl SlotInfo<'_> {
             piece_pending: false,
             t_last_used: self.t_last_used,
             prompt_tokens: &[],
+            image_spans: &[],
             latest_checkpoint_tokens: &[],
+            latest_checkpoint_image_spans: &[],
             checkpoint_lengths: &[],
             task_tokens: 0,
             task_priority: 0,
@@ -276,7 +283,9 @@ impl SlotInfo<'_> {
                 piece_pending: self.piece_pending,
                 t_last_used: self.t_last_used,
                 prompt_tokens: &[],
+                image_spans: &[],
                 latest_checkpoint_tokens: &[],
+                latest_checkpoint_image_spans: &[],
                 checkpoint_lengths: &[],
                 task_tokens: self.task_tokens,
                 task_priority: self.task_priority,
@@ -341,18 +350,13 @@ pub(super) fn free_slots(
     free.into_iter().take(n_needed).map(|s| s.id).collect()
 }
 
-/// Length of the longest common prefix of `a` and `b`.
-#[cfg(test)]
-fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
-    a.iter().zip(b).take_while(|(x, y)| x == y).count()
-}
-
 /// A request the scheduler places in `select` / `select_whole_prefix` unit tests.
 #[cfg(test)]
 pub(super) struct TaskFit<'a> {
     /// The slot and epoch the request is pinned to (`fwe_slot`), if any.
     pub(super) pin: Option<SlotPin>,
     pub(super) prompt_tokens: &'a [u32],
+    pub(super) prompt_spans: &'a [ImageSpan],
     /// Explicit token limit sent by the client (`None` when omitted, so [`n_ctx_need`] falls
     /// back to `headroom`).
     pub(super) n_predict: Option<usize>,
@@ -464,6 +468,7 @@ type WholePrefixRank = (usize, bool, bool, Reverse<usize>, Reverse<usize>);
 pub(super) fn select_unpinned_whole_prefix(
     slots: &[SlotInfo<'_>],
     prompt_tokens: &[u32],
+    prompt_spans: &[ImageSpan],
     n_predict: Option<usize>,
     headroom: usize,
     classes: &ClientClasses,
@@ -483,17 +488,22 @@ pub(super) fn select_unpinned_whole_prefix(
             }
             let whole_resident = !slot.prompt_tokens.is_empty()
                 && slot.prompt_tokens.len() <= max_reuse
-                && prompt_tokens.starts_with(slot.prompt_tokens);
+                && prefix_matches_with_spans(
+                    slot.prompt_tokens,
+                    slot.image_spans,
+                    prompt_tokens,
+                    prompt_spans,
+                );
             let checkpoint_n = if whole_resident {
                 0
             } else {
-                let ckpt_lcp = slot
-                    .latest_checkpoint_tokens
-                    .iter()
-                    .zip(prompt_tokens)
-                    .take_while(|(x, y)| x == y)
-                    .count()
-                    .min(max_reuse);
+                let ckpt_lcp = max_compatible_prefix_len(
+                    slot.latest_checkpoint_tokens,
+                    slot.latest_checkpoint_image_spans,
+                    prompt_tokens,
+                    prompt_spans,
+                )
+                .min(max_reuse);
                 slot.checkpoint_lengths
                     .iter()
                     .rev()
@@ -546,6 +556,7 @@ pub(super) fn select_whole_prefix(
     match select_unpinned_whole_prefix(
         slots,
         task.prompt_tokens,
+        task.prompt_spans,
         task.n_predict,
         headroom,
         classes,
@@ -592,7 +603,12 @@ pub(super) fn select(
     if similarity != 0.0 && !task.prompt_tokens.is_empty() {
         for (i, slot) in slots.iter().enumerate() {
             if !slot.is_busy() && !slot.prompt_tokens.is_empty() {
-                let lcp = common_prefix_len(slot.prompt_tokens, task.prompt_tokens);
+                let lcp = max_compatible_prefix_len(
+                    slot.prompt_tokens,
+                    slot.image_spans,
+                    task.prompt_tokens,
+                    task.prompt_spans,
+                );
                 let sim = lcp as f32 / task.prompt_tokens.len() as f32;
                 if !slot_fits(slots, slot, n_need) {
                     if sim > best_src.map_or(0.0, |(_, s)| s) && sim > similarity {

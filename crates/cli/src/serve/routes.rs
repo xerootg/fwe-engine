@@ -19,15 +19,16 @@ use crate::chat::{
 use crate::tool_grammar::build_tool_call_grammar;
 
 use super::http::{
-    HttpRequest, read_http_request, serve_static_file, unix_now, write_bytes_response,
-    write_bytes_response_with_headers, write_empty_cors, write_json_response, write_sse_chunk,
-    write_sse_headers, write_sse_json,
+    DEFAULT_MAX_BODY_BYTES, HttpRequest, VISION_MAX_BODY_BYTES, read_http_request_head,
+    serve_static_file, unix_now, write_bytes_response, write_bytes_response_with_headers,
+    write_empty_cors, write_json_response, write_sse_chunk, write_sse_headers, write_sse_json,
 };
 use super::sched::{ClassPriority, reserve_defers};
 use super::signals::{ChainRequest, ModelIdentity, signals_body};
 use super::slot::{
     GenerationOutcome, GenerationRequest, ReasoningBudgetPlan, SlotPin, StreamDelta,
 };
+use super::vision::{ImageSpan, prepare_prompt_for_execution, validate_request_media};
 use super::{
     DefaultSamplingConfig, EnqueuedJob, InferenceJob, MAX_QUEUED_JOBS, QueueTicket, READ_TIMEOUT,
     SharedState, StreamEvent, WRITE_TIMEOUT,
@@ -89,8 +90,8 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
     let _ = stream.set_nodelay(true);
 
-    let req = match read_http_request(&mut stream) {
-        Ok(Some(r)) => r,
+    let head = match read_http_request_head(&mut stream) {
+        Ok(Some(h)) => h,
         Ok(None) => return,
         Err((status, reason, msg)) => {
             let _ = write_json_response(
@@ -103,14 +104,22 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
         }
     };
 
-    let route = req.path().split('?').next().unwrap_or(req.path());
+    let method = head.method().to_owned();
+    let route = head
+        .path()
+        .split('?')
+        .next()
+        .unwrap_or(head.path())
+        .to_owned();
 
-    if req.method() == "OPTIONS" {
+    if method == "OPTIONS" {
+        drop(head);
         let _ = write_empty_cors(&mut stream, 204, "No Content");
         return;
     }
 
-    if (req.method() == "GET" || req.method() == "HEAD") && route == "/health" {
+    if (method == "GET" || method == "HEAD") && route == "/health" {
+        drop(head);
         // Unauthenticated, and drain-state aware: a container orchestrator's readiness
         // probe must see the drain the moment it starts, before the process exits.
         let (status, reason, payload) = if state.is_draining() {
@@ -124,15 +133,15 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
             reason,
             "application/json",
             payload,
-            req.method() == "HEAD",
+            method == "HEAD",
         );
         return;
     }
 
-    let is_anthropic_route = matches!(route, "/v1/messages" | "/v1/messages/count_tokens");
+    let is_anthropic_route = matches!(route.as_str(), "/v1/messages" | "/v1/messages/count_tokens");
     let is_api_route = is_anthropic_route
         || matches!(
-            route,
+            route.as_str(),
             "/v1/models"
                 | "/models"
                 | "/props"
@@ -147,9 +156,10 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
         );
 
     let client_priority = if is_api_route {
-        match state.cfg.auth.authenticate(&req) {
+        match state.cfg.auth.authenticate_head(&head) {
             Ok(priority) => priority,
             Err(()) => {
+                drop(head);
                 let body = if is_anthropic_route {
                     super::anthropic::anthropic_error_body(
                         401,
@@ -164,8 +174,40 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
             }
         }
     } else {
-        0
+        drop(head);
+        if matches!(method.as_str(), "GET" | "HEAD")
+            && let Some(ref root) = state.cfg.static_dir
+        {
+            serve_static_file(root, &route, method == "HEAD", &mut stream);
+            return;
+        }
+        let _ = write_json_response(
+            &mut stream,
+            404,
+            "Not Found",
+            &json!({"error": {"message": format!("unknown route `{method} {route}`"), "type": "invalid_request_error"}}),
+        );
+        return;
     };
+
+    let max_body_bytes = if state.vision.is_some() {
+        VISION_MAX_BODY_BYTES
+    } else {
+        DEFAULT_MAX_BODY_BYTES
+    };
+    let req = match head.read_body(max_body_bytes) {
+        Ok(r) => r,
+        Err((status, reason, msg)) => {
+            let body = if is_anthropic_route {
+                super::anthropic::anthropic_error_body(status, "invalid_request_error", msg)
+            } else {
+                json!({"error": {"message": msg, "type": "invalid_request_error"}})
+            };
+            let _ = write_json_response(&mut stream, status, reason, &body);
+            return;
+        }
+    };
+    let route = req.path().split('?').next().unwrap_or(req.path());
 
     match (req.method(), route) {
         ("GET", "/v1/models" | "/models") => {
@@ -201,7 +243,7 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
                 "model_path": state.cfg.model_path_label,
                 "weights": state.cfg.model_weights,
                 "order_id": state.cfg.order_id,
-                "modalities": { "vision": false, "audio": false },
+                "modalities": { "vision": state.vision.is_some(), "audio": false },
                 "build_info": "fwe-engine"
             });
             if state.cfg.ctx_per_slot_configured {
@@ -276,11 +318,6 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
         }
         ("POST", "/apply-template") => {
             handle_apply_template(state, &req, &mut stream);
-        }
-        ("GET" | "HEAD", _) if state.cfg.static_dir.is_some() => {
-            if let Some(ref root) = state.cfg.static_dir {
-                serve_static_file(root, route, req.method() == "HEAD", &mut stream);
-            }
         }
         _ => {
             let _ = write_json_response(
@@ -364,6 +401,8 @@ pub(super) fn assistant_message(
 
 pub(super) struct CompletionJobSpec {
     prompt_tokens: Vec<u32>,
+    image_spans: Vec<ImageSpan>,
+    image_embeddings: Option<(Arc<[f32]>, usize, u32)>,
     /// The chat request's prefix-chain context; `None` for raw completions and requests
     /// that cannot carry a chain.
     chain: Option<ChainRequest>,
@@ -389,6 +428,15 @@ pub(super) struct CompletionJobSpec {
 impl CompletionJobSpec {
     pub(super) fn set_prompt_tokens(&mut self, prompt_tokens: Vec<u32>) {
         self.prompt_tokens = prompt_tokens;
+    }
+
+    pub(super) fn set_prompt_images(
+        &mut self,
+        image_spans: Vec<ImageSpan>,
+        image_embeddings: Option<(Arc<[f32]>, usize, u32)>,
+    ) {
+        self.image_spans = image_spans;
+        self.image_embeddings = image_embeddings;
     }
 
     pub(super) fn set_priority(&mut self, priority: ClassPriority) {
@@ -506,12 +554,16 @@ pub(super) fn resolve_json_schema(
 fn compile_schema_grammar(
     state: &SharedState,
     schema: &Option<crate::json_schema::OrderedJson>,
+    think_close: Option<&str>,
 ) -> Result<Option<Arc<Grammar>>, String> {
     let Some(schema) = schema else {
         return Ok(None);
     };
-    let gbnf = crate::json_schema::json_schema_to_grammar(schema)
-        .map_err(|err| format!("invalid json_schema: {err}"))?;
+    let gbnf = match think_close {
+        Some(tag) => crate::tool_grammar::build_json_schema_grammar_with_think_close(schema, tag)?,
+        None => crate::json_schema::json_schema_to_grammar(schema)
+            .map_err(|err| format!("invalid json_schema: {err}"))?,
+    };
     fwe_runtime::grammar::Grammar::compile(&gbnf, "root", Some(&state.grammar_vocab))
         .map(|grammar| Some(Arc::new(grammar)))
         .map_err(|err| format!("invalid json_schema grammar: {err}"))
@@ -1099,7 +1151,11 @@ pub(super) fn prepare_chat_job_spec(
     {
         return Err("cannot specify both grammar and json_schema / response_format".to_owned());
     }
-    let schema_grammar = compile_schema_grammar(state, &schema)?;
+    let tool_grammar = state.dialect.tool_call_grammar();
+    let schema_think_close = rendered
+        .started_in_think
+        .then(|| tool_grammar.think_close_tag());
+    let schema_grammar = compile_schema_grammar(state, &schema, schema_think_close)?;
     let grammar = request_grammar(state, parsed.grammar.as_deref())?;
     let mut grammar = schema_grammar.or(grammar);
 
@@ -1119,7 +1175,6 @@ pub(super) fn prepare_chat_job_spec(
     let function_tools = declared_function_tools(tools);
     let parallel_tool_calls = parsed.parallel_tool_calls.unwrap_or(true);
     let mut grammar_trigger: Option<Vec<Vec<u8>>> = None;
-    let tool_grammar = state.dialect.tool_call_grammar();
     let open_tag = tool_grammar.open_tag();
     let eager: Option<(Vec<String>, Option<String>)> = match tool_choice {
         ToolChoice::None => {
@@ -1242,6 +1297,8 @@ pub(super) fn prepare_chat_job_spec(
 
     Ok(CompletionJobSpec {
         prompt_tokens,
+        image_spans: Vec::new(),
+        image_embeddings: None,
         chain,
         pin,
         max_tokens,
@@ -1269,6 +1326,10 @@ fn handle_chat_completions(
             return;
         }
     };
+    if let Err(msg) = validate_request_media(&parsed.messages, state.vision.is_some()) {
+        write_invalid_request(stream, msg);
+        return;
+    }
     let pin = match slot_pin(state, parsed.fwe_slot.as_ref()) {
         Ok(pin) => pin,
         Err((status, reason, body)) => {
@@ -1302,7 +1363,22 @@ fn handle_chat_completions(
             return;
         }
     };
-    let (prompt_tokens, message_tokens) = rendered.encode_with_message_boundaries(&state.tokenizer);
+    let prepared = match prepare_prompt_for_execution(
+        &rendered,
+        &state.tokenizer,
+        state.vision.as_deref(),
+        state.cfg.slot.max_seq_len,
+    ) {
+        Ok(p) => p,
+        Err(msg) => {
+            write_invalid_request(stream, msg);
+            return;
+        }
+    };
+    let prompt_tokens = prepared.tokens;
+    let message_tokens = prepared.message_tokens;
+    let image_spans = prepared.image_spans;
+    let image_embeddings = prepared.image_embeddings;
     // The chain hashes each message object exactly as the client sent it (explicit nulls
     // and unmodelled keys included), so the body is read once more as plain JSON only
     // after request, grammar, and sampling validation succeeded.
@@ -1326,6 +1402,7 @@ fn handle_chat_completions(
         state.cfg.signals_salt.as_ref(),
     );
     spec.prompt_tokens = prompt_tokens;
+    spec.set_prompt_images(image_spans, image_embeddings);
     spec.set_priority(client_priority);
     let response_model = parsed
         .model
@@ -1445,7 +1522,7 @@ fn handle_legacy_completions(
         );
         return;
     }
-    let schema_grammar = match compile_schema_grammar(state, &schema) {
+    let schema_grammar = match compile_schema_grammar(state, &schema, None) {
         Ok(grammar) => grammar,
         Err(msg) => {
             write_invalid_request(stream, msg);
@@ -1466,6 +1543,8 @@ fn handle_legacy_completions(
         stream,
         CompletionJobSpec {
             prompt_tokens,
+            image_spans: Vec::new(),
+            image_embeddings: None,
             chain: None,
             pin,
             max_tokens,
@@ -1972,6 +2051,8 @@ pub(super) fn enqueue_inference_job(
     let job = InferenceJob {
         request: GenerationRequest {
             prompt_tokens: spec.prompt_tokens,
+            image_spans: spec.image_spans,
+            image_embeddings: spec.image_embeddings,
             max_tokens: spec.max_tokens,
             requested_max_tokens: spec.requested_max_tokens,
             sampling: spec.sampling,

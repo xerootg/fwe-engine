@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use fwe_backend_cpu::{CpuBackend, DEFAULT_CPU_THREADS};
+use fwe_backend_cpu::{CpuBackend, CpuVisionOps, CpuVisionScratch, DEFAULT_CPU_THREADS};
 use fwe_backend_cuda::{CudaBackend, CudaDeviceProfile};
 use fwe_backend_fpga::{FpgaBackend, FpgaBoardProfile};
 use fwe_core::attention::{AttentionColumn, KvPrecision, gqa_decode_step};
@@ -44,7 +44,14 @@ use fwe_core::backend::{RowSliceBackend, RowSliceJob};
 use fwe_core::config::{AttentionSpec, LinearAttentionSpec, ModelConfig, Qwen3NextConfig};
 use fwe_core::gdn::{GdnDecayConvention, GdnHeadMapping, GdnLayerState};
 use fwe_core::ggml_quant::{QuantType, dot_row_k_columns};
-use fwe_core::glm5::{Glm5Config, HC_STREAMS};
+use fwe_core::glm5::{
+    GLM5_BEGIN_OF_IMAGE_TOKEN_ID, GLM5_END_OF_IMAGE_TOKEN_ID, GLM5_IMAGE_TOKEN_ID, Glm5Config,
+    HC_STREAMS,
+};
+use fwe_core::glm5_vision::preprocess_glm5_image;
+use fwe_core::glm5_vision_tower::{
+    Glm5VisionScratch, VisionAttnPrecision, encode_glm5_preprocessed_image,
+};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
 use fwe_core::qwen4::Qwen4Config;
 use fwe_core::splitmix64::SplitMix64;
@@ -52,12 +59,15 @@ use fwe_core::tensor::{
     ColumnBatch, MAX_DECODE_COLUMNS, MatrixShape, RowRange, TensorRole, WeightFormat,
 };
 use fwe_formats::gguf::{GgmlType, GgufFile, Glm5MmprojSpec, ShardedGgufFile};
+use fwe_formats::image_io::decode_image_file;
 use fwe_formats::io::read_bounded;
+use fwe_formats::mmproj::LoadedGlm5Mmproj;
 use fwe_formats::model_bundle::pack_qwen35_model_bundle;
 use fwe_formats::packer::{PackDirective, pack_iq4_xs_bundle};
 use fwe_formats::tokenizer::BpeTokenizer;
 use fwe_runtime::arena::DecodeArena;
 use fwe_runtime::cache::LayerKvBuffer;
+use fwe_runtime::glm5_model::ImageEmbeddingCursor;
 #[cfg(test)]
 use fwe_runtime::model::Qwen35Runner;
 use fwe_runtime::model::argmax_token;
@@ -1125,6 +1135,91 @@ fn parse_prompt_token_ids(raw: &str) -> Result<Vec<u32>, String> {
     Ok(ids)
 }
 
+/// Encodes `text` with `tokenizer`, ensuring trusted `<|image|>` markers in `parse_special: true`
+/// text map to `image_token_id` even when a compact fixture tokenizer omits `<|image|>` from its
+/// vocabulary. Untrusted `parse_special: false` text is never split on `<|image|>`.
+pub(crate) fn encode_with_image_placeholder(
+    tokenizer: &BpeTokenizer,
+    text: &str,
+    parse_special: bool,
+    image_token_id: u32,
+) -> Vec<u32> {
+    const IMAGE_TAG: &str = concat!("<|", "image", "|>");
+    if !parse_special || tokenizer.token_id(IMAGE_TAG).is_some() || !text.contains(IMAGE_TAG) {
+        return tokenizer.encode(text, parse_special);
+    }
+    let mut out = Vec::new();
+    let mut first = true;
+    for part in text.split(IMAGE_TAG) {
+        if !first {
+            out.push(image_token_id);
+        }
+        first = false;
+        if !part.is_empty() {
+            out.extend(tokenizer.encode(part, true));
+        }
+    }
+    out
+}
+
+/// Expands `<|image|>` placeholders in `prompt_tokens` for `fwe generate --image`.
+fn expand_generate_image_placeholders(
+    prompt_tokens: Vec<u32>,
+    image_counts: &[usize],
+    from_text_prompt: bool,
+    boi_token_id: u32,
+    image_token_id: u32,
+    eoi_token_id: u32,
+) -> Result<Vec<u32>, String> {
+    if image_counts.is_empty() {
+        return Ok(prompt_tokens);
+    }
+    let marker_count = prompt_tokens
+        .iter()
+        .filter(|&&tok| tok == image_token_id)
+        .count();
+    let total_image_tokens: usize = image_counts.iter().sum();
+    if marker_count == image_counts.len() {
+        let mut expanded = Vec::with_capacity(
+            prompt_tokens
+                .len()
+                .saturating_sub(marker_count)
+                .saturating_add(total_image_tokens),
+        );
+        let mut img_idx = 0usize;
+        for tok in prompt_tokens {
+            if tok == image_token_id {
+                expanded.extend(std::iter::repeat_n(image_token_id, image_counts[img_idx]));
+                img_idx += 1;
+            } else {
+                expanded.push(tok);
+            }
+        }
+        Ok(expanded)
+    } else if marker_count == 0 && from_text_prompt {
+        let mut expanded = Vec::with_capacity(
+            prompt_tokens
+                .len()
+                .saturating_add(total_image_tokens)
+                .saturating_add(image_counts.len() * 2),
+        );
+        for &count in image_counts {
+            expanded.push(boi_token_id);
+            expanded.extend(std::iter::repeat_n(image_token_id, count));
+            expanded.push(eoi_token_id);
+        }
+        expanded.extend(prompt_tokens);
+        Ok(expanded)
+    } else if !from_text_prompt && marker_count == total_image_tokens {
+        Ok(prompt_tokens)
+    } else {
+        Err(format!(
+            "prompt contains {marker_count} <|image|> placeholder(s), but {} image(s) ({total_image_tokens} total image tokens) were provided via --image",
+            image_counts.len()
+        ))
+    }
+}
+
 pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     run_generate(args).map(|_| ())
 }
@@ -1133,11 +1228,14 @@ pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Er
 /// text. `print_usage` prints it as the tail of the `generate` line (whose positional part
 /// also advertises model bundles), and `generate_usage` prints it in the errors that refuse
 /// the subcommand's arguments (where the checkpoint has not been opened yet).
-const GENERATE_ARGS: &str = "(--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru] [--expert-lfu-half-life N] [--expert-second-chance N] [--expert-snapshot <bank.k3sn> [--expert-snapshot-every SECS]] [--expert-reserve-mib N [--expert-valve-floor 0..=100] [--expert-valve-interval-ms MS] [--expert-valve-regrow-secs S]]]";
+const GENERATE_ARGS: &str = "(--prompt <text> | --prompt-ids <id,...>) [--mmproj <path.gguf>] [--image <path>]... [--image-min-tokens N] [--image-max-tokens N] [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru] [--expert-lfu-half-life N] [--expert-second-chance N] [--expert-snapshot <bank.k3sn> [--expert-snapshot-every SECS]] [--expert-reserve-mib N [--expert-valve-floor 0..=100] [--expert-valve-interval-ms MS] [--expert-valve-regrow-secs S]]]";
 
 /// How `fwe generate` is called, for the errors that refuse its arguments.
 fn generate_usage() -> String {
-    format!("usage: fwe generate <path.gguf> {GENERATE_ARGS}")
+    format!(
+        "usage: fwe generate <path.gguf> {GENERATE_ARGS}\n\
+         note: --image expands explicit <|image|> markers in --prompt, or prepends image markers ahead of --prompt when none appear"
+    )
 }
 
 pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn std::error::Error>> {
@@ -1147,6 +1245,10 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let gguf_path = Path::new(&args[0]);
     let mut prompt: Option<String> = None;
     let mut prompt_ids_raw: Option<String> = None;
+    let mut mmproj_path: Option<PathBuf> = None;
+    let mut image_paths: Vec<PathBuf> = Vec::new();
+    let mut image_min_tokens: Option<u32> = None;
+    let mut image_max_tokens: Option<u32> = None;
     let mut max_tokens: usize = 32;
     let mut threads: usize = DEFAULT_CPU_THREADS;
     let mut max_seq_len: usize = 2048;
@@ -1194,6 +1296,40 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             "--prompt-ids" => {
                 i += 1;
                 prompt_ids_raw = Some(args.get(i).ok_or("--prompt-ids requires a value")?.clone());
+            }
+            "--mmproj" => {
+                i += 1;
+                mmproj_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--mmproj requires a value")?,
+                ));
+            }
+            "--image" => {
+                i += 1;
+                image_paths.push(PathBuf::from(
+                    args.get(i).ok_or("--image requires a value")?,
+                ));
+            }
+            "--image-min-tokens" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--image-min-tokens requires a value")?;
+                let val: u32 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --image-min-tokens `{raw}` (expected >= 1)"))?;
+                if val == 0 {
+                    return Err("--image-min-tokens must be >= 1".into());
+                }
+                image_min_tokens = Some(val);
+            }
+            "--image-max-tokens" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--image-max-tokens requires a value")?;
+                let val: u32 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --image-max-tokens `{raw}` (expected >= 1)"))?;
+                if val == 0 {
+                    return Err("--image-max-tokens must be >= 1".into());
+                }
+                image_max_tokens = Some(val);
             }
             "--max-tokens" => {
                 i += 1;
@@ -1462,6 +1598,12 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     if max_tokens == 0 {
         return Err("--max-tokens must be >= 1".into());
     }
+    if !image_paths.is_empty() && mmproj_path.is_none() {
+        return Err("--image requires --mmproj <path>".into());
+    }
+    if (image_min_tokens.is_some() || image_max_tokens.is_some()) && mmproj_path.is_none() {
+        return Err("--image-min-tokens and --image-max-tokens require --mmproj <path>".into());
+    }
     let use_speculative = use_mtp || spec_ngram > 0;
     if stage_digests && use_speculative {
         return Err(
@@ -1610,12 +1752,78 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         engine.enable_call_trace(CALL_TRACE_CAPACITY)?;
     }
 
-    let prompt_tokens = match (prompt, parsed_prompt_ids) {
-        (Some(prompt_text), None) => tokenizer.encode(&prompt_text, true),
+    let image_token_id = tokenizer
+        .token_id(concat!("<|", "image", "|>"))
+        .unwrap_or(GLM5_IMAGE_TOKEN_ID);
+    let boi_token_id = tokenizer
+        .token_id(concat!("<|", "begin_of_image", "|>"))
+        .unwrap_or(GLM5_BEGIN_OF_IMAGE_TOKEN_ID);
+    let eoi_token_id = tokenizer
+        .token_id(concat!("<|", "end_of_image", "|>"))
+        .unwrap_or(GLM5_END_OF_IMAGE_TOKEN_ID);
+
+    let mut image_embeddings: Option<(Vec<f32>, usize)> = None;
+    let mut image_token_counts: Vec<usize> = Vec::with_capacity(image_paths.len());
+    if let Some(ref mmproj_file) = mmproj_path {
+        let text_cfg = engine.glm5_text_config().ok_or_else(|| {
+            format!(
+                "--mmproj requires a `glm5-next` text model, got `{}`",
+                engine.arch_label()
+            )
+        })?;
+        let mmproj = LoadedGlm5Mmproj::open(mmproj_file)?;
+        mmproj.require_text_compatibility(text_cfg)?;
+        let active_vision_cfg = mmproj
+            .vision_config()
+            .with_token_budget(image_min_tokens, image_max_tokens)?;
+        let hidden = text_cfg.hidden();
+        if !image_paths.is_empty() {
+            let mut cpu = CpuBackend::host_ddr5_profile_with_threads(hidden.max(1), threads)?;
+            let mut cpu_scratch = CpuVisionScratch::new();
+            let mut vision_scratch = Glm5VisionScratch::new();
+            let tower_weights = mmproj.tower_weights();
+            let mut rows = Vec::new();
+            for img_path in &image_paths {
+                let (rgb, _digest) = decode_image_file(img_path)
+                    .map_err(|err| format!("--image `{}`: {err}", img_path.display()))?;
+                let pre = preprocess_glm5_image(&rgb, &active_vision_cfg)?;
+                let mut ops = CpuVisionOps::with_scratch(&mut cpu, &mut cpu_scratch);
+                let emb = encode_glm5_preprocessed_image(
+                    &tower_weights,
+                    &pre,
+                    VisionAttnPrecision::F16Kv,
+                    &mut ops,
+                    &mut vision_scratch,
+                )?;
+                let n_toks = pre.n_output_tokens() as usize;
+                if emb.len() != n_toks.saturating_mul(hidden) {
+                    return Err(format!(
+                        "vision projector returned {} values for {n_toks} tokens of width {hidden}",
+                        emb.len()
+                    )
+                    .into());
+                }
+                image_token_counts.push(n_toks);
+                rows.extend_from_slice(&emb);
+            }
+            image_embeddings = Some((rows, hidden));
+        }
+    }
+
+    let from_text_prompt = prompt.is_some();
+    let raw_prompt_tokens = match (prompt, parsed_prompt_ids) {
+        (Some(prompt_text), None) => {
+            if image_embeddings.is_some() {
+                encode_with_image_placeholder(&tokenizer, &prompt_text, true, image_token_id)
+            } else {
+                tokenizer.encode(&prompt_text, true)
+            }
+        }
         (None, Some(ids)) => {
             let vocab_size = engine.vocab_size();
+            let allow_image_id = image_embeddings.is_some();
             for &tok in &ids {
-                if (tok as usize) >= vocab_size {
+                if (tok as usize) >= vocab_size && !(allow_image_id && tok == image_token_id) {
                     return Err(format!(
                         "prompt token ID {tok} out of vocabulary range 0..{vocab_size}"
                     )
@@ -1626,6 +1834,14 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         }
         _ => return Err("missing required `--prompt <text>` or `--prompt-ids <id,...>`".into()),
     };
+    let prompt_tokens = expand_generate_image_placeholders(
+        raw_prompt_tokens,
+        &image_token_counts,
+        from_text_prompt,
+        boi_token_id,
+        image_token_id,
+        eoi_token_id,
+    )?;
     if prompt_tokens.is_empty() {
         return Err("prompt encoded to zero tokens".into());
     }
@@ -1683,6 +1899,10 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let mut next_token: u32 = 0;
     let mut last_chunk_len: usize = 0;
     let mut chunk_start = 0usize;
+    let mut image_cursor = match image_embeddings.as_ref() {
+        Some((rows, hidden)) => Some(ImageEmbeddingCursor::new(rows, *hidden, image_token_id)?),
+        None => None,
+    };
     for (chunk_idx, chunk) in prompt_tokens.chunks(prefill_chunk_cols).enumerate() {
         let is_last = chunk_start + chunk.len() == prompt_tokens.len();
         if chunk_start > 0 && use_mtp && engine.mtp_position().unwrap_or(max_seq_len) < max_seq_len
@@ -1690,7 +1910,11 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             let prev_pos = u32::try_from(chunk_start - 1)?;
             engine.sync_mtp_kv(chunk[0], last_chunk_len - 1, prev_pos)?;
         }
-        if let Some(last_logits) = engine.forward_prefill_chunk(chunk, is_last)? {
+        let maybe_logits = match image_cursor.as_mut() {
+            Some(cursor) => engine.forward_prefill_chunk_with_images(chunk, cursor, is_last)?,
+            None => engine.forward_prefill_chunk(chunk, is_last)?,
+        };
+        if let Some(last_logits) = maybe_logits {
             if stage_digests {
                 logits_chain = fork_fnv1a64_update_f32(logits_chain, last_logits);
             }
@@ -1718,6 +1942,9 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
         }
         last_chunk_len = chunk.len();
         chunk_start += chunk.len();
+    }
+    if let Some(cursor) = image_cursor.as_ref() {
+        cursor.require_exhausted()?;
     }
     let prefill_secs = t_prefill.elapsed().as_secs_f64();
     if profile && let Some(line) = engine.format_prefill_profile(prompt_tokens.len(), prefill_secs)

@@ -85,6 +85,7 @@ fn smallest_slot_that_fits() -> TestResult {
             &TaskFit {
                 pin: None,
                 prompt_tokens: &task,
+                prompt_spans: &[],
                 n_predict: *n_predict,
             },
             &no_classes(),
@@ -216,6 +217,7 @@ fn outgrown_conversation_prefix_is_reused_from_the_old_slot() -> TestResult {
         &TaskFit {
             pin: None,
             prompt_tokens: &task,
+            prompt_spans: &[],
             n_predict: Some(8),
         },
         &no_classes(),
@@ -279,6 +281,7 @@ fn the_outgrown_move_waits_for_a_slot_taken_by_id() -> TestResult {
             &TaskFit {
                 pin: Some(SlotPin { seq: 1, epoch: 0 }),
                 prompt_tokens: &prompts[1],
+                prompt_spans: &[],
                 n_predict: None
             },
             &no_classes()
@@ -357,6 +360,7 @@ fn prefix_moves_to_the_larger_slot() -> TestResult {
         &TaskFit {
             pin: None,
             prompt_tokens: &task,
+            prompt_spans: &[],
             n_predict: Some(64),
         },
         &no_classes(),
@@ -391,6 +395,7 @@ fn prefix_moves_to_the_larger_slot() -> TestResult {
         &TaskFit {
             pin: None,
             prompt_tokens: &fitting,
+            prompt_spans: &[],
             n_predict: Some(8),
         },
         &no_classes(),
@@ -506,6 +511,7 @@ fn top_class_slot_goes_last() -> TestResult {
         &TaskFit {
             pin: None,
             prompt_tokens: &task,
+            prompt_spans: &[],
             n_predict: Some(8),
         },
         &cls,
@@ -709,6 +715,7 @@ fn a_pinned_slot_runs_only_at_its_epoch() -> TestResult {
             &TaskFit {
                 pin: *p,
                 prompt_tokens: &empty,
+                prompt_spans: &[],
                 n_predict: Some(8),
             },
             &no_classes(),
@@ -747,6 +754,7 @@ fn a_pin_overrides_similarity_and_size() -> TestResult {
             &TaskFit {
                 pin: None,
                 prompt_tokens: &task,
+                prompt_spans: &[],
                 n_predict: Some(8),
             },
             &no_classes()
@@ -763,6 +771,7 @@ fn a_pin_overrides_similarity_and_size() -> TestResult {
             &TaskFit {
                 pin: Some(SlotPin { seq: 1, epoch: 5 }),
                 prompt_tokens: &task,
+                prompt_spans: &[],
                 n_predict: Some(8),
             },
             &no_classes()
@@ -805,6 +814,7 @@ fn a_slot_with_a_pending_piece_is_not_free() -> TestResult {
             &TaskFit {
                 pin: None,
                 prompt_tokens: &task,
+                prompt_spans: &[],
                 n_predict: Some(8)
             },
             &no_classes()
@@ -817,6 +827,7 @@ fn a_slot_with_a_pending_piece_is_not_free() -> TestResult {
             &TaskFit {
                 pin: Some(SlotPin { seq: 0, epoch: 0 }),
                 prompt_tokens: &task,
+                prompt_spans: &[],
                 n_predict: Some(8)
             },
             &no_classes()
@@ -908,6 +919,7 @@ fn select_whole_prefix_requires_full_resident_match_and_checks_pinned_ctx() -> T
             &TaskFit {
                 pin: None,
                 prompt_tokens: &probe,
+                prompt_spans: &[],
                 n_predict: Some(16),
             },
             HEADROOM,
@@ -946,6 +958,7 @@ fn select_whole_prefix_requires_full_resident_match_and_checks_pinned_ctx() -> T
             &TaskFit {
                 pin: None,
                 prompt_tokens: &probe,
+                prompt_spans: &[],
                 n_predict: Some(64),
             },
             HEADROOM,
@@ -964,6 +977,7 @@ fn select_whole_prefix_requires_full_resident_match_and_checks_pinned_ctx() -> T
             &TaskFit {
                 pin: Some(SlotPin { seq: 0, epoch: 2 }),
                 prompt_tokens: &exact_fit_for_small,
+                prompt_spans: &[],
                 n_predict: Some(8),
             },
             HEADROOM,
@@ -982,6 +996,7 @@ fn select_whole_prefix_requires_full_resident_match_and_checks_pinned_ctx() -> T
             &TaskFit {
                 pin: Some(SlotPin { seq: 0, epoch: 2 }),
                 prompt_tokens: &too_long_for_small,
+                prompt_spans: &[],
                 n_predict: Some(8),
             },
             HEADROOM,
@@ -1035,6 +1050,7 @@ fn select_whole_prefix_requires_full_resident_match_and_checks_pinned_ctx() -> T
             &TaskFit {
                 pin: None,
                 prompt_tokens: &probe,
+                prompt_spans: &[],
                 n_predict: Some(16),
             },
             HEADROOM,
@@ -1056,6 +1072,7 @@ fn select_whole_prefix_requires_full_resident_match_and_checks_pinned_ctx() -> T
             &TaskFit {
                 pin: None,
                 prompt_tokens: &too_long_for_small,
+                prompt_spans: &[],
                 n_predict: None,
             },
             0,
@@ -1600,6 +1617,7 @@ fn a_source_slot_below_the_similarity_threshold_is_not_used() -> TestResult {
     let task = TaskFit {
         pin: None,
         prompt_tokens: &prompt,
+        prompt_spans: &[],
         n_predict: Some(200),
     };
     let choice = fit(&[small, large], &task, &no_classes());
@@ -2643,7 +2661,7 @@ fn unpinned_placement_prefers_checkpoints_over_empty_and_whole_prefix_over_check
         },
     ];
     assert_eq!(
-        select_unpinned_whole_prefix(&slots, &probe, Some(16), HEADROOM, &no_classes(), 0),
+        select_unpinned_whole_prefix(&slots, &probe, &[], Some(16), HEADROOM, &no_classes(), 0),
         Some(0),
         "a matching checkpoint beats an empty slot"
     );
@@ -2667,7 +2685,7 @@ fn unpinned_placement_prefers_checkpoints_over_empty_and_whole_prefix_over_check
         },
     ];
     assert_eq!(
-        select_unpinned_whole_prefix(&slots, &probe, Some(16), HEADROOM, &no_classes(), 0),
+        select_unpinned_whole_prefix(&slots, &probe, &[], Some(16), HEADROOM, &no_classes(), 0),
         Some(1),
         "an equal-token whole-resident match beats a checkpoint match"
     );
@@ -2683,8 +2701,15 @@ fn unpinned_placement_prefers_checkpoints_over_empty_and_whole_prefix_over_check
         checkpoint_lengths: &[20, 40],
         ..SlotInfo::default()
     }];
-    let got =
-        select_unpinned_whole_prefix(&slots, &equal_prompt, Some(16), HEADROOM, &no_classes(), 0);
+    let got = select_unpinned_whole_prefix(
+        &slots,
+        &equal_prompt,
+        &[],
+        Some(16),
+        HEADROOM,
+        &no_classes(),
+        0,
+    );
     assert_eq!(
         got,
         Some(0),
@@ -2692,7 +2717,15 @@ fn unpinned_placement_prefers_checkpoints_over_empty_and_whole_prefix_over_check
     );
     let longer_probe = tokens(41, 1);
     assert_eq!(
-        select_unpinned_whole_prefix(&slots, &longer_probe, Some(16), HEADROOM, &no_classes(), 0),
+        select_unpinned_whole_prefix(
+            &slots,
+            &longer_probe,
+            &[],
+            Some(16),
+            HEADROOM,
+            &no_classes(),
+            0
+        ),
         Some(0)
     );
     // A prompt sharing nothing with the checkpoints falls through to the free-slot path and
@@ -2707,7 +2740,15 @@ fn unpinned_placement_prefers_checkpoints_over_empty_and_whole_prefix_over_check
         },
     ];
     assert_eq!(
-        select_unpinned_whole_prefix(&with_empty, &foreign, Some(16), HEADROOM, &no_classes(), 0),
+        select_unpinned_whole_prefix(
+            &with_empty,
+            &foreign,
+            &[],
+            Some(16),
+            HEADROOM,
+            &no_classes(),
+            0
+        ),
         Some(1),
         "no checkpoint or resident match falls through to the smallest fitting free slot"
     );
@@ -2734,6 +2775,7 @@ fn unpinned_placement_prefers_checkpoints_over_empty_and_whole_prefix_over_check
         select_unpinned_whole_prefix(
             &exact_ckpt_vs_smaller_empty,
             &tokens(25, 1),
+            &[],
             Some(16),
             HEADROOM,
             &no_classes(),
@@ -2764,6 +2806,7 @@ fn unpinned_placement_prefers_checkpoints_over_empty_and_whole_prefix_over_check
         select_unpinned_whole_prefix(
             &tie_n_ctx,
             &tokens(25, 1),
+            &[],
             Some(16),
             HEADROOM,
             &no_classes(),
@@ -2797,6 +2840,7 @@ fn unpinned_placement_prefers_checkpoints_over_empty_and_whole_prefix_over_check
         select_unpinned_whole_prefix(
             &cap_ckpt_slots,
             &equal_prompt,
+            &[],
             Some(16),
             HEADROOM,
             &no_classes(),
@@ -2827,6 +2871,7 @@ fn unpinned_placement_prefers_checkpoints_over_empty_and_whole_prefix_over_check
         select_unpinned_whole_prefix(
             &cap_whole_slots,
             &equal_prompt,
+            &[],
             Some(16),
             HEADROOM,
             &no_classes(),
@@ -2859,6 +2904,7 @@ fn unpinned_placement_prefers_checkpoints_over_empty_and_whole_prefix_over_check
         select_unpinned_whole_prefix(
             &ckpt_only_vs_empty,
             &foreign,
+            &[],
             Some(16),
             HEADROOM,
             &no_classes(),
@@ -2868,4 +2914,57 @@ fn unpinned_placement_prefers_checkpoints_over_empty_and_whole_prefix_over_check
         "free_slots must prefer truly empty slot 1 over checkpoint-bearing slot 0"
     );
     Ok(())
+}
+
+#[test]
+fn select_unpinned_whole_prefix_prefers_matching_image_span_over_mismatched_same_tokens() {
+    use crate::serve::vision::ImageSpan;
+
+    let span_a = [ImageSpan {
+        start: 5,
+        len: 16,
+        digest: [0xAA; 32],
+    }];
+    let span_b = [ImageSpan {
+        start: 5,
+        len: 16,
+        digest: [0xBB; 32],
+    }];
+    let resident = tokens(30, 1);
+    let follow_up = tokens(35, 1);
+    let slots = [
+        SlotInfo {
+            id: 0,
+            n_ctx: 256,
+            prompt_tokens: &resident,
+            image_spans: &span_a,
+            latest_checkpoint_tokens: &resident,
+            latest_checkpoint_image_spans: &span_a,
+            checkpoint_lengths: &[30],
+            ..SlotInfo::default()
+        },
+        SlotInfo {
+            id: 1,
+            n_ctx: 256,
+            prompt_tokens: &resident,
+            image_spans: &span_b,
+            latest_checkpoint_tokens: &resident,
+            latest_checkpoint_image_spans: &span_b,
+            checkpoint_lengths: &[30],
+            ..SlotInfo::default()
+        },
+    ];
+    assert_eq!(
+        select_unpinned_whole_prefix(
+            &slots,
+            &follow_up,
+            &span_b,
+            Some(16),
+            HEADROOM,
+            &no_classes(),
+            0,
+        ),
+        Some(1),
+        "must pick slot 1 holding matching Image B instead of slot 0 holding Image A"
+    );
 }

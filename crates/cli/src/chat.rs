@@ -843,8 +843,16 @@ pub(crate) struct PromptSegment {
     pub(crate) parse_special: bool,
 }
 
-/// Rendered Qwen3.8 ChatML prompt segments plus metadata needed by the output splitter and
-/// the signals prefix chain.
+/// One image content part emitted into a rendered prompt, retaining its part `type`
+/// (`"image"` or `"image_url"`) and raw JSON fields in exact emission order.
+#[derive(Debug, Clone)]
+pub(crate) struct EmittedImagePart {
+    pub(crate) kind: String,
+    pub(crate) fields: Vec<(String, ChatJson)>,
+}
+
+/// Rendered chat prompt segments plus metadata needed by the output splitter,
+/// the signals prefix chain, and multimodal image placeholder expansion.
 #[derive(Debug, Clone)]
 pub(crate) struct RenderedChatPrompt {
     pub(crate) segments: Vec<PromptSegment>,
@@ -864,6 +872,10 @@ pub(crate) struct RenderedChatPrompt {
     pub(crate) started_in_think: bool,
     pub(crate) has_tools: bool,
     pub(crate) tool_schemas: ToolParamSchemas,
+    /// Image parts emitted into `segments`, in the exact order their `<|image|>` placeholders
+    /// appear in `parse_special: true` segments (after any tool-response reordering or cleared
+    /// assistant reasoning omission).
+    pub(crate) emitted_images: Vec<EmittedImagePart>,
 }
 
 /// The render-context fields the prefix-chain seed record carries (`§Prefix chain`):
@@ -1449,6 +1461,7 @@ pub(crate) fn render_qwen38_chat_prompt_with_options(
         started_in_think: enable_thinking,
         has_tools,
         tool_schemas,
+        emitted_images: Vec::new(),
     })
 }
 
