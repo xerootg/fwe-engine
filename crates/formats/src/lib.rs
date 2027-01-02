@@ -10,6 +10,7 @@ pub mod gguf;
 pub mod gguf_writer;
 pub mod image_io;
 pub mod io;
+pub mod mmproj;
 pub mod model_bundle;
 pub mod packer;
 pub mod routing_trace;

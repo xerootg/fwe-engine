@@ -29,6 +29,7 @@ use fwe_core::glm5::{Glm5Config, Glm5Error, Glm5FfnSpec, Glm5Mixer, Glm5Spec, HC
 use fwe_core::glm5_indexer::IndexerSpec;
 use fwe_core::glm5_mla::MlaSpec;
 use fwe_core::glm5_vision::{Glm5VisionConfig, Glm5VisionError};
+use fwe_core::glm5_vision_tower::Glm5VisionTowerError;
 use fwe_core::kda::{GateForm, KDA_CONV_KERNEL, KdaSpec};
 use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, QK_K};
 use fwe_core::qwen4::{
@@ -3876,6 +3877,8 @@ pub enum GgufError {
         projector_dim: u64,
         text_hidden: usize,
     },
+    /// A projector's tensors do not form a valid vision tower.
+    VisionTower(Glm5VisionTowerError),
 }
 
 impl From<ConfigError> for GgufError {
@@ -3995,7 +3998,14 @@ impl fmt::Display for GgufError {
                 "projector output width {projector_dim} does not match the text model's \
                  embedding width {text_hidden}"
             ),
+            Self::VisionTower(e) => write!(f, "vision tower: {e}"),
         }
+    }
+}
+
+impl From<Glm5VisionTowerError> for GgufError {
+    fn from(value: Glm5VisionTowerError) -> Self {
+        Self::VisionTower(value)
     }
 }
 

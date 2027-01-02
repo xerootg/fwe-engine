@@ -24,8 +24,8 @@ use fwe_core::elastic::{ElasticAllocator, ElasticSlice};
 use fwe_core::ggml_dot::{DotMatrix, max_activation_scratch_bytes};
 use fwe_core::ggml_ops::{OpError, rms_norm};
 use fwe_core::glm5::{
-    Glm5Config, Glm5Error, Glm5Ffn, Glm5Mixer, HC_MIX, HC_STREAMS, HcCoefficients,
-    McHyperConnection,
+    GLM5_IMAGE_TOKEN_ID, Glm5Config, Glm5Error, Glm5Ffn, Glm5Mixer, HC_MIX, HC_STREAMS,
+    HcCoefficients, McHyperConnection,
 };
 use fwe_core::glm5_ffn::{FfnError, Glm5FfnScratch, Glm5Moe, SwiGlu};
 use fwe_core::glm5_indexer::{IndexerError, IndexerSpec, IndexerWeights, KpoolIndexerCache};
@@ -364,6 +364,18 @@ pub enum Glm5RunnerError {
         layer: usize,
         reason: String,
     },
+    /// The image placeholders seen (`actual_tokens`) do not match the image embedding rows
+    /// available (`expected_tokens`).
+    ImageTokenCountMismatch {
+        expected_tokens: usize,
+        actual_tokens: usize,
+    },
+    /// Image embeddings are not a whole number of `hidden`-wide rows, or their width differs
+    /// from the text model's.
+    ImageEmbeddingShape {
+        hidden: usize,
+        len: usize,
+    },
 }
 
 impl fmt::Display for Glm5RunnerError {
@@ -453,6 +465,17 @@ impl fmt::Display for Glm5RunnerError {
             Self::WeightRelease { layer, reason } => {
                 write!(f, "releasing trunk layer {layer} weight pages failed: {reason}")
             }
+            Self::ImageTokenCountMismatch {
+                expected_tokens,
+                actual_tokens,
+            } => write!(
+                f,
+                "{actual_tokens} image placeholder tokens for {expected_tokens} image embedding rows"
+            ),
+            Self::ImageEmbeddingShape { hidden, len } => write!(
+                f,
+                "image embeddings of {len} values are not whole rows of the model's hidden width {hidden}"
+            ),
         }
     }
 }
@@ -2245,6 +2268,142 @@ impl Drop for Glm5Cache {
     }
 }
 
+/// Projected image embeddings waiting to replace `<|image|>` placeholder tokens during prefill,
+/// consumed one `[hidden]` row per placeholder, in order, across prefill chunks.
+#[derive(Debug, Clone)]
+pub struct ImageEmbeddingCursor<'a> {
+    embeddings: &'a [f32],
+    hidden: usize,
+    image_token_id: u32,
+    consumed: usize,
+}
+
+impl<'a> ImageEmbeddingCursor<'a> {
+    /// Rows of `hidden` values replacing `image_token_id`. `embeddings` must hold whole rows.
+    pub fn new(
+        embeddings: &'a [f32],
+        hidden: usize,
+        image_token_id: u32,
+    ) -> Result<Self, Glm5RunnerError> {
+        if hidden == 0 || !embeddings.len().is_multiple_of(hidden) {
+            return Err(Glm5RunnerError::ImageEmbeddingShape {
+                hidden,
+                len: embeddings.len(),
+            });
+        }
+        Ok(Self {
+            embeddings,
+            hidden,
+            image_token_id,
+            consumed: 0,
+        })
+    }
+
+    /// [`Self::new`] with GLM-5.3-Flash's `<|image|>` ([`GLM5_IMAGE_TOKEN_ID`]).
+    pub fn for_glm5(embeddings: &'a [f32], hidden: usize) -> Result<Self, Glm5RunnerError> {
+        Self::new(embeddings, hidden, GLM5_IMAGE_TOKEN_ID)
+    }
+
+    /// Width of one embedding row.
+    #[must_use]
+    pub const fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    /// The placeholder token the rows replace.
+    #[must_use]
+    pub const fn image_token_id(&self) -> u32 {
+        self.image_token_id
+    }
+
+    /// Rows in total.
+    #[must_use]
+    pub const fn total_tokens(&self) -> usize {
+        self.embeddings.len() / self.hidden
+    }
+
+    /// Rows already placed by successful prefill chunks.
+    #[must_use]
+    pub const fn consumed_tokens(&self) -> usize {
+        self.consumed
+    }
+
+    /// Rows still waiting for placeholders.
+    #[must_use]
+    pub const fn remaining_tokens(&self) -> usize {
+        self.total_tokens() - self.consumed
+    }
+
+    /// `true` once every row has been placed.
+    #[must_use]
+    pub const fn is_exhausted(&self) -> bool {
+        self.remaining_tokens() == 0
+    }
+
+    /// Fails with [`Glm5RunnerError::ImageTokenCountMismatch`] while rows remain, so a caller can
+    /// check that a prompt's placeholders used every image row.
+    pub fn require_exhausted(&self) -> Result<(), Glm5RunnerError> {
+        if self.is_exhausted() {
+            Ok(())
+        } else {
+            Err(Glm5RunnerError::ImageTokenCountMismatch {
+                expected_tokens: self.total_tokens(),
+                actual_tokens: self.consumed,
+            })
+        }
+    }
+
+    /// The rows not yet placed and the placeholder id, for one pass.
+    fn pending(&self) -> ImageRows<'a> {
+        ImageRows {
+            rows: &self.embeddings[self.consumed * self.hidden..],
+            token: self.image_token_id,
+        }
+    }
+}
+
+/// The image rows one prefill pass may place: `rows` start at the next unplaced row.
+#[derive(Debug, Clone, Copy)]
+struct ImageRows<'a> {
+    rows: &'a [f32],
+    token: u32,
+}
+
+/// The columns of one trunk pass: their tokens and, for a multimodal prefill, the image rows
+/// that replace the placeholder tokens.
+#[derive(Debug, Clone, Copy)]
+struct PassColumns<'a> {
+    tokens: &'a [u32],
+    images: Option<ImageRows<'a>>,
+}
+
+/// Writes column `tok`'s input embedding into `dst`: the next image row when `tok` is the
+/// image placeholder (advancing `placed`), the token embedding otherwise.
+fn embed_column<W: Glm5WeightProvider + ?Sized>(
+    weights: &W,
+    tok: u32,
+    images: Option<ImageRows<'_>>,
+    placed: &mut usize,
+    dst: &mut [f32],
+) -> Result<(), Glm5RunnerError> {
+    match images {
+        Some(img) if tok == img.token => {
+            let hidden = dst.len();
+            let start = *placed * hidden;
+            let row = img.rows.get(start..start + hidden).ok_or(
+                Glm5RunnerError::ImageTokenCountMismatch {
+                    expected_tokens: img.rows.len() / hidden.max(1),
+                    actual_tokens: *placed + 1,
+                },
+            )?;
+            dst.copy_from_slice(row);
+            *placed += 1;
+            Ok(())
+        }
+        _ => weights.embed_token(tok, dst),
+    }
+}
+
 /// Stateful, zero-hot-path-allocation trunk runner for GLM-5.3-Flash (`glm5-next`).
 #[derive(Debug)]
 pub struct Glm5Runner {
@@ -2385,7 +2544,10 @@ impl Glm5Runner {
         }))
     }
 
-    fn validate_gpu_mode(&self, weights: &dyn Glm5WeightProvider) -> Result<(), Glm5RunnerError> {
+    fn validate_gpu_mode<W: Glm5WeightProvider + ?Sized>(
+        &self,
+        weights: &W,
+    ) -> Result<(), Glm5RunnerError> {
         if self.gpu_mode != weights.gpu_trunk().is_some()
             || self.seq.cache().is_gpu_authoritative() != self.gpu_mode
         {
@@ -2590,11 +2752,207 @@ impl Glm5Runner {
         Ok(())
     }
 
+    /// [`ModelRunner::forward_prefill_chunk`] with image placeholders: every token equal to
+    /// `images.image_token_id()` takes the next `[hidden]` row of `images` as its input embedding
+    /// instead of a token embedding, on the CPU path and on a GPU trunk alike. The placeholder id
+    /// itself is accepted even when it lies outside the vocabulary.
+    ///
+    /// Everything is checked before any state changes: the rows' width must be the model's
+    /// hidden width and the chunk may not hold more placeholders than rows remain
+    /// ([`Glm5RunnerError::ImageTokenCountMismatch`], which leaves the sequence usable). `images`
+    /// advances past the placed rows only when the chunk succeeds, so a prompt may be split into
+    /// chunks anywhere, including inside an image's placeholder run.
+    pub fn forward_prefill_chunk_with_images<W: Glm5WeightProvider + ?Sized>(
+        &mut self,
+        weights: &mut W,
+        tokens: &[u32],
+        images: &mut ImageEmbeddingCursor<'_>,
+        compute_last_logits: bool,
+    ) -> Result<Option<&[f32]>, Glm5RunnerError> {
+        if images.hidden() != self.config.hidden() {
+            return Err(Glm5RunnerError::ImageEmbeddingShape {
+                hidden: self.config.hidden(),
+                len: images.embeddings.len(),
+            });
+        }
+        let need = tokens
+            .iter()
+            .filter(|&&t| t == images.image_token_id())
+            .count();
+        if need > images.remaining_tokens() {
+            return Err(Glm5RunnerError::ImageTokenCountMismatch {
+                expected_tokens: images.total_tokens(),
+                actual_tokens: images.consumed_tokens() + need,
+            });
+        }
+        let rows = images.pending();
+        self.prefill_chunk_inner(weights, tokens, Some(rows), compute_last_logits)?;
+        images.consumed += need;
+        if compute_last_logits {
+            Ok(Some(&self.scratch.logits))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// The prefill pass behind [`ModelRunner::forward_prefill_chunk`] and
+    /// [`Self::forward_prefill_chunk_with_images`]: `images`, when given, supplies the rows that
+    /// replace its placeholder token (validated by the caller).
+    fn prefill_chunk_inner<W: Glm5WeightProvider + ?Sized>(
+        &mut self,
+        weights: &mut W,
+        tokens: &[u32],
+        images: Option<ImageRows<'_>>,
+        compute_last_logits: bool,
+    ) -> Result<Option<&[f32]>, Glm5RunnerError> {
+        self.stage_digests.clear();
+        self.validate_pass_inputs(
+            weights,
+            tokens,
+            self.max_batch_cols,
+            images.map(|i| i.token),
+        )?;
+        self.validate_gpu_mode(weights)?;
+        let start_pos = self.seq.cache().seq_len();
+        let k = tokens.len();
+        let hidden = self.config.hidden();
+
+        if weights.gpu_trunk().is_some() {
+            self.seq.trunk_mut().clear();
+            self.seq.draft_mut().clear();
+            let mut placed = 0usize;
+            for (col, &tok) in tokens.iter().enumerate() {
+                embed_column(
+                    &*weights,
+                    tok,
+                    images,
+                    &mut placed,
+                    &mut self.scratch.normed_cols[col * hidden..(col + 1) * hidden],
+                )?;
+            }
+            let slot_id = self.seq.cache().gpu_slot_id();
+            let stage_opt = if self.stage_digests_enabled {
+                Some(&mut self.stage_digests)
+            } else {
+                None
+            };
+            let logits_opt = if compute_last_logits {
+                Some(self.scratch.logits.as_mut())
+            } else {
+                None
+            };
+            let run_res = if let Some(gpu) = weights.gpu_trunk_mut() {
+                gpu.forward_prefill_slot(
+                    slot_id,
+                    start_pos,
+                    &self.scratch.normed_cols[..k * hidden],
+                    &mut self.scratch.trunk_out_cols[..k * hidden],
+                    &mut self.seq.cache_mut().last_hc_mean,
+                    logits_opt,
+                    stage_opt,
+                )
+            } else {
+                return Err(Glm5RunnerError::AccelStateMismatch);
+            };
+            let (router_ties, idx_ties) = match run_res {
+                Ok(ties) => ties,
+                Err(err) => {
+                    self.seq.cache_mut().poisoned = true;
+                    self.seq.cache_mut().has_last_hc_mean = false;
+                    self.seq.trunk_mut().clear();
+                    self.seq.draft_mut().clear();
+                    self.stage_digests.clear();
+                    return Err(err);
+                }
+            };
+            {
+                let cache = self.seq.cache_mut();
+                cache.seq_len = start_pos + k;
+                cache.has_last_hc_mean = true;
+                cache.router_ties = cache.router_ties.saturating_add(router_ties);
+                cache.indexer_cut_ties = cache.indexer_cut_ties.saturating_add(idx_ties);
+                cache.trunk_epochs.record_advance(cache.seq_len);
+            }
+            self.seq.trunk_mut().buffer_mut()[..k * hidden]
+                .copy_from_slice(&self.scratch.trunk_out_cols[..k * hidden]);
+            self.seq.trunk_mut().set_valid(start_pos, k);
+
+            if !compute_last_logits {
+                return Ok(None);
+            }
+            let last_col = &self.seq.trunk().buffer()[(k - 1) * hidden..k * hidden];
+            if self.stage_digests_enabled {
+                self.stage_digests
+                    .push((StageId::FinalNorm, fork_fnv1a64_f32(last_col)));
+                self.stage_digests
+                    .push((StageId::Logits, fork_fnv1a64_f32(&self.scratch.logits)));
+            }
+            return Ok(Some(&self.scratch.logits));
+        }
+
+        let use_accel = weights.has_accel_state();
+        if (use_accel && start_pos > 0 && !self.accel_state_latched)
+            || (!use_accel && self.accel_state_latched)
+        {
+            return Err(Glm5RunnerError::AccelStateMismatch);
+        }
+        if use_accel {
+            self.accel_state_latched = true;
+        }
+        self.seq.trunk_mut().clear();
+        self.seq.draft_mut().clear();
+
+        {
+            let seq = &mut *self.seq;
+            let stage_opt = if self.stage_digests_enabled {
+                Some(&mut self.stage_digests)
+            } else {
+                None
+            };
+            Self::advance_trunk_batch(
+                &self.config,
+                seq.cache_mut(),
+                &mut self.scratch,
+                weights,
+                PassColumns { tokens, images },
+                0,
+                stage_opt,
+            )?;
+            seq.trunk_mut().buffer_mut()[..k * hidden]
+                .copy_from_slice(&self.scratch.trunk_out_cols[..k * hidden]);
+            seq.trunk_mut().set_valid(start_pos, k);
+        }
+
+        if !compute_last_logits {
+            return Ok(None);
+        }
+
+        let last_col = &self.seq.trunk().buffer()[(k - 1) * hidden..k * hidden];
+        if let Err(err) =
+            weights.project_lm_head(last_col, &mut self.scratch.xq, &mut self.scratch.logits)
+        {
+            self.seq.cache_mut().poisoned = true;
+            self.seq.cache_mut().has_last_hc_mean = false;
+            self.seq.trunk_mut().clear();
+            self.seq.draft_mut().clear();
+            self.stage_digests.clear();
+            return Err(err);
+        }
+        if self.stage_digests_enabled {
+            self.stage_digests
+                .push((StageId::FinalNorm, fork_fnv1a64_f32(last_col)));
+            self.stage_digests
+                .push((StageId::Logits, fork_fnv1a64_f32(&self.scratch.logits)));
+        }
+        Ok(Some(&self.scratch.logits))
+    }
+
     fn validate_pass_inputs<W: Glm5WeightProvider + ?Sized>(
         &self,
         weights: &W,
         tokens: &[u32],
         max_cols: usize,
+        image_token: Option<u32>,
     ) -> Result<(), Glm5RunnerError> {
         if weights.config() != &self.config {
             return Err(Glm5RunnerError::ConfigMismatch);
@@ -2625,7 +2983,7 @@ impl Glm5Runner {
         }
         let vocab_size = self.config.vocab_size();
         for &tok in tokens {
-            if (tok as usize) >= vocab_size {
+            if Some(tok) != image_token && (tok as usize) >= vocab_size {
                 return Err(Glm5RunnerError::TokenOutOfVocabulary {
                     token_id: tok,
                     vocab_size,
@@ -2652,10 +3010,11 @@ impl Glm5Runner {
         cache: &mut Glm5Cache,
         scratch: &mut Glm5Scratch,
         weights: &mut W,
-        tokens: &[u32],
+        columns: PassColumns<'_>,
         dst_col_offset: usize,
         mut stage_out: Option<&mut Vec<(StageId, u64)>>,
     ) -> Result<(), Glm5RunnerError> {
+        let PassColumns { tokens, images } = columns;
         let k = tokens.len();
         let hidden = config.hidden();
         let hc_dim = hidden * HC_STREAMS;
@@ -2672,8 +3031,9 @@ impl Glm5Runner {
         // multi-step verify callers never observe partially advanced layer state as healthy.
         let step_result = (|| -> Result<(), Glm5RunnerError> {
             // 1. Token embedding lookup + 4-stream replication (`inp_embd` -> `hc_init`).
+            let mut placed = 0usize;
             for (col, &tok) in tokens.iter().enumerate() {
-                weights.embed_token(tok, &mut scratch.embed_row)?;
+                embed_column(weights, tok, images, &mut placed, &mut scratch.embed_row)?;
                 spec.hc_embed(
                     &scratch.embed_row,
                     &mut scratch.streams[col * hc_dim..(col + 1) * hc_dim],
@@ -3296,137 +3656,7 @@ impl ModelRunner for Glm5Runner {
         tokens: &[u32],
         compute_last_logits: bool,
     ) -> Result<Option<&[f32]>, Self::Error> {
-        self.stage_digests.clear();
-        self.validate_pass_inputs(weights, tokens, self.max_batch_cols)?;
-        self.validate_gpu_mode(weights)?;
-        let start_pos = self.seq.cache().seq_len();
-        let k = tokens.len();
-        let hidden = self.config.hidden();
-
-        if weights.gpu_trunk().is_some() {
-            self.seq.trunk_mut().clear();
-            self.seq.draft_mut().clear();
-            for (col, &tok) in tokens.iter().enumerate() {
-                weights.embed_token(
-                    tok,
-                    &mut self.scratch.normed_cols[col * hidden..(col + 1) * hidden],
-                )?;
-            }
-            let slot_id = self.seq.cache().gpu_slot_id();
-            let stage_opt = if self.stage_digests_enabled {
-                Some(&mut self.stage_digests)
-            } else {
-                None
-            };
-            let logits_opt = if compute_last_logits {
-                Some(self.scratch.logits.as_mut())
-            } else {
-                None
-            };
-            let run_res = if let Some(gpu) = weights.gpu_trunk_mut() {
-                gpu.forward_prefill_slot(
-                    slot_id,
-                    start_pos,
-                    &self.scratch.normed_cols[..k * hidden],
-                    &mut self.scratch.trunk_out_cols[..k * hidden],
-                    &mut self.seq.cache_mut().last_hc_mean,
-                    logits_opt,
-                    stage_opt,
-                )
-            } else {
-                return Err(Glm5RunnerError::AccelStateMismatch);
-            };
-            let (router_ties, idx_ties) = match run_res {
-                Ok(ties) => ties,
-                Err(err) => {
-                    self.seq.cache_mut().poisoned = true;
-                    self.seq.cache_mut().has_last_hc_mean = false;
-                    self.seq.trunk_mut().clear();
-                    self.seq.draft_mut().clear();
-                    self.stage_digests.clear();
-                    return Err(err);
-                }
-            };
-            {
-                let cache = self.seq.cache_mut();
-                cache.seq_len = start_pos + k;
-                cache.has_last_hc_mean = true;
-                cache.router_ties = cache.router_ties.saturating_add(router_ties);
-                cache.indexer_cut_ties = cache.indexer_cut_ties.saturating_add(idx_ties);
-                cache.trunk_epochs.record_advance(cache.seq_len);
-            }
-            self.seq.trunk_mut().buffer_mut()[..k * hidden]
-                .copy_from_slice(&self.scratch.trunk_out_cols[..k * hidden]);
-            self.seq.trunk_mut().set_valid(start_pos, k);
-
-            if !compute_last_logits {
-                return Ok(None);
-            }
-            let last_col = &self.seq.trunk().buffer()[(k - 1) * hidden..k * hidden];
-            if self.stage_digests_enabled {
-                self.stage_digests
-                    .push((StageId::FinalNorm, fork_fnv1a64_f32(last_col)));
-                self.stage_digests
-                    .push((StageId::Logits, fork_fnv1a64_f32(&self.scratch.logits)));
-            }
-            return Ok(Some(&self.scratch.logits));
-        }
-
-        let use_accel = weights.has_accel_state();
-        if (use_accel && start_pos > 0 && !self.accel_state_latched)
-            || (!use_accel && self.accel_state_latched)
-        {
-            return Err(Glm5RunnerError::AccelStateMismatch);
-        }
-        if use_accel {
-            self.accel_state_latched = true;
-        }
-        self.seq.trunk_mut().clear();
-        self.seq.draft_mut().clear();
-
-        {
-            let seq = &mut *self.seq;
-            let stage_opt = if self.stage_digests_enabled {
-                Some(&mut self.stage_digests)
-            } else {
-                None
-            };
-            Self::advance_trunk_batch(
-                &self.config,
-                seq.cache_mut(),
-                &mut self.scratch,
-                weights,
-                tokens,
-                0,
-                stage_opt,
-            )?;
-            seq.trunk_mut().buffer_mut()[..k * hidden]
-                .copy_from_slice(&self.scratch.trunk_out_cols[..k * hidden]);
-            seq.trunk_mut().set_valid(start_pos, k);
-        }
-
-        if !compute_last_logits {
-            return Ok(None);
-        }
-
-        let last_col = &self.seq.trunk().buffer()[(k - 1) * hidden..k * hidden];
-        if let Err(err) =
-            weights.project_lm_head(last_col, &mut self.scratch.xq, &mut self.scratch.logits)
-        {
-            self.seq.cache_mut().poisoned = true;
-            self.seq.cache_mut().has_last_hc_mean = false;
-            self.seq.trunk_mut().clear();
-            self.seq.draft_mut().clear();
-            self.stage_digests.clear();
-            return Err(err);
-        }
-        if self.stage_digests_enabled {
-            self.stage_digests
-                .push((StageId::FinalNorm, fork_fnv1a64_f32(last_col)));
-            self.stage_digests
-                .push((StageId::Logits, fork_fnv1a64_f32(&self.scratch.logits)));
-        }
-        Ok(Some(&self.scratch.logits))
+        self.prefill_chunk_inner(weights, tokens, None, compute_last_logits)
     }
 
     fn project_logits(
@@ -3732,7 +3962,7 @@ impl ModelRunner for Glm5Runner {
                 max: max_verify,
             });
         }
-        self.validate_pass_inputs(weights, tokens, max_verify)?;
+        self.validate_pass_inputs(weights, tokens, max_verify, None)?;
         self.validate_gpu_mode(weights)?;
         if weights.gpu_trunk().is_none() && (self.accel_state_latched || weights.has_accel_state())
         {
@@ -3871,7 +4101,10 @@ impl ModelRunner for Glm5Runner {
                 self.seq.cache_mut(),
                 &mut self.scratch,
                 weights,
-                core::slice::from_ref(&tok),
+                PassColumns {
+                    tokens: core::slice::from_ref(&tok),
+                    images: None,
+                },
                 col,
                 stage_opt,
             );
@@ -7343,6 +7576,355 @@ mod state_stream_tests {
         let mut sink = Vec::new();
         assert!(accel.write_state(&wa, None, &mut sink).is_err());
         assert!(accel.read_state(&mut wa, &mut Cursor::new(vec![])).is_err());
+        Ok(())
+    }
+
+    /// Image rows unlike any token embedding: a ramp scaled per row.
+    fn image_rows(n: usize, hidden: usize) -> Vec<f32> {
+        (0..n * hidden)
+            .map(|i| ((i % hidden) as f32 - 20.0) * 0.03 * (1.0 + (i / hidden) as f32))
+            .collect()
+    }
+
+    /// Prefills `tokens` in chunks of `chunk`, the last chunk with logits.
+    fn prefill_with_images<W: Glm5WeightProvider + ?Sized>(
+        runner: &mut Glm5Runner,
+        weights: &mut W,
+        tokens: &[u32],
+        images: &mut ImageEmbeddingCursor<'_>,
+        chunk: usize,
+    ) -> Result<Vec<f32>, Glm5RunnerError> {
+        let mut logits = Vec::new();
+        let n_chunks = tokens.len().div_ceil(chunk);
+        for (i, part) in tokens.chunks(chunk).enumerate() {
+            let last = i + 1 == n_chunks;
+            if let Some(l) =
+                runner.forward_prefill_chunk_with_images(weights, part, images, last)?
+            {
+                logits = l.to_vec();
+            }
+        }
+        Ok(logits)
+    }
+
+    #[test]
+    fn image_cursor_counts_rows_and_checks_its_shape() -> TestResult {
+        let rows = image_rows(3, 8);
+        let mut cursor = ImageEmbeddingCursor::for_glm5(&rows, 8)?;
+        assert_eq!(cursor.image_token_id(), GLM5_IMAGE_TOKEN_ID);
+        assert_eq!(cursor.hidden(), 8);
+        assert_eq!(
+            (
+                cursor.total_tokens(),
+                cursor.consumed_tokens(),
+                cursor.remaining_tokens()
+            ),
+            (3, 0, 3)
+        );
+        assert!(!cursor.is_exhausted());
+        assert!(matches!(
+            cursor.require_exhausted(),
+            Err(Glm5RunnerError::ImageTokenCountMismatch {
+                expected_tokens: 3,
+                actual_tokens: 0
+            })
+        ));
+        cursor.consumed = 3;
+        assert!(cursor.is_exhausted());
+        assert_eq!(cursor.remaining_tokens(), 0);
+        cursor.require_exhausted()?;
+        assert!(ImageEmbeddingCursor::new(&[], 8, 7)?.is_exhausted());
+        assert!(matches!(
+            ImageEmbeddingCursor::new(&rows[..7], 8, 7),
+            Err(Glm5RunnerError::ImageEmbeddingShape { hidden: 8, len: 7 })
+        ));
+        assert!(matches!(
+            ImageEmbeddingCursor::new(&rows, 0, 7),
+            Err(Glm5RunnerError::ImageEmbeddingShape { hidden: 0, .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn image_prefill_is_chunk_invariant_and_rejects_without_poisoning() -> TestResult {
+        let cfg = tiny_test_config(4, 1, 0)?;
+        let hidden = cfg.hidden();
+        let img = GLM5_IMAGE_TOKEN_ID;
+        // Two images of three and two rows between text tokens; chunks of three split both runs.
+        let tokens = [1, 2, img, img, img, 3, 4, img, img, 5];
+        let rows = image_rows(5, hidden);
+        let mut weights = SyntheticGlm5Weights::new(cfg.clone())?;
+
+        let mut whole = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut cursor = ImageEmbeddingCursor::for_glm5(&rows, hidden)?;
+        let want =
+            prefill_with_images(&mut whole, &mut weights, &tokens, &mut cursor, tokens.len())?;
+        cursor.require_exhausted()?;
+        assert_eq!(want.len(), cfg.vocab_size());
+
+        let mut chunked = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut cursor = ImageEmbeddingCursor::for_glm5(&rows, hidden)?;
+        let got = prefill_with_images(&mut chunked, &mut weights, &tokens, &mut cursor, 3)?;
+        cursor.require_exhausted()?;
+        assert_eq!(
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(chunked.seq.cache().seq_len(), tokens.len());
+
+        // Other rows give other logits, so the rows really are the placeholders' inputs.
+        let other: Vec<f32> = rows.iter().map(|v| -v).collect();
+        let mut flipped = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut cursor = ImageEmbeddingCursor::for_glm5(&other, hidden)?;
+        let changed = prefill_with_images(&mut flipped, &mut weights, &tokens, &mut cursor, 4)?;
+        assert_ne!(changed, want);
+
+        // Too many placeholders: refused before any state changes, cursor untouched.
+        let mut runner = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut cursor = ImageEmbeddingCursor::for_glm5(&rows, hidden)?;
+        runner.forward_prefill_chunk_with_images(&mut weights, &tokens[..4], &mut cursor, false)?;
+        assert_eq!(cursor.consumed_tokens(), 2);
+        let err = runner.forward_prefill_chunk_with_images(
+            &mut weights,
+            &[img, img, img, img],
+            &mut cursor,
+            false,
+        );
+        assert!(matches!(
+            err,
+            Err(Glm5RunnerError::ImageTokenCountMismatch {
+                expected_tokens: 5,
+                actual_tokens: 6
+            })
+        ));
+        assert_eq!(cursor.consumed_tokens(), 2);
+        assert_eq!(runner.seq.cache().seq_len(), 4);
+        assert!(!runner.seq.cache().poisoned);
+        // The sequence carries on to the same result as the uninterrupted one.
+        let resumed = prefill_with_images(&mut runner, &mut weights, &tokens[4..], &mut cursor, 6)?;
+        cursor.require_exhausted()?;
+        assert_eq!(resumed, want);
+
+        // Rows of the wrong width are refused the same way.
+        let narrow = image_rows(2, hidden / 2);
+        let mut runner = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut cursor = ImageEmbeddingCursor::for_glm5(&narrow, hidden / 2)?;
+        assert!(matches!(
+            runner.forward_prefill_chunk_with_images(&mut weights, &[1, img], &mut cursor, false),
+            Err(Glm5RunnerError::ImageEmbeddingShape { .. })
+        ));
+        assert_eq!(runner.seq.cache().seq_len(), 0);
+        // Outside the image path the placeholder is an ordinary out-of-vocabulary token.
+        assert!(
+            runner
+                .forward_prefill_chunk(&mut weights, &[1, img], false)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// A GPU trunk stand-in whose state is a running digest of every embedding column it was
+    /// given; its outputs are functions of that digest.
+    struct DigestTrunk {
+        digest: u64,
+        columns: Vec<Vec<f32>>,
+    }
+
+    impl Glm5GpuTrunk for DigestTrunk {
+        fn prefill_policy(&self) -> Glm5GpuPrefillPolicy {
+            Glm5GpuPrefillPolicy::IeeeLane32Only
+        }
+
+        fn ensure_slot(&mut self, _slot_id: u32) -> Result<(), Glm5RunnerError> {
+            Ok(())
+        }
+
+        fn reset_slot(&mut self, _slot_id: u32) -> Result<(), Glm5RunnerError> {
+            self.digest = fwe_core::digest::FORK_FNV_BASIS;
+            self.columns.clear();
+            Ok(())
+        }
+
+        fn forward_prefill_slot(
+            &mut self,
+            _slot_id: u32,
+            _start_pos: usize,
+            embeddings: &[f32],
+            trunk_out: &mut [f32],
+            last_hc_mean: &mut [f32],
+            last_logits_out: Option<&mut [f32]>,
+            _stage_out: Option<&mut Vec<(StageId, u64)>>,
+        ) -> Result<(u64, u64), Glm5RunnerError> {
+            let hidden = last_hc_mean.len().max(1);
+            for (col, out) in embeddings
+                .chunks_exact(hidden)
+                .zip(trunk_out.chunks_exact_mut(hidden))
+            {
+                self.digest = fork_fnv1a64_update_f32(self.digest, col);
+                self.columns.push(col.to_vec());
+                out.fill((self.digest >> 40) as f32);
+            }
+            last_hc_mean.fill(0.0);
+            if let Some(logits) = last_logits_out {
+                for (i, l) in logits.iter_mut().enumerate() {
+                    *l = ((self.digest >> (i % 40)) & 0xffff) as f32;
+                }
+            }
+            Ok((0, 0))
+        }
+
+        fn forward_decode_batch_slots(
+            &mut self,
+            _slot_ids: &[u32],
+            _positions: &[u32],
+            _embeddings: &[f32],
+            _trunk_outs: &mut [f32],
+            _hc_means: &mut [f32],
+            _logits_out: &mut [f32],
+            _ties_out: &mut [(u64, u64)],
+            _stage_out: Option<&mut Vec<(StageId, u64)>>,
+        ) -> Result<(), Glm5RunnerError> {
+            Err(Glm5RunnerError::ConfigMismatch)
+        }
+
+        fn project_lm_head_gpu(
+            &mut self,
+            _hidden: &[f32],
+            _logits_out: &mut [f32],
+        ) -> Result<(), Glm5RunnerError> {
+            Err(Glm5RunnerError::ConfigMismatch)
+        }
+
+        fn download_slot_compact_state(
+            &self,
+            _slot_id: u32,
+            _seq_len: usize,
+            _kda_out: &mut Vec<Glm5KdaPrefixState>,
+            _dsa_out: &mut Vec<(Box<[u16]>, Box<[u16]>, usize)>,
+        ) -> Result<(), Glm5RunnerError> {
+            Err(Glm5RunnerError::ConfigMismatch)
+        }
+
+        fn upload_slot_compact_state(
+            &mut self,
+            _slot_id: u32,
+            _new_seq_len: usize,
+            _kda_in: &[Glm5TrunkKdaCompact<'_>],
+            _dsa_in: &[(&[u16], &[u16], usize)],
+        ) -> Result<(), Glm5RunnerError> {
+            Err(Glm5RunnerError::ConfigMismatch)
+        }
+
+        fn download_slot_full_state(
+            &self,
+            _slot_id: u32,
+            _seq_len: usize,
+            _kda_out: &mut Vec<Glm5KdaPrefixState>,
+            _dsa_out: &mut Vec<(Box<[u16]>, Box<[u16]>, Box<[u16]>, usize)>,
+        ) -> Result<(), Glm5RunnerError> {
+            Err(Glm5RunnerError::ConfigMismatch)
+        }
+
+        fn upload_slot_full_state(
+            &mut self,
+            _slot_id: u32,
+            _seq_len: usize,
+            _kda_in: &[Glm5TrunkKdaCompact<'_>],
+            _dsa_in: &[Glm5TrunkDsaFullUpload<'_>],
+        ) -> Result<(), Glm5RunnerError> {
+            Err(Glm5RunnerError::ConfigMismatch)
+        }
+    }
+
+    /// [`SyntheticGlm5Weights`] with a [`DigestTrunk`].
+    struct DigestTrunkWeights {
+        inner: SyntheticGlm5Weights,
+        trunk: DigestTrunk,
+    }
+
+    impl Glm5WeightProvider for DigestTrunkWeights {
+        fn config(&self) -> &Glm5Config {
+            self.inner.config()
+        }
+
+        fn embed_token(&self, token_id: u32, dst: &mut [f32]) -> Result<(), Glm5RunnerError> {
+            self.inner.embed_token(token_id, dst)
+        }
+
+        fn trunk_layer_and_ops(
+            &mut self,
+            layer: usize,
+        ) -> Result<(Glm5TrunkLayerWeights<'_>, &mut dyn Glm5MatrixOps), Glm5RunnerError> {
+            self.inner.trunk_layer_and_ops(layer)
+        }
+
+        fn output_norm(&self) -> &[f32] {
+            self.inner.output_norm()
+        }
+
+        fn gpu_trunk(&self) -> Option<&dyn Glm5GpuTrunk> {
+            Some(&self.trunk)
+        }
+
+        fn gpu_trunk_mut(&mut self) -> Option<&mut dyn Glm5GpuTrunk> {
+            Some(&mut self.trunk)
+        }
+
+        fn project_lm_head(
+            &mut self,
+            hidden: &[f32],
+            xq_scratch: &mut [u8],
+            logits_out: &mut [f32],
+        ) -> Result<(), Glm5RunnerError> {
+            self.inner.project_lm_head(hidden, xq_scratch, logits_out)
+        }
+
+        fn has_accel_state(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn image_prefill_on_a_gpu_trunk_places_rows_and_is_chunk_invariant() -> TestResult {
+        let cfg = tiny_test_config(4, 1, 0)?;
+        let hidden = cfg.hidden();
+        let img = GLM5_IMAGE_TOKEN_ID;
+        let tokens = [7, img, img, img, 8, img, img, 9];
+        let rows = image_rows(5, hidden);
+        let run = |chunk: usize| -> Result<(Vec<f32>, DigestTrunk), Box<dyn std::error::Error>> {
+            let mut weights = DigestTrunkWeights {
+                inner: SyntheticGlm5Weights::new(cfg.clone())?,
+                trunk: DigestTrunk {
+                    digest: fwe_core::digest::FORK_FNV_BASIS,
+                    columns: Vec::new(),
+                },
+            };
+            let mut runner = Glm5Runner::new_gpu_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+            let mut cursor = ImageEmbeddingCursor::for_glm5(&rows, hidden)?;
+            let logits =
+                prefill_with_images(&mut runner, &mut weights, &tokens, &mut cursor, chunk)?;
+            cursor.require_exhausted()?;
+            Ok((logits, weights.trunk))
+        };
+        let (want, whole) = run(tokens.len())?;
+        let (got, chunked) = run(3)?;
+        assert_eq!(got, want);
+        assert_eq!(chunked.digest, whole.digest);
+        assert_eq!(whole.columns.len(), tokens.len());
+        // Placeholder columns carry the image rows in order; the others the token embeddings.
+        let weights = SyntheticGlm5Weights::new(cfg.clone())?;
+        let mut row = 0;
+        for (col, &tok) in whole.columns.iter().zip(&tokens) {
+            if tok == img {
+                assert_eq!(col[..], rows[row * hidden..(row + 1) * hidden]);
+                row += 1;
+            } else {
+                let mut embedded = vec![0.0_f32; hidden];
+                weights.embed_token(tok, &mut embedded)?;
+                assert_eq!(*col, embedded);
+            }
+        }
+        assert_eq!(row, 5);
         Ok(())
     }
 }

@@ -12,17 +12,25 @@ use fwe_core::attention::KvPrecision;
 use fwe_core::digest::{FORK_FNV_BASIS, fork_fnv1a64_f32, fork_fnv1a64_update_f32};
 use fwe_core::ggml_dot::{DotMatrix, DotWeight};
 use fwe_core::ggml_quant::{QuantType, dequantize_row};
+use fwe_core::glm5::GLM5_IMAGE_TOKEN_ID;
 use fwe_core::glm5::{Glm5Config, Glm5Ffn, Glm5Mixer, HC_MIX, McHyperConnection};
 use fwe_core::glm5_ffn::{ExpertStack, Glm5Moe, Glm5Router, RoutedExperts, SwiGlu};
 use fwe_core::glm5_indexer::IndexerWeights;
 use fwe_core::glm5_mla::MlaWeights;
+use fwe_core::glm5_vision::RgbImage;
+use fwe_core::glm5_vision_tower::{
+    Glm5VisionScratch, SequentialVisionOps, VisionAttnPrecision, encode_glm5_image,
+};
 use fwe_core::kda::{KDA_CONV_KERNEL, KdaWeights};
 use fwe_formats::gguf::GgufFile;
+use fwe_formats::mmproj::LoadedGlm5Mmproj;
+use fwe_glm5_fixture::mmproj::{synthetic_rgb, tiny_glm5v_mmproj_gguf};
 use fwe_glm5_fixture::{GOLDEN_JSON, tiny_glm5_gguf};
 use fwe_runtime::cache::LayerCache;
 use fwe_runtime::glm5_model::{
     Glm5FfnWeights, Glm5KdaPrefixState, Glm5MatrixOps, Glm5MixerWeights, Glm5PrefixSnapshot,
-    Glm5Runner, Glm5RunnerError, Glm5TrunkLayerWeights, Glm5WeightProvider, SequentialMatrixOps,
+    Glm5Runner, Glm5RunnerError, Glm5TrunkLayerWeights, Glm5WeightProvider, ImageEmbeddingCursor,
+    SequentialMatrixOps,
 };
 use fwe_runtime::runner::ModelRunner;
 use fwe_runtime::stage_digest::{StageDigest, StageId};
@@ -723,6 +731,119 @@ fn k_column_prefill_is_bit_identical_to_one_token_at_a_time() -> TestResult {
         let batched_snap = batched.capture_prefix_snapshot()?;
         assert_prefix_snapshots_bit_equal(&batched_snap, &single_snap);
     }
+    Ok(())
+}
+
+/// Prefills `tokens` in chunks of `chunk` with `images` in place of the placeholders and returns
+/// the last chunk's logits.
+fn prefill_multimodal(
+    runner: &mut Glm5Runner,
+    weights: &mut TinyGgufWeights,
+    tokens: &[u32],
+    images: &mut ImageEmbeddingCursor<'_>,
+    chunk: usize,
+) -> Result<Vec<f32>, Box<dyn Error>> {
+    let mut logits = Vec::new();
+    let chunks: Vec<&[u32]> = tokens.chunks(chunk).collect();
+    for (ci, part) in chunks.iter().enumerate() {
+        let last = ci + 1 == chunks.len();
+        if let Some(l) = runner.forward_prefill_chunk_with_images(weights, part, images, last)? {
+            logits = l.to_vec();
+        }
+    }
+    Ok(logits)
+}
+
+#[test]
+fn multimodal_prefill_places_projector_rows_and_is_chunk_invariant() -> TestResult {
+    let mut weights = TinyGgufWeights::load()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("mmproj.gguf");
+    std::fs::write(&path, tiny_glm5v_mmproj_gguf()?)?;
+    let mmproj = LoadedGlm5Mmproj::open(&path)?;
+    mmproj.require_text_compatibility(weights.config())?;
+    let hidden = weights.config().hidden();
+
+    // Two images (16 and 20 rows) encoded back to back into one row buffer.
+    let mut rows = Vec::new();
+    let mut counts = Vec::new();
+    for (w, h) in [(28, 28), (60, 40)] {
+        let img = RgbImage::new(w, h, synthetic_rgb(w, h))?;
+        let emb = encode_glm5_image(
+            &mmproj.tower_weights(),
+            &img,
+            VisionAttnPrecision::F16Kv,
+            &mut SequentialVisionOps::new(),
+            &mut Glm5VisionScratch::new(),
+        )?;
+        counts.push(emb.len() / hidden);
+        rows.extend_from_slice(&emb);
+    }
+    let img = GLM5_IMAGE_TOKEN_ID;
+    let mut tokens = vec![3, 17, 29];
+    tokens.extend(std::iter::repeat_n(img, counts[0]));
+    tokens.extend([41, 5]);
+    tokens.extend(std::iter::repeat_n(img, counts[1]));
+    tokens.extend([77, 8, 100]);
+    assert!(tokens.len() < 64);
+
+    let mut whole = Glm5Runner::new_boxed(weights.config().clone(), 128, KvPrecision::F16)?;
+    let mut cursor = ImageEmbeddingCursor::for_glm5(&rows, hidden)?;
+    let want = prefill_multimodal(&mut whole, &mut weights, &tokens, &mut cursor, tokens.len())?;
+    cursor.require_exhausted()?;
+    let want_snap = whole.capture_prefix_snapshot()?;
+
+    let mut chunked = Glm5Runner::new_boxed(weights.config().clone(), 128, KvPrecision::F16)?;
+    let mut cursor = ImageEmbeddingCursor::for_glm5(&rows, hidden)?;
+    let got = prefill_multimodal(&mut chunked, &mut weights, &tokens, &mut cursor, 3)?;
+    cursor.require_exhausted()?;
+    assert_eq!(bits(&got), bits(&want), "chunk size 3 against one chunk");
+    assert_prefix_snapshots_bit_equal(&chunked.capture_prefix_snapshot()?, &want_snap);
+
+    // The rows drive the result: the same prompt with the images swapped in order differs.
+    let (first, second) = rows.split_at(counts[0] * hidden);
+    let swapped_rows = [
+        &second[..counts[0] * hidden],
+        first,
+        &second[counts[0] * hidden..],
+    ]
+    .concat();
+    let mut swapped = Glm5Runner::new_boxed(weights.config().clone(), 128, KvPrecision::F16)?;
+    let mut cursor = ImageEmbeddingCursor::for_glm5(&swapped_rows, hidden)?;
+    let other = prefill_multimodal(&mut swapped, &mut weights, &tokens, &mut cursor, 7)?;
+    assert_ne!(bits(&other), bits(&want));
+
+    // A chunk with more placeholders than rows remain is refused without touching the sequence
+    // or the cursor, and the prompt then finishes with the same logits.
+    let mut runner = Glm5Runner::new_boxed(weights.config().clone(), 128, KvPrecision::F16)?;
+    let short = &rows[..(counts[0] + counts[1] - 1) * hidden];
+    let mut cursor = ImageEmbeddingCursor::for_glm5(short, hidden)?;
+    let split = 3 + counts[0] + 2;
+    prefill_multimodal(&mut runner, &mut weights, &tokens[..split], &mut cursor, 5)?;
+    let before = runner.capture_prefix_snapshot()?;
+    let err =
+        runner.forward_prefill_chunk_with_images(&mut weights, &tokens[split..], &mut cursor, true);
+    assert!(matches!(
+        err,
+        Err(Glm5RunnerError::ImageTokenCountMismatch { expected_tokens, actual_tokens })
+            if expected_tokens == counts[0] + counts[1] - 1
+                && actual_tokens == counts[0] + counts[1]
+    ));
+    assert_eq!(cursor.consumed_tokens(), counts[0]);
+    assert_prefix_snapshots_bit_equal(&runner.capture_prefix_snapshot()?, &before);
+    let mut cursor = ImageEmbeddingCursor::for_glm5(&rows, hidden)?;
+    let mut fresh = Glm5Runner::new_boxed(weights.config().clone(), 128, KvPrecision::F16)?;
+    prefill_multimodal(
+        &mut fresh,
+        &mut weights,
+        &tokens[..split],
+        &mut cursor,
+        split,
+    )?;
+    assert!(cursor.require_exhausted().is_err());
+    let resumed = prefill_multimodal(&mut fresh, &mut weights, &tokens[split..], &mut cursor, 4)?;
+    cursor.require_exhausted()?;
+    assert_eq!(bits(&resumed), bits(&want));
     Ok(())
 }
 
