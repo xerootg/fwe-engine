@@ -366,9 +366,11 @@ impl Glm5VisionConfig {
     }
 
     /// Rebuilds the configuration with a caller-chosen image token budget, the way the
-    /// reference server honors explicit limits: `Some` token counts replace that side of the
-    /// active budget (one token is one `patch_size * spatial_merge_size` merge block of
-    /// pixels), `None` keeps the current value. Every requested budget stays within
+    /// reference server honors explicit limits. It always starts from the checkpoint's own
+    /// budget, so calls never compound: `Some` token counts replace that side (one token is one
+    /// `patch_size * spatial_merge_size` merge block of pixels); `None` keeps the checkpoint
+    /// floor, or the checkpoint ceiling capped at [`DEFAULT_MAX_IMAGE_TOKENS`] merge blocks.
+    /// Every requested budget stays within
     /// [`MAX_VISION_BUDGET_PIXELS`] and at or above one merge block. A floor that ends up above
     /// the ceiling is clamped down to it, as the reference server does after applying explicit
     /// limits.
@@ -381,15 +383,21 @@ impl Glm5VisionConfig {
         let block_area = block
             .checked_mul(block)
             .ok_or(Glm5VisionError::GeometryOverflow("patch-size product"))?;
+        // Like the reference server, start from the checkpoint's own budget every time (never
+        // from an earlier call's clamped values), replace the requested sides, apply the default
+        // token cap only when no explicit ceiling was given, then clamp the floor under the
+        // ceiling.
         let mut budget = self.clone();
-        if let Some(tokens) = max_tokens {
-            budget.image_max_pixels =
-                Self::token_budget_pixels(tokens, block_area, "max image tokens")?;
-        }
-        if let Some(tokens) = min_tokens {
-            budget.image_min_pixels =
-                Self::token_budget_pixels(tokens, block_area, "min image tokens")?;
-        }
+        budget.image_max_pixels = match max_tokens {
+            Some(tokens) => Self::token_budget_pixels(tokens, block_area, "max image tokens")?,
+            None => self
+                .model_max_pixels
+                .min(u64::from(DEFAULT_MAX_IMAGE_TOKENS) * block_area),
+        };
+        budget.image_min_pixels = match min_tokens {
+            Some(tokens) => Self::token_budget_pixels(tokens, block_area, "min image tokens")?,
+            None => self.model_min_pixels,
+        };
         budget.image_min_pixels = budget.image_min_pixels.min(budget.image_max_pixels);
         Ok(budget)
     }
@@ -930,8 +938,15 @@ fn clip8(v: i32) -> u8 {
     }
 }
 
-/// Horizontal pass: resamples width to `out_nx`, preserving height, on interleaved RGB8. Each
-/// output column's filter window is computed once and applied across every row.
+/// Largest horizontal weight table (`out_nx * ksize` fixed-point entries, 16 MiB) the
+/// horizontal pass materializes so it can sweep the source row by row. Wider tables only arise
+/// for extreme downscale ratios, where the pass falls back to one window at a time.
+const MAX_HORIZONTAL_TABLE_ENTRIES: usize = 4 << 20;
+
+/// Horizontal pass: resamples width to `out_nx`, preserving height, on interleaved RGB8. When
+/// the per-column weight table is small (every non-extreme aspect), it is built once and the
+/// source is swept row by row for cache locality; otherwise each output column's window is
+/// computed once and applied across every row. Both orders produce identical bytes.
 fn resample_horizontal(
     src: &[u8],
     in_nx: usize,
@@ -939,24 +954,65 @@ fn resample_horizontal(
     out_nx: usize,
     win: &mut AxisWindow,
 ) -> Vec<u8> {
+    resample_horizontal_with_table_cap(src, in_nx, in_ny, out_nx, win, MAX_HORIZONTAL_TABLE_ENTRIES)
+}
+
+/// [`resample_horizontal`] with the table-size threshold as a parameter, so tests can force
+/// either sweep order on the same input.
+fn resample_horizontal_with_table_cap(
+    src: &[u8],
+    in_nx: usize,
+    in_ny: usize,
+    out_nx: usize,
+    win: &mut AxisWindow,
+    table_cap: usize,
+) -> Vec<u8> {
     let mut out = vec![0u8; out_nx * in_ny * 3];
+    let ksize = win.weights.len();
+    let apply = |src_row: &[u8], xmin: usize, ks: &[i32], dst: &mut [u8]| {
+        let (mut s0, mut s1, mut s2) = (ACCUMULATOR_BIAS, ACCUMULATOR_BIAS, ACCUMULATOR_BIAS);
+        for (k, &w) in ks.iter().enumerate() {
+            let p = &src_row[(xmin + k) * 3..][..3];
+            s0 = s0.wrapping_add(i32::from(p[0]).wrapping_mul(w));
+            s1 = s1.wrapping_add(i32::from(p[1]).wrapping_mul(w));
+            s2 = s2.wrapping_add(i32::from(p[2]).wrapping_mul(w));
+        }
+        dst[0] = clip8(s0 >> PRECISION_BITS);
+        dst[1] = clip8(s1 >> PRECISION_BITS);
+        dst[2] = clip8(s2 >> PRECISION_BITS);
+    };
+
+    if out_nx.saturating_mul(ksize) <= table_cap {
+        let mut bounds = Vec::with_capacity(out_nx);
+        let mut table = vec![0i32; out_nx * ksize];
+        for (xx, row) in table.chunks_exact_mut(ksize).enumerate() {
+            win.compute(in_nx as u32, out_nx as u32, xx as u32);
+            let xcnt = win.xcnt as usize;
+            row[..xcnt].copy_from_slice(&win.weights[..xcnt]);
+            bounds.push((win.xmin as usize, xcnt));
+        }
+        for (yy, dst_row) in out.chunks_exact_mut(out_nx * 3).enumerate() {
+            let src_row = &src[yy * in_nx * 3..][..in_nx * 3];
+            for (xx, (dst, &(xmin, xcnt))) in dst_row
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(&bounds)
+                .enumerate()
+            {
+                apply(src_row, xmin, &table[xx * ksize..][..xcnt], dst);
+            }
+        }
+        return out;
+    }
+
     for xx in 0..out_nx {
         win.compute(in_nx as u32, out_nx as u32, xx as u32);
         let xmin = win.xmin as usize;
         let ks = &win.weights[..win.xcnt as usize];
         for (yy, dst_row) in out.chunks_exact_mut(out_nx * 3).enumerate() {
             let src_row = &src[yy * in_nx * 3..][..in_nx * 3];
-            let dst = &mut dst_row[xx * 3..][..3];
-            let (mut s0, mut s1, mut s2) = (ACCUMULATOR_BIAS, ACCUMULATOR_BIAS, ACCUMULATOR_BIAS);
-            for (k, &w) in ks.iter().enumerate() {
-                let p = &src_row[(xmin + k) * 3..][..3];
-                s0 = s0.wrapping_add(i32::from(p[0]).wrapping_mul(w));
-                s1 = s1.wrapping_add(i32::from(p[1]).wrapping_mul(w));
-                s2 = s2.wrapping_add(i32::from(p[2]).wrapping_mul(w));
-            }
-            dst[0] = clip8(s0 >> PRECISION_BITS);
-            dst[1] = clip8(s1 >> PRECISION_BITS);
-            dst[2] = clip8(s2 >> PRECISION_BITS);
+            apply(src_row, xmin, ks, &mut dst_row[xx * 3..][..3]);
         }
     }
     out
@@ -1139,6 +1195,20 @@ mod tests {
         // The largest budget the sanity ceiling allows is accepted.
         let max_full = cfg.with_token_budget(None, Some(81_632))?;
         assert_eq!(max_full.image_max_pixels(), 63_999_488);
+        // Calls start from the checkpoint budget, so an earlier clamp never carries over.
+        let rechained = low.with_token_budget(None, Some(8_000))?;
+        assert_eq!(rechained.image_min_pixels(), 12_544);
+        assert_eq!(rechained.image_max_pixels(), 6_272_000);
+        assert_eq!(low.with_token_budget(None, None)?, cfg);
+        // A checkpoint floor above the default cap is kept under an explicit ceiling that
+        // clears it, as the reference server keeps it.
+        let tall = Glm5VisionConfig::new(
+            14, 2, 448, 1024, 4096, 24, 16, 4096, 10_240, 2_000_000, 3_000_000, 10.0, 1e-5,
+            10_000.0, [0.0; 3], [1.0; 3],
+        )?;
+        let tall_full = tall.with_token_budget(None, Some(3_000))?;
+        assert_eq!(tall_full.image_min_pixels(), 2_000_000);
+        assert_eq!(tall_full.image_max_pixels(), 2_352_000);
         Ok(())
     }
 
@@ -1396,6 +1466,15 @@ mod tests {
         }
         // Canvas and content geometry computed from the reference server's canvas sizing.
         let cases = [
+            // Aligns to exactly the pixel floor (56 x 224 = 12_544): the reference keeps the
+            // aligned canvas rather than upscaling, since its floor check is strict.
+            GeometryCase {
+                size: (30, 200),
+                budget: &default_budget,
+                canvas: (56, 224),
+                content: (33, 224),
+                tokens: 16,
+            },
             GeometryCase {
                 size: (5000, 3000),
                 budget: &default_budget,
@@ -1538,7 +1617,36 @@ mod tests {
             resize_bicubic(&img, 4, 0),
             Err(Glm5VisionError::ResizeTarget { .. })
         ));
+        // The same boundary on the height side.
+        let column = RgbImage::new(1, 32_768, vec![0; 32_768 * 3])?;
+        let tall = resize_bicubic(&column, 1, 65_536)?;
+        assert_eq!((tall.width(), tall.height()), (1, 65_536));
+        assert!(matches!(
+            resize_bicubic(&column, 1, 65_537),
+            Err(Glm5VisionError::ResizeTarget {
+                width: 1,
+                height: 65_537
+            })
+        ));
         Ok(())
+    }
+
+    #[test]
+    fn horizontal_sweep_orders_produce_identical_bytes() {
+        // The row-major table sweep and the per-column fallback must agree byte for byte, for
+        // downscales and upscales alike.
+        let (in_nx, in_ny) = (97usize, 13usize);
+        let src: Vec<u8> = (0..in_nx * in_ny * 3)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 7) as u8)
+            .collect();
+        for out_nx in [1usize, 5, 28, 96, 98, 311] {
+            let mut a = AxisWindow::new(in_nx as u32, out_nx as u32);
+            let mut b = AxisWindow::new(in_nx as u32, out_nx as u32);
+            let table =
+                resample_horizontal_with_table_cap(&src, in_nx, in_ny, out_nx, &mut a, usize::MAX);
+            let columns = resample_horizontal_with_table_cap(&src, in_nx, in_ny, out_nx, &mut b, 0);
+            assert_eq!(table, columns, "out_nx={out_nx}");
+        }
     }
 
     #[test]

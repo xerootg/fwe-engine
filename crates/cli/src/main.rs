@@ -359,7 +359,7 @@ pub(crate) fn print_glm5v_mmproj(title: &str, spec: &Glm5MmprojSpec) {
         cfg.rope_theta(),
     );
     println!(
-        "tensors: {} blocks x 14, patch_embd {:?} x2 + bias {:?}, post_ln {:?}, patch_merger {:?}, fc {:?}, merger gate/up {:?}/down {:?}, all {:?} or F32",
+        "tensors: {} blocks x 14, patch_embd {:?} x2 + bias {:?}, post_ln {:?}, patch_merger {:?}, fc {:?}, merger gate/up {:?}/down {:?}, merger gate stored as {:?} (each matrix BF16 or F32)",
         spec.blocks().len(),
         spec.patch_embd().dims(),
         spec.patch_embd_bias().dims(),

@@ -2420,8 +2420,8 @@ impl ModelLoader for Glm5vMmprojLoader {
         _args: &ModelLoadArgs<'_>,
     ) -> Result<LoadedParts, Box<dyn std::error::Error>> {
         Err(
-            "an mmproj checkpoint carries a vision encoder, not a text model; load the text \
-             model GGUF and pass the mmproj file beside it"
+            "an mmproj checkpoint carries a vision encoder, not a text model; fwe can inspect \
+             it but does not run vision input yet, so load the text model GGUF instead"
                 .into(),
         )
     }
@@ -4185,8 +4185,8 @@ pub(crate) mod tests {
         };
         assert_eq!(
             load_err,
-            "an mmproj checkpoint carries a vision encoder, not a text model; load the text \
-             model GGUF and pass the mmproj file beside it"
+            "an mmproj checkpoint carries a vision encoder, not a text model; fwe can inspect \
+             it but does not run vision input yet, so load the text model GGUF instead"
         );
         Ok(())
     }

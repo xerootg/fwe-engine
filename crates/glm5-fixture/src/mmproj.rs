@@ -580,6 +580,21 @@ mod tests {
             ),
             "{err:?}"
         );
+        // Exactly at the cap passes the layer-count check and fails later, on the first
+        // block tensor the tiny fixture does not carry.
+        let (_dir, path) = write_bytes(
+            "mmproj.gguf",
+            &build_mmproj(&MmprojOverrides {
+                block_count: Some(MAX_MODEL_LAYERS as u64),
+                ..MmprojOverrides::default()
+            })?
+            .1,
+        )?;
+        let at_cap = GgufFile::open(&path)?.extract_glm5v_mmproj_spec();
+        assert!(
+            matches!(&at_cap, Err(GgufError::MissingTensor(name)) if name.starts_with("v.blk.")),
+            "{at_cap:?}"
+        );
         Ok(())
     }
 
