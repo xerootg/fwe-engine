@@ -636,6 +636,11 @@ mod linux {
     const QSFP_CTRL_MOD_RESET_LOW: u32 = 0x0002_0007;
     const QSFP_LINK_UP_MASK: u32 = 0x03FF_F00F;
     const QSFP_LINK_MOD_PRSN_L_BIT: u32 = 1 << 26;
+    /// `LANE_MAP[31:16]` carries the peer card's `MIG_STATUS` as seen over the link.
+    const QSFP_REMOTE_MIG_SHIFT: u32 = 16;
+    const QSFP_REMOTE_MIG_MASK: u32 = 0xFF01;
+    /// Peer DDR4 calibrated (`MIG_STATUS = 0xA501`).
+    const QSFP_REMOTE_MIG_CALIBRATED: u32 = 0xA501;
 
     const REM_CTRL_START: u32 = 1 << 31;
     const REM_OP_AXI_WRITE: u32 = 1;
@@ -647,6 +652,17 @@ mod linux {
     const REM_STATUS_BUSY: u32 = 1 << 0;
     const REM_STATUS_DONE: u32 = 1 << 1;
     const REM_STATUS_ERR_MASK: u32 = 0x3C;
+
+    /// `op` labels of [`UramBarError::RemoteBridgeFault`]: which bridge step was refused or
+    /// failed.
+    mod bridge_op {
+        pub const ABORT_CLR_DRAIN: &str = "REM_OP_ABORT_CLR_DRAIN";
+        pub const AXIL_READ: &str = "REMOTE_AXIL_READ";
+        pub const AXIL_WRITE: &str = "REMOTE_AXIL_WRITE";
+        pub const AXI_WRITE: &str = "REMOTE_AXI_WRITE";
+        pub const AXI_READ: &str = "REMOTE_AXI_READ";
+        pub const LOCAL_BUFFER_REUSE: &str = "LOCAL_BUFFER_REUSE";
+    }
 
     #[derive(Debug)]
     struct RemotePeerState {
@@ -719,11 +735,51 @@ mod linux {
         }
     }
 
+    /// 32-bit register access to `BAR0`, by byte offset from the start of the BAR.
+    ///
+    /// [`UramBarEngine`] owns every queue and bridge transition (in-flight poisoning, abort and
+    /// drain, refusal of buffer reuse) and reaches the card's registers only through this trait,
+    /// so those transitions run unchanged against the mapped BAR and against a scripted
+    /// register bank.
+    pub trait Bar0Registers {
+        fn read_word(&self, bar0_offset: usize) -> u32;
+        fn write_word(&mut self, bar0_offset: usize, val: u32);
+    }
+
+    /// `BAR0` of the XDMA `_user` device, mapped read-write.
+    pub struct MappedBar0(MmapWindow);
+
+    impl fmt::Debug for MappedBar0 {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("MappedBar0")
+                .field("len", &self.0.len)
+                .finish()
+        }
+    }
+
+    impl Bar0Registers for MappedBar0 {
+        #[inline]
+        fn read_word(&self, bar0_offset: usize) -> u32 {
+            debug_assert!(bar0_offset.is_multiple_of(4) && bar0_offset + 4 <= self.0.len);
+            // SAFETY: `bar0_offset` is word-aligned within the `BAR0_MAP_BYTES` mapping.
+            unsafe { core::ptr::read_volatile(self.0.ptr.add(bar0_offset).cast::<u32>()) }
+        }
+
+        #[inline]
+        fn write_word(&mut self, bar0_offset: usize, val: u32) {
+            debug_assert!(bar0_offset.is_multiple_of(4) && bar0_offset + 4 <= self.0.len);
+            // SAFETY: `bar0_offset` is word-aligned within the `BAR0_MAP_BYTES` mapping.
+            unsafe {
+                core::ptr::write_volatile(self.0.ptr.add(bar0_offset).cast::<u32>(), val);
+            }
+        }
+    }
+
     /// `BAR0` + `BAR4` (`resource4_wc` Write-Combining MMIO staging) + Port-B `C2H` Dual-Port
     /// UltraRAM engine handle, with automatic discovery and pooling of an `M9` `100G` QSFP28
     /// remote peer FPGA card when linked.
-    pub struct UramBarEngine {
-        bar0: MmapWindow,
+    pub struct UramBarEngine<R: Bar0Registers = MappedBar0> {
+        bar0: R,
         bar4: MmapWindow,
         bar4_is_wc: bool,
         h2c: File,
@@ -745,7 +801,7 @@ mod linux {
         stats: UramBarStats,
     }
 
-    impl fmt::Debug for UramBarEngine {
+    impl<R: Bar0Registers> fmt::Debug for UramBarEngine<R> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.debug_struct("UramBarEngine")
                 .field("pci_bdf", &self.pci_bdf)
@@ -760,7 +816,7 @@ mod linux {
         }
     }
 
-    impl Drop for UramBarEngine {
+    impl<R: Bar0Registers> Drop for UramBarEngine<R> {
         fn drop(&mut self) {
             if self.bridge_poisoned_in_flight {
                 let _ = self.abort_and_drain_remote_bridge();
@@ -811,7 +867,7 @@ mod linux {
                     context: "open XDMA C2H (_c2h_0)",
                     source,
                 })?;
-            let bar0 = MmapWindow::map_rw(&bar0_file, BAR0_MAP_BYTES, "mmap BAR0")?;
+            let bar0 = MappedBar0(MmapWindow::map_rw(&bar0_file, BAR0_MAP_BYTES, "mmap BAR0")?);
 
             let (bar4_bus_addr, bar4_len) = parse_bar4_sysfs(pci_bdf)?;
             if bar4_len < URAM_TOTAL_BYTES {
@@ -845,6 +901,25 @@ mod linux {
                 }
             };
 
+            Self::bring_up(bar0, bar4, bar4_is_wc, h2c, c2h, pci_bdf, bar4_bus_addr)
+        }
+    }
+
+    impl<R: Bar0Registers> UramBarEngine<R> {
+        /// Builds the handle over already-opened card resources, checks that `BAR0` holds an
+        /// idle `FWE1` engine with the UltraRAM and descriptor-queue capabilities, and probes
+        /// for a linked remote peer. Every handle is made here, so no handle exists whose
+        /// engine was not seen idle and whose bridge was not checked for a transfer still in
+        /// flight.
+        fn bring_up(
+            bar0: R,
+            bar4: MmapWindow,
+            bar4_is_wc: bool,
+            h2c: File,
+            c2h: File,
+            pci_bdf: &str,
+            bar4_bus_addr: u64,
+        ) -> Result<Self, UramBarError> {
             let res_scratch =
                 AlignedBuffer::new_zeroed(URAM_RES_BYTES).map_err(|_| UramBarError::Io {
                     context: "allocate 4 KiB-aligned UltraRAM C2H result buffer",
@@ -943,8 +1018,11 @@ mod linux {
             if !mod_present {
                 return;
             }
-            let mut rem_mig = (self.read_qsfp_reg(qsfp_reg::LANE_MAP) >> 16) & 0xFF01;
-            if (link_st & QSFP_LINK_UP_MASK) != QSFP_LINK_UP_MASK || rem_mig != 0xA501 {
+            let mut rem_mig = (self.read_qsfp_reg(qsfp_reg::LANE_MAP) >> QSFP_REMOTE_MIG_SHIFT)
+                & QSFP_REMOTE_MIG_MASK;
+            if (link_st & QSFP_LINK_UP_MASK) != QSFP_LINK_UP_MASK
+                || rem_mig != QSFP_REMOTE_MIG_CALIBRATED
+            {
                 // Phase 1: non-disruptive GTY RX Async Gearbox re-sync onto already-lit CWDM4
                 // optical light (never drops RESET_L unless lasers are actually squelched).
                 for _ in 0..4 {
@@ -954,18 +1032,25 @@ mod linux {
                     let poll_until = Instant::now() + Duration::from_millis(250);
                     while Instant::now() < poll_until {
                         link_st = self.read_qsfp_reg(qsfp_reg::LINK_STATUS);
-                        rem_mig = (self.read_qsfp_reg(qsfp_reg::LANE_MAP) >> 16) & 0xFF01;
-                        if (link_st & QSFP_LINK_UP_MASK) == QSFP_LINK_UP_MASK && rem_mig == 0xA501 {
+                        rem_mig = (self.read_qsfp_reg(qsfp_reg::LANE_MAP) >> QSFP_REMOTE_MIG_SHIFT)
+                            & QSFP_REMOTE_MIG_MASK;
+                        if (link_st & QSFP_LINK_UP_MASK) == QSFP_LINK_UP_MASK
+                            && rem_mig == QSFP_REMOTE_MIG_CALIBRATED
+                        {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    if (link_st & QSFP_LINK_UP_MASK) == QSFP_LINK_UP_MASK && rem_mig == 0xA501 {
+                    if (link_st & QSFP_LINK_UP_MASK) == QSFP_LINK_UP_MASK
+                        && rem_mig == QSFP_REMOTE_MIG_CALIBRATED
+                    {
                         break;
                     }
                 }
             }
-            if (link_st & QSFP_LINK_UP_MASK) != QSFP_LINK_UP_MASK || rem_mig != 0xA501 {
+            if (link_st & QSFP_LINK_UP_MASK) != QSFP_LINK_UP_MASK
+                || rem_mig != QSFP_REMOTE_MIG_CALIBRATED
+            {
                 // Phase 2 fallback: full SFF-8679 optical transceiver reboot (gt_reset_all BEFORE
                 // RESET_L to clear latched TX squelch), followed by post-boot GTY RX gearbox sync.
                 self.write_qsfp_reg(qsfp_reg::CTRL, QSFP_CTRL_GT_RESET);
@@ -979,8 +1064,11 @@ mod linux {
 
                 for _ in 0..4 {
                     link_st = self.read_qsfp_reg(qsfp_reg::LINK_STATUS);
-                    rem_mig = (self.read_qsfp_reg(qsfp_reg::LANE_MAP) >> 16) & 0xFF01;
-                    if (link_st & QSFP_LINK_UP_MASK) == QSFP_LINK_UP_MASK && rem_mig == 0xA501 {
+                    rem_mig = (self.read_qsfp_reg(qsfp_reg::LANE_MAP) >> QSFP_REMOTE_MIG_SHIFT)
+                        & QSFP_REMOTE_MIG_MASK;
+                    if (link_st & QSFP_LINK_UP_MASK) == QSFP_LINK_UP_MASK
+                        && rem_mig == QSFP_REMOTE_MIG_CALIBRATED
+                    {
                         break;
                     }
                     self.write_qsfp_reg(qsfp_reg::CTRL, QSFP_CTRL_GT_RESET);
@@ -989,8 +1077,11 @@ mod linux {
                     let poll_until = Instant::now() + Duration::from_millis(250);
                     while Instant::now() < poll_until {
                         link_st = self.read_qsfp_reg(qsfp_reg::LINK_STATUS);
-                        rem_mig = (self.read_qsfp_reg(qsfp_reg::LANE_MAP) >> 16) & 0xFF01;
-                        if (link_st & QSFP_LINK_UP_MASK) == QSFP_LINK_UP_MASK && rem_mig == 0xA501 {
+                        rem_mig = (self.read_qsfp_reg(qsfp_reg::LANE_MAP) >> QSFP_REMOTE_MIG_SHIFT)
+                            & QSFP_REMOTE_MIG_MASK;
+                        if (link_st & QSFP_LINK_UP_MASK) == QSFP_LINK_UP_MASK
+                            && rem_mig == QSFP_REMOTE_MIG_CALIBRATED
+                        {
                             break;
                         }
                         std::thread::sleep(Duration::from_millis(20));
@@ -1000,8 +1091,10 @@ mod linux {
 
             link_st = self.read_qsfp_reg(qsfp_reg::LINK_STATUS);
             let lane_map = self.read_qsfp_reg(qsfp_reg::LANE_MAP);
-            let rem_mig = (lane_map >> 16) & 0xFF01;
-            if (link_st & QSFP_LINK_UP_MASK) != QSFP_LINK_UP_MASK || rem_mig != 0xA501 {
+            let rem_mig = (lane_map >> QSFP_REMOTE_MIG_SHIFT) & QSFP_REMOTE_MIG_MASK;
+            if (link_st & QSFP_LINK_UP_MASK) != QSFP_LINK_UP_MASK
+                || rem_mig != QSFP_REMOTE_MIG_CALIBRATED
+            {
                 return;
             }
 
@@ -1176,44 +1269,22 @@ mod linux {
 
         #[inline]
         fn read_reg(&self, offset: usize) -> u32 {
-            debug_assert!(BAR0_ENGINE_BASE + offset + 4 <= self.bar0.len);
-            // SAFETY: `offset` is word-aligned within `BAR0_MAP_BYTES`.
-            unsafe {
-                core::ptr::read_volatile(self.bar0.ptr.add(BAR0_ENGINE_BASE + offset).cast::<u32>())
-            }
+            self.bar0.read_word(BAR0_ENGINE_BASE + offset)
         }
 
         #[inline]
         fn write_reg(&mut self, offset: usize, val: u32) {
-            debug_assert!(BAR0_ENGINE_BASE + offset + 4 <= self.bar0.len);
-            // SAFETY: `offset` is word-aligned within `BAR0_MAP_BYTES`.
-            unsafe {
-                core::ptr::write_volatile(
-                    self.bar0.ptr.add(BAR0_ENGINE_BASE + offset).cast::<u32>(),
-                    val,
-                );
-            }
+            self.bar0.write_word(BAR0_ENGINE_BASE + offset, val);
         }
 
         #[inline]
         fn read_qsfp_reg(&self, offset: usize) -> u32 {
-            debug_assert!(BAR0_QSFP_BASE + offset + 4 <= self.bar0.len);
-            // SAFETY: `BAR0_QSFP_BASE + offset` is word-aligned within `BAR0_MAP_BYTES`.
-            unsafe {
-                core::ptr::read_volatile(self.bar0.ptr.add(BAR0_QSFP_BASE + offset).cast::<u32>())
-            }
+            self.bar0.read_word(BAR0_QSFP_BASE + offset)
         }
 
         #[inline]
         fn write_qsfp_reg(&mut self, offset: usize, val: u32) {
-            debug_assert!(BAR0_QSFP_BASE + offset + 4 <= self.bar0.len);
-            // SAFETY: `BAR0_QSFP_BASE + offset` is word-aligned within `BAR0_MAP_BYTES`.
-            unsafe {
-                core::ptr::write_volatile(
-                    self.bar0.ptr.add(BAR0_QSFP_BASE + offset).cast::<u32>(),
-                    val,
-                );
-            }
+            self.bar0.write_word(BAR0_QSFP_BASE + offset, val);
         }
 
         fn abort_and_drain_remote_bridge(&mut self) -> Result<(), UramBarError> {
@@ -1232,7 +1303,7 @@ mod linux {
                     self.bridge_poisoned_in_flight = true;
                     let link_status = self.read_qsfp_reg(qsfp_reg::LINK_STATUS);
                     return Err(UramBarError::RemoteBridgeFault {
-                        op: "REM_OP_ABORT_CLR_DRAIN",
+                        op: bridge_op::ABORT_CLR_DRAIN,
                         rem_status: st,
                         link_status,
                     });
@@ -1295,12 +1366,12 @@ mod linux {
         }
 
         fn remote_read_engine_reg(&mut self, engine_offset: usize) -> Result<u32, UramBarError> {
-            self.ensure_remote_bridge_idle("REMOTE_AXIL_READ")?;
+            self.ensure_remote_bridge_idle(bridge_op::AXIL_READ)?;
             let addr = (BAR0_ENGINE_BASE + engine_offset) as u32;
             self.write_qsfp_reg(qsfp_reg::REM_REM_ADDR, addr);
             self.bridge_poisoned_in_flight = true;
             self.write_qsfp_reg(qsfp_reg::REM_CTRL, REM_CTRL_START | REM_OP_AXIL_READ);
-            self.wait_remote_bridge_cmd("REMOTE_AXIL_READ", DEFAULT_REMOTE_RPC_TIMEOUT)?;
+            self.wait_remote_bridge_cmd(bridge_op::AXIL_READ, DEFAULT_REMOTE_RPC_TIMEOUT)?;
             Ok(self.read_qsfp_reg(qsfp_reg::REM_AXIL_RDATA))
         }
 
@@ -1309,13 +1380,13 @@ mod linux {
             engine_offset: usize,
             val: u32,
         ) -> Result<(), UramBarError> {
-            self.ensure_remote_bridge_idle("REMOTE_AXIL_WRITE")?;
+            self.ensure_remote_bridge_idle(bridge_op::AXIL_WRITE)?;
             let addr = (BAR0_ENGINE_BASE + engine_offset) as u32;
             self.write_qsfp_reg(qsfp_reg::REM_REM_ADDR, addr);
             self.write_qsfp_reg(qsfp_reg::REM_AXIL_WDATA, val);
             self.bridge_poisoned_in_flight = true;
             self.write_qsfp_reg(qsfp_reg::REM_CTRL, REM_CTRL_START | REM_OP_AXIL_WRITE);
-            self.wait_remote_bridge_cmd("REMOTE_AXIL_WRITE", DEFAULT_REMOTE_RPC_TIMEOUT)?;
+            self.wait_remote_bridge_cmd(bridge_op::AXIL_WRITE, DEFAULT_REMOTE_RPC_TIMEOUT)?;
             Ok(())
         }
 
@@ -1328,13 +1399,13 @@ mod linux {
             if byte_len == 0 {
                 return Ok(());
             }
-            self.ensure_remote_bridge_idle("REMOTE_AXI_WRITE")?;
+            self.ensure_remote_bridge_idle(bridge_op::AXI_WRITE)?;
             self.write_qsfp_reg(qsfp_reg::REM_LOC_ADDR, local_axi_addr);
             self.write_qsfp_reg(qsfp_reg::REM_REM_ADDR, remote_axi_addr);
             self.write_qsfp_reg(qsfp_reg::REM_BYTE_LEN, byte_len);
             self.bridge_poisoned_in_flight = true;
             self.write_qsfp_reg(qsfp_reg::REM_CTRL, REM_CTRL_START | REM_OP_AXI_WRITE);
-            self.wait_remote_bridge_cmd("REMOTE_AXI_WRITE", DEFAULT_BATCH_TIMEOUT)?;
+            self.wait_remote_bridge_cmd(bridge_op::AXI_WRITE, DEFAULT_BATCH_TIMEOUT)?;
             Ok(())
         }
 
@@ -1347,13 +1418,13 @@ mod linux {
             if byte_len == 0 {
                 return Ok(());
             }
-            self.ensure_remote_bridge_idle("REMOTE_AXI_READ")?;
+            self.ensure_remote_bridge_idle(bridge_op::AXI_READ)?;
             self.write_qsfp_reg(qsfp_reg::REM_LOC_ADDR, local_axi_addr);
             self.write_qsfp_reg(qsfp_reg::REM_REM_ADDR, remote_axi_addr);
             self.write_qsfp_reg(qsfp_reg::REM_BYTE_LEN, byte_len);
             self.bridge_poisoned_in_flight = true;
             self.write_qsfp_reg(qsfp_reg::REM_CTRL, REM_CTRL_START | REM_OP_AXI_READ);
-            self.wait_remote_bridge_cmd("REMOTE_AXI_READ", DEFAULT_BATCH_TIMEOUT)?;
+            self.wait_remote_bridge_cmd(bridge_op::AXI_READ, DEFAULT_BATCH_TIMEOUT)?;
             Ok(())
         }
 
@@ -1410,7 +1481,7 @@ mod linux {
                 || (self.remote_peer.is_some()
                     && (self.read_qsfp_reg(qsfp_reg::REM_STATUS) & REM_STATUS_BUSY) != 0)
             {
-                self.ensure_remote_bridge_idle("LOCAL_BUFFER_REUSE")?;
+                self.ensure_remote_bridge_idle(bridge_op::LOCAL_BUFFER_REUSE)?;
             }
             Ok(())
         }
@@ -1760,7 +1831,7 @@ mod linux {
                 .ddr4_cursor;
             let mut off = 0usize;
             while off < aligned_len {
-                self.ensure_remote_bridge_idle("REMOTE_AXI_WRITE")?;
+                self.ensure_remote_bridge_idle(bridge_op::AXI_WRITE)?;
                 let chunk = (aligned_len - off).min(REMOTE_UPLOAD_STAGE_DDR4_BYTES);
                 self.h2c
                     .write_all_at(
@@ -2308,6 +2379,498 @@ mod linux {
         let len = usize::try_from(end - start + 1)
             .map_err(|_| UramBarError::InvalidBar4Resource(line.to_owned()))?;
         Ok((start, len))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::cell::RefCell;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+
+        use crate::queue::QUEUE_DESC_VERSION;
+
+        type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+        const QUEUE_DEPTH: u32 = 512;
+        const K_MAX: u32 = 4;
+        const PATTERN: [u8; 4] = [0x5A, 0xC3, 0x96, 0x0F];
+        const PATTERN_WORD: u32 = u32::from_le_bytes(PATTERN);
+
+        /// `REM_STATUS.BUSY` of the scripted remote worker bridge.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Busy {
+            Clear,
+            /// Busy for this many more `REM_STATUS` reads, then clear.
+            ClearsAfterReads(u32),
+            /// Busy until the script changes.
+            Stuck,
+        }
+
+        /// A card as `BAR0` shows it: plain register words, plus a remote worker bridge whose
+        /// `BUSY` bit follows a script and whose `REM_OP_AXIL_READ` serves the peer card's words.
+        #[derive(Debug)]
+        struct ScriptedCard {
+            words: HashMap<usize, u32>,
+            peer_words: HashMap<u32, u32>,
+            busy: Busy,
+            /// `BUSY` once a `REM_CTRL_START` is written; `Clear` completes the command at once.
+            busy_after_start: Busy,
+            /// `BUSY` once a `REM_OP_ABORT_CLR` is written; `None` leaves the bridge as it was.
+            busy_after_abort: Option<Busy>,
+            /// A command has been started, so an idle `REM_STATUS` reads `DONE`.
+            command_started: bool,
+            writes: Vec<(usize, u32)>,
+        }
+
+        impl ScriptedCard {
+            /// The words of an idle `FWE1` engine with the UltraRAM and queue capabilities.
+            fn engine_words() -> [(usize, u32); 3] {
+                let params2 = (((URAM_TOTAL_BYTES / 1024) as u32) << 16) | K_MAX;
+                let q_params = (QUEUE_DESC_VERSION << 16) | QUEUE_DEPTH;
+                [
+                    (reg::ID, ENGINE_ID_FWE1),
+                    (reg::PARAMS2, params2),
+                    (qreg::Q_PARAMS, q_params),
+                ]
+            }
+
+            /// One idle card whose bridge is idle and whose link to an idle, calibrated peer
+            /// card is up.
+            fn linked_pair() -> Self {
+                let mut words = HashMap::new();
+                let mut peer_words = HashMap::new();
+                for (offset, val) in Self::engine_words() {
+                    words.insert(BAR0_ENGINE_BASE + offset, val);
+                    peer_words.insert((BAR0_ENGINE_BASE + offset) as u32, val);
+                }
+                for (offset, val) in [
+                    (qsfp_reg::CORE_ID, QSFP_CORE_ID_MAGIC),
+                    (qsfp_reg::REM_CAP, REM_BRIDGE_CAP_MAGIC),
+                    (qsfp_reg::LINK_STATUS, QSFP_LINK_UP_MASK),
+                    (
+                        qsfp_reg::LANE_MAP,
+                        QSFP_REMOTE_MIG_CALIBRATED << QSFP_REMOTE_MIG_SHIFT,
+                    ),
+                ] {
+                    words.insert(BAR0_QSFP_BASE + offset, val);
+                }
+                Self {
+                    words,
+                    peer_words,
+                    busy: Busy::Clear,
+                    busy_after_start: Busy::Clear,
+                    busy_after_abort: None,
+                    command_started: false,
+                    writes: Vec::new(),
+                }
+            }
+
+            fn set_link_status(&mut self, link_status: u32) {
+                self.words
+                    .insert(BAR0_QSFP_BASE + qsfp_reg::LINK_STATUS, link_status);
+            }
+
+            fn word(&self, bar0_offset: usize) -> u32 {
+                self.words.get(&bar0_offset).copied().unwrap_or(0)
+            }
+
+            fn read_rem_status(&mut self) -> u32 {
+                let busy = match self.busy {
+                    Busy::Clear => false,
+                    Busy::Stuck => true,
+                    Busy::ClearsAfterReads(0) => {
+                        self.busy = Busy::Clear;
+                        false
+                    }
+                    Busy::ClearsAfterReads(n) => {
+                        self.busy = Busy::ClearsAfterReads(n - 1);
+                        true
+                    }
+                };
+                if busy {
+                    REM_STATUS_BUSY
+                } else if self.command_started {
+                    REM_STATUS_DONE
+                } else {
+                    0
+                }
+            }
+
+            fn write_rem_ctrl(&mut self, val: u32) {
+                if (val & REM_CTRL_START) != 0 {
+                    // A busy bridge ignores START.
+                    if self.busy != Busy::Clear {
+                        return;
+                    }
+                    self.command_started = true;
+                    self.busy = self.busy_after_start;
+                    if (val & !REM_CTRL_START) == REM_OP_AXIL_READ {
+                        let addr = self.word(BAR0_QSFP_BASE + qsfp_reg::REM_REM_ADDR);
+                        let data = self.peer_words.get(&addr).copied().unwrap_or(0);
+                        self.words
+                            .insert(BAR0_QSFP_BASE + qsfp_reg::REM_AXIL_RDATA, data);
+                    }
+                } else if val == REM_OP_ABORT_CLR {
+                    // An abort clears DONE whether or not it stops the transfer.
+                    self.command_started = false;
+                    if let Some(busy) = self.busy_after_abort {
+                        self.busy = busy;
+                    }
+                }
+            }
+
+            fn rem_ctrl_writes(&self) -> Vec<u32> {
+                self.writes
+                    .iter()
+                    .filter(|(offset, _)| *offset == BAR0_QSFP_BASE + qsfp_reg::REM_CTRL)
+                    .map(|&(_, val)| val)
+                    .collect()
+            }
+
+            fn aborts(&self) -> usize {
+                self.rem_ctrl_writes()
+                    .iter()
+                    .filter(|&&val| val == REM_OP_ABORT_CLR)
+                    .count()
+            }
+
+            fn starts(&self) -> usize {
+                self.rem_ctrl_writes()
+                    .iter()
+                    .filter(|&&val| (val & REM_CTRL_START) != 0)
+                    .count()
+            }
+
+            fn qsfp_ctrl_writes(&self) -> usize {
+                self.writes
+                    .iter()
+                    .filter(|(offset, _)| *offset == BAR0_QSFP_BASE + qsfp_reg::CTRL)
+                    .count()
+            }
+        }
+
+        /// A [`ScriptedCard`] shared between the engine under test and the test itself.
+        type SharedCard = Rc<RefCell<ScriptedCard>>;
+
+        /// [`Bar0Registers`] over a [`SharedCard`].
+        struct ScriptedBar0(SharedCard);
+
+        impl Bar0Registers for ScriptedBar0 {
+            fn read_word(&self, bar0_offset: usize) -> u32 {
+                let mut card = self.0.borrow_mut();
+                if bar0_offset == BAR0_QSFP_BASE + qsfp_reg::REM_STATUS {
+                    card.read_rem_status()
+                } else {
+                    card.word(bar0_offset)
+                }
+            }
+
+            fn write_word(&mut self, bar0_offset: usize, val: u32) {
+                let mut card = self.0.borrow_mut();
+                card.writes.push((bar0_offset, val));
+                if bar0_offset == BAR0_QSFP_BASE + qsfp_reg::REM_CTRL {
+                    card.write_rem_ctrl(val);
+                } else {
+                    card.words.insert(bar0_offset, val);
+                }
+            }
+        }
+
+        type ScriptedEngine = UramBarEngine<ScriptedBar0>;
+
+        /// Brings an engine up over `card`, a zeroed file-backed `BAR4`, and empty files for the
+        /// DMA channels. Also returns a second handle to the H2C file, which shows whether
+        /// anything was written toward DDR4.
+        fn bring_up_with_h2c(
+            card: ScriptedCard,
+        ) -> Result<(SharedCard, ScriptedEngine, File), Box<dyn std::error::Error>> {
+            let bar4_file = tempfile::tempfile()?;
+            bar4_file.set_len(URAM_TOTAL_BYTES as u64)?;
+            let bar4 = MmapWindow::map_rw(&bar4_file, URAM_TOTAL_BYTES, "mmap file-backed BAR4")?;
+            let h2c = tempfile::tempfile()?;
+            let h2c_view = h2c.try_clone()?;
+            let card = Rc::new(RefCell::new(card));
+            let engine = UramBarEngine::bring_up(
+                ScriptedBar0(Rc::clone(&card)),
+                bar4,
+                false,
+                h2c,
+                tempfile::tempfile()?,
+                "0000:00:00.0",
+                0,
+            )?;
+            Ok((card, engine, h2c_view))
+        }
+
+        fn bring_up(
+            card: ScriptedCard,
+        ) -> Result<(SharedCard, ScriptedEngine), Box<dyn std::error::Error>> {
+            let (card, engine, _) = bring_up_with_h2c(card)?;
+            Ok((card, engine))
+        }
+
+        fn refuses_bar4_reuse(engine: &mut ScriptedEngine, bar4_offset: usize) -> bool {
+            matches!(
+                engine.write_bar4_fenced(bar4_offset, &PATTERN),
+                Err(UramBarError::RemoteBridgeFault {
+                    op: bridge_op::LOCAL_BUFFER_REUSE,
+                    rem_status,
+                    ..
+                }) if (rem_status & REM_STATUS_BUSY) != 0
+            )
+        }
+
+        #[test]
+        fn bar4_reuse_is_refused_until_a_drain_sees_the_bridge_idle() -> TestResult {
+            // A transfer is running on the bridge at bring-up and ignores the abort.
+            let mut card = ScriptedCard::linked_pair();
+            card.busy = Busy::Stuck;
+            let (card, mut engine) = bring_up(card)?;
+            assert!(!engine.has_remote_peer());
+            assert_eq!(card.borrow().aborts(), 1);
+
+            for drains in [2, 3] {
+                assert!(refuses_bar4_reuse(&mut engine, 0));
+                assert_eq!(engine.fence_bar4_p2p_landing(0)?, 0);
+                assert_eq!(card.borrow().aborts(), drains);
+            }
+
+            // The next abort takes effect a few status reads later.
+            card.borrow_mut().busy_after_abort = Some(Busy::ClearsAfterReads(3));
+            engine.write_bar4_fenced(0, &PATTERN)?;
+            assert_eq!(engine.fence_bar4_p2p_landing(0)?, PATTERN_WORD);
+            assert_eq!(card.borrow().aborts(), 4);
+
+            // A drained bridge is not aborted again.
+            engine.write_bar4_fenced(4, &PATTERN)?;
+            assert_eq!(engine.fence_bar4_p2p_landing(4)?, PATTERN_WORD);
+            assert_eq!(card.borrow().aborts(), 4);
+            Ok(())
+        }
+
+        /// A bridge found busy at bring-up, on a card whose link never comes up, attaches no
+        /// peer and is not aborted by discovery, yet still blocks `BAR4` reuse until drained.
+        fn busy_bridge_without_link_blocks_bar4_reuse(
+            link_status: u32,
+        ) -> Result<SharedCard, Box<dyn std::error::Error>> {
+            let mut card = ScriptedCard::linked_pair();
+            card.set_link_status(link_status);
+            card.busy = Busy::Stuck;
+            let (card, mut engine) = bring_up(card)?;
+            assert!(!engine.has_remote_peer());
+            assert_eq!(engine.card_count(), 1);
+            assert_eq!(card.borrow().aborts(), 0);
+
+            assert!(refuses_bar4_reuse(&mut engine, 0));
+            assert_eq!(engine.fence_bar4_p2p_landing(0)?, 0);
+            assert_eq!(card.borrow().aborts(), 1);
+
+            card.borrow_mut().busy_after_abort = Some(Busy::Clear);
+            engine.write_bar4_fenced(0, &PATTERN)?;
+            assert_eq!(engine.fence_bar4_p2p_landing(0)?, PATTERN_WORD);
+            assert!(!engine.has_remote_peer());
+            Ok(card)
+        }
+
+        #[test]
+        fn busy_bridge_with_module_absent_blocks_bar4_reuse() -> TestResult {
+            let card = busy_bridge_without_link_blocks_bar4_reuse(QSFP_LINK_MOD_PRSN_L_BIT)?;
+            // No module: discovery leaves the transceiver controls alone.
+            assert_eq!(card.borrow().qsfp_ctrl_writes(), 0);
+            Ok(())
+        }
+
+        #[test]
+        fn busy_bridge_with_link_down_blocks_bar4_reuse() -> TestResult {
+            let card = busy_bridge_without_link_blocks_bar4_reuse(0)?;
+            // Module present, lanes down: discovery tried to bring the link up first.
+            assert!(card.borrow().qsfp_ctrl_writes() > 0);
+            Ok(())
+        }
+
+        #[test]
+        fn lost_start_acknowledge_blocks_remote_and_local_work_until_drained() -> TestResult {
+            let (card, mut engine, h2c) = bring_up_with_h2c(ScriptedCard::linked_pair())?;
+            assert!(engine.has_remote_peer());
+            assert_eq!(engine.remote_queue_depth(), Some(QUEUE_DEPTH as usize));
+            engine.write_bar4_fenced(URAM_STAGE_BAR4_OFFSET, &PATTERN)?;
+            engine.write_bar4_fenced(URAM_REMOTE_STAGE_BAR4_OFFSET, &PATTERN)?;
+
+            // The bridge takes the next START and never reports back; aborts are ignored too.
+            // The command that times out sends one abort.
+            card.borrow_mut().busy_after_start = Busy::Stuck;
+            let aborts = card.borrow().aborts();
+            assert!(matches!(
+                engine.forward_bar4_uram_to_remote(FPGA_AXI_BEAT_BYTES),
+                Err(UramBarError::RemoteBridgeFault {
+                    op: bridge_op::AXIL_READ,
+                    rem_status,
+                    ..
+                }) if (rem_status & REM_STATUS_BUSY) != 0
+            ));
+            assert_eq!(card.borrow().aborts(), aborts + 1);
+            let starts = card.borrow().starts();
+
+            // The next remote operations are refused: an upload before it writes its bounce
+            // chunk toward DDR4, a BAR4 forward as reuse of the local buffer.
+            let matrix_len = burst_weight_byte_len(1, 256)?;
+            let record = vec![0u8; 3 * matrix_len];
+            assert!(matches!(
+                engine.try_upload_remote_prepacked_ddr4_expert(&record, 256, 256),
+                Err(UramBarError::RemoteBridgeFault {
+                    op: bridge_op::AXI_WRITE,
+                    ..
+                })
+            ));
+            assert_eq!(h2c.metadata()?.len(), 0);
+            assert!(matches!(
+                engine.forward_bar4_uram_to_remote(FPGA_AXI_BEAT_BYTES),
+                Err(UramBarError::RemoteBridgeFault {
+                    op: bridge_op::LOCAL_BUFFER_REUSE,
+                    ..
+                })
+            ));
+
+            // The next local batch, and a remote-only batch that would stage through the local
+            // BAR4 mirror, are refused before they touch BAR4.
+            let acts = vec![Q8KBlock::from_parts(0.25, [1; 256])?; 8];
+            let mut results = vec![0f32; 512];
+            let local = EngineWeightSlice::in_uram(0, 512, 8)?;
+            assert!(matches!(
+                engine.execute_k1_slices(&[local], &acts, 8, false, &mut results),
+                Err(UramBarError::RemoteBridgeFault {
+                    op: bridge_op::LOCAL_BUFFER_REUSE,
+                    ..
+                })
+            ));
+            let remote = EngineWeightSlice::in_remote_uram(0, 512, 8)?;
+            assert!(matches!(
+                engine.execute_dual_k1_slices(
+                    &[],
+                    &[],
+                    &[remote],
+                    &acts,
+                    8,
+                    false,
+                    &mut [],
+                    &mut results,
+                ),
+                Err(UramBarError::RemoteBridgeFault {
+                    op: bridge_op::LOCAL_BUFFER_REUSE,
+                    ..
+                })
+            ));
+            assert_eq!(card.borrow().starts(), starts);
+            assert_eq!(
+                engine.fence_bar4_p2p_landing(URAM_STAGE_BAR4_OFFSET)?,
+                PATTERN_WORD
+            );
+            assert_eq!(
+                engine.fence_bar4_p2p_landing(URAM_REMOTE_STAGE_BAR4_OFFSET)?,
+                PATTERN_WORD
+            );
+
+            // Once an abort clears BUSY the same remote operation runs.
+            {
+                let mut card = card.borrow_mut();
+                card.busy_after_abort = Some(Busy::Clear);
+                card.busy_after_start = Busy::Clear;
+            }
+            engine.forward_bar4_uram_to_remote(FPGA_AXI_BEAT_BYTES)?;
+            let card = card.borrow();
+            assert_eq!(
+                card.rem_ctrl_writes().last().copied(),
+                Some(REM_CTRL_START | REM_OP_AXI_WRITE)
+            );
+            assert_eq!(
+                card.word(BAR0_QSFP_BASE + qsfp_reg::REM_BYTE_LEN),
+                FPGA_AXI_BEAT_BYTES as u32
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn start_lost_during_discovery_blocks_bar4_reuse_without_a_peer() -> TestResult {
+            // The first command discovery sends is taken and never reported back.
+            let mut card = ScriptedCard::linked_pair();
+            card.busy_after_start = Busy::Stuck;
+            let (card, mut engine) = bring_up(card)?;
+            assert!(!engine.has_remote_peer());
+            assert_eq!(card.borrow().starts(), 1);
+
+            // With no peer attached, only the in-flight record stands between the running
+            // transfer and BAR4.
+            assert!(refuses_bar4_reuse(&mut engine, 0));
+            assert_eq!(engine.fence_bar4_p2p_landing(0)?, 0);
+
+            let aborts = card.borrow().aborts();
+            drop(engine);
+            assert_eq!(card.borrow().aborts(), aborts + 1);
+            Ok(())
+        }
+
+        #[test]
+        fn abort_that_times_out_keeps_the_bridge_poisoned_after_busy_clears() -> TestResult {
+            let (card, mut engine) = bring_up(ScriptedCard::linked_pair())?;
+            assert!(engine.has_remote_peer());
+            let aborts = card.borrow().aborts();
+
+            // BUSY rises with no command of this handle in flight, and ignores the abort.
+            card.borrow_mut().busy = Busy::Stuck;
+            assert!(refuses_bar4_reuse(&mut engine, 0));
+            assert_eq!(card.borrow().aborts(), aborts + 1);
+
+            // The transfer then ends by itself. The abort that timed out left the bridge
+            // poisoned, so it is aborted once more before reuse, and never again after.
+            card.borrow_mut().busy = Busy::Clear;
+            engine.write_bar4_fenced(0, &PATTERN)?;
+            assert_eq!(engine.fence_bar4_p2p_landing(0)?, PATTERN_WORD);
+            assert_eq!(card.borrow().aborts(), aborts + 2);
+            engine.write_bar4_fenced(4, &PATTERN)?;
+            drop(engine);
+            assert_eq!(card.borrow().aborts(), aborts + 2);
+            Ok(())
+        }
+
+        #[test]
+        fn drop_aborts_a_poisoned_bridge() -> TestResult {
+            let mut card = ScriptedCard::linked_pair();
+            card.set_link_status(QSFP_LINK_MOD_PRSN_L_BIT);
+            card.busy = Busy::Stuck;
+            let (card, engine) = bring_up(card)?;
+            assert!(card.borrow().rem_ctrl_writes().is_empty());
+            drop(engine);
+            assert_eq!(card.borrow().rem_ctrl_writes(), [REM_OP_ABORT_CLR]);
+            Ok(())
+        }
+
+        #[test]
+        fn drop_of_an_idle_engine_writes_no_register() -> TestResult {
+            let (card, engine) = bring_up(ScriptedCard::linked_pair())?;
+            let writes = card.borrow().writes.len();
+            drop(engine);
+            assert_eq!(card.borrow().writes.len(), writes);
+            Ok(())
+        }
+
+        #[test]
+        fn dual_batch_without_slices_rejects_result_buffers() -> TestResult {
+            let (card, mut engine) = bring_up(ScriptedCard::linked_pair())?;
+            let writes = card.borrow().writes.len();
+            let mut results = [0f32; 4];
+            assert!(matches!(
+                engine.execute_dual_k1_slices(&[], &[], &[], &[], 8, false, &mut results, &mut []),
+                Err(UramBarError::InvalidBatchGeometry(_))
+            ));
+            assert!(matches!(
+                engine.execute_dual_k1_slices(&[], &[], &[], &[], 8, false, &mut [], &mut results),
+                Err(UramBarError::InvalidBatchGeometry(_))
+            ));
+            engine.execute_dual_k1_slices(&[], &[], &[], &[], 8, false, &mut [], &mut [])?;
+            assert_eq!(card.borrow().writes.len(), writes);
+            Ok(())
+        }
     }
 }
 
