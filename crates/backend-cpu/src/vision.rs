@@ -136,9 +136,8 @@ struct OutChunk<'o> {
     err: Option<Glm5VisionTowerError>,
 }
 
-/// Partitions `out` (`[n_cols][rows]`) into at most `n_threads * CHUNKS_PER_THREAD` contiguous
-/// mutable slices so work-item descriptor allocations stay proportional to the worker count rather
-/// than `n_patches * (rows / 64)`.
+/// Partitions `out` (`[n_cols][rows]`) into at most `n_threads.max(1) * CHUNKS_PER_THREAD`
+/// contiguous mutable slices so work-item descriptor count is bounded by the worker count.
 fn partition_output(out: &mut [f32], n_threads: usize) -> Vec<OutChunk<'_>> {
     if out.is_empty() {
         return Vec::new();
@@ -280,8 +279,10 @@ impl VisionMatrixOps for CpuVisionOps<'_> {
         )?;
         let width = n_heads * d_head;
         let head_len = n_patches * d_head;
-        // About four blocks of query patches per thread.
-        let per_item = n_patches.div_ceil(backend.num_threads().max(1) * 4).max(1);
+        // Up to `CHUNKS_PER_THREAD` blocks of query patches per worker thread.
+        let per_item = n_patches
+            .div_ceil(backend.num_threads().max(1) * CHUNKS_PER_THREAD)
+            .max(1);
         let n_items = n_patches.div_ceil(per_item);
         let CpuVisionScratch {
             k_heads,
@@ -366,7 +367,7 @@ mod tests {
 
     #[test]
     fn products_and_convolutions_match_sequential_bits_at_any_thread_count() -> TestResult {
-        // 130 rows: two whole row blocks and a short one; 37 input values (not a whole SIMD step).
+        // Non-power-of-two row, feature and column counts so chunk boundaries fall mid-column.
         let (rows, cols, n_cols) = (130, 37, 9);
         let wf = draws(1, rows * cols);
         let wb: Vec<u16> = draws(2, rows * cols)
@@ -575,11 +576,15 @@ mod tests {
         let first = encode(&large, &mut scratch, &mut activations)?;
         let capacity = scratch.capacity();
         let bytes = activations.allocated_bytes();
-        let non_tile_bytes = (scratch.k_heads.capacity()
+        let without_tile_rows = (scratch.k_heads.capacity()
             + scratch.v_heads.capacity()
             + scratch.widened_kernel.capacity())
-            * size_of::<f32>();
-        assert!(capacity > non_tile_bytes, "tile capacity is accounted for");
+            * size_of::<f32>()
+            + scratch.tiles.capacity() * size_of::<VisionAttnTile>();
+        assert!(
+            capacity > without_tile_rows,
+            "tile row buffer capacity is accounted for"
+        );
         let second = encode(&large, &mut scratch, &mut activations)?;
         assert_eq!(bits(&second), bits(&first));
         assert_eq!(scratch.capacity(), capacity, "same shape");
@@ -589,6 +594,21 @@ mod tests {
         assert_eq!(activations.allocated_bytes(), bytes, "smaller shape");
         // Owned scratch starts empty and is reachable for inspection.
         assert_eq!(CpuVisionOps::new(&mut backend).scratch().capacity(), 0);
+
+        // `partition_output` stays bounded by `n_threads.max(1) * CHUNKS_PER_THREAD` and covers
+        // the output slice contiguously without gaps.
+        let mut sample = vec![0.0_f32; 1_170];
+        for n_threads in [0, 1, 3, 22] {
+            let chunks = partition_output(&mut sample, n_threads);
+            assert!(chunks.len() <= n_threads.max(1) * CHUNKS_PER_THREAD);
+            let mut next = 0usize;
+            for c in &chunks {
+                assert_eq!(c.offset, next);
+                next += c.out.len();
+            }
+            assert_eq!(next, 1_170);
+        }
+        assert!(partition_output(&mut [], 4).is_empty());
         Ok(())
     }
 }

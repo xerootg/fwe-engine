@@ -168,11 +168,10 @@ fn matrix_shape(t: &MmprojTensor) -> Result<(usize, usize), GgufError> {
     ))
 }
 
-/// Reads and decodes projector tensors against the per-tensor and cumulative payload limits,
-/// reusing one raw byte buffer for every tensor.
+/// Reads and decodes projector tensors after [`check_spec_payload_budget`] has validated the
+/// per-tensor and cumulative payload limits, reusing one raw byte buffer across tensors.
 struct TensorReader<'g> {
     gguf: &'g GgufFile,
-    budget: PayloadBudget,
     raw: Vec<u8>,
 }
 
@@ -180,7 +179,6 @@ impl<'g> TensorReader<'g> {
     const fn new(gguf: &'g GgufFile) -> Self {
         Self {
             gguf,
-            budget: PayloadBudget::new(MAX_MMPROJ_TENSOR_BYTES, MAX_MMPROJ_TOTAL_BYTES),
             raw: Vec::new(),
         }
     }
@@ -203,7 +201,6 @@ impl<'g> TensorReader<'g> {
         if !matches!(ggml_type, GgmlType::F32 | GgmlType::Bf16) {
             return Err(GgufError::UnsupportedQuantForInference(ggml_type));
         }
-        self.budget.charge(t.byte_len())?;
         let len = usize::try_from(t.byte_len()).map_err(|_| GgufError::SizeOverflow)?;
         self.raw.clear();
         try_reserve(&mut self.raw, len)?;
@@ -418,8 +415,8 @@ mod tests {
         };
 
         // 1) One tensor over `MAX_MMPROJ_TENSOR_BYTES` (`4096 * 32769 * 4 = 512 MiB + 16 KiB`),
-        // while the whole projector stays under `MAX_MMPROJ_TOTAL_BYTES`: must fail with
-        // `mmproj_tensor_bytes` through `LoadedGlm5Mmproj::open` (also catches swapped limits).
+        // while the whole projector stays under `MAX_MMPROJ_TOTAL_BYTES`: refused with
+        // `mmproj_tensor_bytes` through `LoadedGlm5Mmproj::open`.
         let over_tensor_path = dir.path().join("over_tensor.gguf");
         let over_tensor_specs = build_specs(8, 8, 1, 4096, 32_769);
         let borrowed: Vec<(&str, &[u64], GgmlType)> = over_tensor_specs
@@ -441,7 +438,7 @@ mod tests {
 
         // 2) Every tensor within `MAX_MMPROJ_TENSOR_BYTES` (`2048 * 32768 * 4 = 256 MiB`), while 6
         // blocks' three FFN matrices sum past `MAX_MMPROJ_TOTAL_BYTES` (`18 * 256 MiB = 4.5 GiB`):
-        // must fail with `mmproj_total_bytes` before any tensor is allocated or read.
+        // refused with `mmproj_total_bytes` up front before any tensor is read.
         let over_total_path = dir.path().join("over_total.gguf");
         let over_total_specs = build_specs(2048, 32_768, 6, 8, 8);
         let borrowed_total: Vec<(&str, &[u64], GgmlType)> = over_total_specs
@@ -453,6 +450,18 @@ mod tests {
             &kvs_for(2048, 32_768, 6, 8),
             &borrowed_total,
         )?;
+        let over_total_spec = GgufFile::open(&over_total_path)?.extract_glm5v_mmproj_spec()?;
+        assert!(matches!(
+            check_spec_payload_budget(
+                &over_total_spec,
+                PayloadBudget::new(MAX_MMPROJ_TENSOR_BYTES, MAX_MMPROJ_TOTAL_BYTES),
+            ),
+            Err(GgufError::LimitExceeded {
+                field: "mmproj_total_bytes",
+                actual,
+                limit: MAX_MMPROJ_TOTAL_BYTES,
+            }) if actual > MAX_MMPROJ_TOTAL_BYTES
+        ));
         assert!(matches!(
             LoadedGlm5Mmproj::open(&over_total_path),
             Err(GgufError::LimitExceeded {

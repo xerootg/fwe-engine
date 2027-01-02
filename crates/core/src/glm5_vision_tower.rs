@@ -2444,7 +2444,8 @@ mod tests {
     }
 
     #[test]
-    fn attend_one_query_and_f32_tower_match_independent_softmax_on_both_paths() -> TestResult {
+    fn attend_one_query_matches_independent_softmax_and_exact_rounding_on_both_paths() -> TestResult
+    {
         let mut rng = SplitMix64::new(42);
         let d = 8usize;
         let scale = (d as f32).sqrt().recip();
@@ -2506,8 +2507,8 @@ mod tests {
             }
         }
 
-        // Exact FMA / f64-tile-sum rounding cases:
-        // 1) One-query path (`n_patches = 2 < FA_TILE`) where `mul_add` changes the low bit.
+        // Exact rounding checks:
+        // 1) One-query value FMA (`n_patches = 2 < FA_TILE`).
         let q1 = [1.0_f32, 0.0, 0.0, 0.0];
         let k1 = [1.0_f32, 0.0, 0.0, 0.0, 0.333_333_34, 0.0, 0.0, 0.0];
         let v1 = [
@@ -2541,6 +2542,94 @@ mod tests {
             let acc = v1[4 + ch].mul_add(vs1, v1[ch]);
             assert_eq!(got1[ch].to_bits(), (acc * inv1).to_bits(), "ch={ch}");
         }
+
+        // 2) One-query denominator FMA (`n_patches = 3 < FA_TILE`, third key sets a new maximum
+        // so `ms = exp(s0 - s2)` lies strictly in `(0, 1)` and `sum.mul_add(ms, 1.0)` differs
+        // from `sum * ms + 1.0`).
+        let mut found_sum_fma = false;
+        for step in 1..256_u32 {
+            let k_mid = -0.01_f32 * (step as f32);
+            let k_top = 0.03_f32 * (step as f32);
+            let sum_pre = 1.0_f32 + k_mid.exp();
+            let ms = (-k_top).exp();
+            let fused = sum_pre.mul_add(ms, 1.0);
+            let unfused = sum_pre * ms + 1.0;
+            let inv_fused = 1.0_f32 / fused;
+            let inv_unfused = 1.0_f32 / unfused;
+            if inv_fused.to_bits() != inv_unfused.to_bits() {
+                let k3 = [
+                    0.0_f32, 0.0, 0.0, 0.0, k_mid, 0.0, 0.0, 0.0, k_top, 0.0, 0.0, 0.0,
+                ];
+                let v3 = [
+                    0.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0,
+                ];
+                let mut got3 = [0.0_f32; 4];
+                attend_one_query(
+                    &q1,
+                    &k3,
+                    &v3,
+                    3,
+                    1.0,
+                    VisionAttnPrecision::F32,
+                    &mut tile4,
+                    &mut got3,
+                )?;
+                assert_eq!(got3[0].to_bits(), inv_fused.to_bits());
+                assert_ne!(got3[0].to_bits(), inv_unfused.to_bits());
+                found_sum_fma = true;
+                break;
+            }
+        }
+        assert!(found_sum_fma);
+
+        // 3) Tiled `f64` tile-sum accumulation (`n_patches = 128`, two full `FA_TILE` tiles
+        // whose `f64` tile sum added to `f64::from(sum)` differs by 1 ULP from `f32` addition).
+        let mut found_tiled_f64 = false;
+        for step in 1..256_u32 {
+            let s_hi = 0.0_f32;
+            let s_lo = -0.007_812_5_f32 * (step as f32) - 0.13_f32;
+            let mut k_tiled = vec![0.0_f32; 128 * 4];
+            for r in 0..FA_TILE {
+                k_tiled[r * 4] = s_hi - 0.001_f32 * (r as f32);
+            }
+            for r in FA_TILE..2 * FA_TILE {
+                k_tiled[r * 4] = s_lo - 0.0015_f32 * ((r - FA_TILE) as f32);
+            }
+            let mut scores0 = [0.0_f32; FA_TILE];
+            let mut scores1 = [0.0_f32; FA_TILE];
+            for c in 0..FA_TILE {
+                scores0[c] = k_tiled[c * 4];
+                scores1[c] = k_tiled[(FA_TILE + c) * 4];
+            }
+            let mut probs = [0.0_f32; FA_TILE];
+            let ts0 = soft_max_f32(&scores0, 0.0, &mut probs)?;
+            let ts1 = soft_max_f32(&scores1, 0.0, &mut probs)?;
+            let sum0 = ts0 as f32;
+            let sum_f64_path = (f64::from(sum0) + ts1) as f32;
+            let sum_f32_path = sum0 + (ts1 as f32);
+            let inv_f64 = 1.0_f32 / sum_f64_path;
+            let inv_f32 = 1.0_f32 / sum_f32_path;
+            if inv_f64.to_bits() != inv_f32.to_bits() {
+                let mut v_tiled = vec![0.0_f32; 128 * 4];
+                v_tiled[0] = 1.0;
+                let mut got_tiled = [0.0_f32; 4];
+                attend_one_query(
+                    &q1,
+                    &k_tiled,
+                    &v_tiled,
+                    128,
+                    1.0,
+                    VisionAttnPrecision::F32,
+                    &mut tile4,
+                    &mut got_tiled,
+                )?;
+                assert_eq!(got_tiled[0].to_bits(), inv_f64.to_bits());
+                assert_ne!(got_tiled[0].to_bits(), inv_f32.to_bits());
+                found_tiled_f64 = true;
+                break;
+            }
+        }
+        assert!(found_tiled_f64);
 
         Ok(())
     }
