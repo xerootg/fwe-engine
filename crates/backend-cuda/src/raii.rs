@@ -15,7 +15,7 @@ use crate::nvrtc::{ComputeArch, CudaKernelBundle, CudaTarget, KernelUnit, NvrtcC
 use crate::sys::{
     CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
     CU_DEVICE_ATTRIBUTE_INTEGRATED, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
-    CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS,
+    CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS,
     CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES,
     CU_DEVICE_ATTRIBUTE_WARP_SIZE, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
     CU_LAUNCH_PARAM_BUFFER_POINTER, CU_LAUNCH_PARAM_BUFFER_SIZE, CU_LAUNCH_PARAM_END,
@@ -42,6 +42,7 @@ pub struct CudaContext {
     device_name: String,
     compute_capability: (u32, u32),
     warp_size: u32,
+    multiprocessor_count: u32,
     shared_bytes_per_block: usize,
     memory_topology: MemoryTopology,
     unified_memory: bool,
@@ -128,6 +129,7 @@ impl CudaContext {
             ));
         }
         let mut warp_size_raw: c_int = 0;
+        let mut multiprocessor_raw: c_int = 0;
         let mut shared_bytes_raw: c_int = 0;
         let mut integrated_raw: c_int = 0;
         let mut pageable_access_raw: c_int = 0;
@@ -142,6 +144,16 @@ impl CudaContext {
                 )
             },
             "cuDeviceGetAttribute(warp_size) failed",
+        )?;
+        check_cu(
+            unsafe {
+                (api.cu_device_get_attribute)(
+                    &mut multiprocessor_raw,
+                    CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+                    device,
+                )
+            },
+            "cuDeviceGetAttribute(multiprocessor_count) failed",
         )?;
         check_cu(
             unsafe {
@@ -189,9 +201,9 @@ impl CudaContext {
                 "cuDeviceGetAttribute(pageable_memory_access_uses_host_page_tables) failed",
             )?;
         }
-        if warp_size_raw <= 0 || shared_bytes_raw <= 0 {
+        if warp_size_raw <= 0 || shared_bytes_raw <= 0 || multiprocessor_raw <= 0 {
             return Err(BackendError::HardwareUnavailable(
-                "invalid CUDA warp size or shared memory attribute reported",
+                "invalid CUDA warp size, shared memory or multiprocessor attribute reported",
             ));
         }
 
@@ -220,6 +232,7 @@ impl CudaContext {
             device_name,
             compute_capability: (major as u32, minor as u32),
             warp_size: warp_size_raw as u32,
+            multiprocessor_count: multiprocessor_raw as u32,
             shared_bytes_per_block: shared_bytes_raw as usize,
             memory_topology,
             unified_memory,
@@ -254,6 +267,12 @@ impl CudaContext {
     #[must_use]
     pub const fn warp_size(&self) -> u32 {
         self.warp_size
+    }
+
+    /// Driver-reported streaming multiprocessor count.
+    #[must_use]
+    pub const fn multiprocessor_count(&self) -> u32 {
+        self.multiprocessor_count
     }
 
     #[must_use]

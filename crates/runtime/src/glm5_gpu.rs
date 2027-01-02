@@ -25,7 +25,7 @@ use fwe_core::ieee_mla_indexer::{
     INDEXER_OPEN_ROW_FACTOR, KPOOL_SIZE, ieee_indexer_weight_scale, ieee_mla_kq_scale,
 };
 use fwe_core::kda::{GateForm, KDA_CONV_KERNEL};
-use fwe_core::tensor::MAX_DECODE_COLUMNS;
+use fwe_core::tensor::{DeviceKind, MAX_DECODE_COLUMNS};
 
 use crate::cache::CacheError;
 use crate::glm5_ieee_ref::Glm5GpuPrefillPolicy;
@@ -35,17 +35,38 @@ use crate::glm5_model::{
 use crate::stage_digest::{StageId, fork_fnv1a64_f32, fork_fnv1a64_update_f32};
 
 const WARPS_PER_BLOCK: u32 = 4;
-const KDA_PREFILL_WARPS_PER_BLOCK: u32 = 8;
+const KDA_PREFILL_STAGE_WARPS: u32 = 4;
 const KDA_STEP_WARPS_PER_BLOCK: u32 = 8;
+const KDA_MAX_HEAD_DIM: usize = 256;
 const ELEM_BLOCK_THREADS: u32 = 256;
 const HC_COEFF_BLOCK_THREADS: u32 = 64;
 const HC_PRE_NORM_MAX_HIDDEN: usize = 8192;
+/// `GLM_HC_CRN_MAX_HIDDEN` in `glm_small.cu`: the register-resident fused mHC combine + RMSNorm
+/// keeps `hidden / 512` elements of each of the 4 streams per thread.
+const HC_COMBINE_NORM_MAX_HIDDEN: usize = 4096;
+const HC_COMBINE_NORM_WARPS: u32 = 16;
 const MOE_BUCKET_GPU_MAX_EXPERTS: usize = 512;
 const MOE_TILE_BUCKET_COLS: usize = 64;
 const MULTI_GEMV_MAX_MATS: usize = 6;
 const SCRATCH_SLICE_ALIGN: usize = 256;
 const RMS_NORM_WARP_MIN_ROWS: usize = 64;
-const MLA_ATTEND_CTA_MAX_LATENT: usize = 512;
+const MLA_Q8_1_MAX_LATENT: usize = 512;
+const MLA_PARALLEL_STRIP_COLS: usize = 64;
+const MLA_CTA_HEADS: u32 = 8;
+/// Resident CTAs per driver-reported multiprocessor that a launch needs before the wide-grid
+/// kernel variants (multi-row K=1 GEMV, 8-head MLA attend) fill the device.
+const fn fill_ctas_per_multiprocessor(device: DeviceKind) -> u32 {
+    match device {
+        // AMD HIP reports 2-CU workgroup processors (WGPs) for `MultiProcessorCount`; 4 CTAs per
+        // WGP equals 2 resident CTAs per compute unit.
+        DeviceKind::Hip => 4,
+        // NVIDIA CUDA reports individual SMs; 1 CTA per SM keeps 256-CTA K=1 GEMVs (`out_dim =
+        // 4096`, 16 rows/CTA) on the multi-row K=1 path even on 132-SM devices.
+        DeviceKind::Cuda | DeviceKind::Cpu | DeviceKind::Fpga => 1,
+    }
+}
+/// `GLM_MLA_SEL_OVERFLOW_STATUS` in `glm_mla_indexer.cu`.
+const DSA_STATUS_MLA_SEL_OVERFLOW: u32 = 0xffff_fffe;
 
 const fn ceil_div_u32(n: u32, d: u32) -> u32 {
     n.saturating_add(d - 1) / d
@@ -352,6 +373,7 @@ pub struct Glm5GpuKernels {
     head_int8_tile: [FnHandle; 9],
     moe_build_tile_buckets: FnHandle,
     moe_int8_tile: [FnHandle; 9],
+    gemv_f32_scaled: FnHandle,
     gemm_f32_scaled_tiled: FnHandle,
     rms_norm_weighted: FnHandle,
     rms_norm_q8_1: FnHandle,
@@ -368,15 +390,21 @@ pub struct Glm5GpuKernels {
     moe_accumulate_with_shared: FnHandle,
     kda_step_batch: FnHandle,
     kda_step_batch_q8_1: FnHandle,
-    kda_prefill_seq: FnHandle,
-    kda_prefill_seq_q8_1: FnHandle,
+    kda_prefill_prep: FnHandle,
+    kda_prefill_recurrence: FnHandle,
+    kda_prefill_out_q8_1: FnHandle,
     dsa_norms_q8_1: FnHandle,
     indexer_cache_push_and_fold: FnHandle,
     indexer_cache_push_and_fold_seq: FnHandle,
     indexer_score_pools_x4: FnHandle,
     indexer_topk_select_accum: FnHandle,
     mla_attend: FnHandle,
+    mla_scores_f32: FnHandle,
+    mla_combine_q8_1: FnHandle,
     mla_attend_cta_q8_1: FnHandle,
+    /// Grid size at which a launch fills the device
+    /// (`FILL_CTAS_PER_MULTIPROCESSOR * multiprocessor_count`).
+    fill_ctas: u32,
 }
 
 impl Glm5GpuKernels {
@@ -641,6 +669,7 @@ impl Glm5GpuKernels {
             head_int8_tile,
             moe_build_tile_buckets: dev.function(moe_mod, c"fwe_glm_moe_build_tile_buckets")?,
             moe_int8_tile,
+            gemv_f32_scaled: dev.function(small_mod, c"fwe_glm_gemv_f32_scaled")?,
             gemm_f32_scaled_tiled: dev.function(small_mod, c"fwe_glm_gemm_f32_scaled_tiled")?,
             rms_norm_weighted: dev.function(small_mod, c"fwe_glm_rms_norm_weighted_f32")?,
             rms_norm_q8_1: dev.function(small_mod, c"fwe_glm_rms_norm_q8_1")?,
@@ -659,8 +688,9 @@ impl Glm5GpuKernels {
                 .function(small_mod, c"fwe_glm_moe_accumulate_with_shared_f32")?,
             kda_step_batch: dev.function(kda_mod, c"fwe_glm_kda_step_batch")?,
             kda_step_batch_q8_1: dev.function(kda_mod, c"fwe_glm_kda_step_batch_q8_1")?,
-            kda_prefill_seq: dev.function(kda_mod, c"fwe_glm_kda_prefill_seq")?,
-            kda_prefill_seq_q8_1: dev.function(kda_mod, c"fwe_glm_kda_prefill_seq_q8_1")?,
+            kda_prefill_prep: dev.function(kda_mod, c"fwe_glm_kda_prefill_prep")?,
+            kda_prefill_recurrence: dev.function(kda_mod, c"fwe_glm_kda_prefill_recurrence")?,
+            kda_prefill_out_q8_1: dev.function(kda_mod, c"fwe_glm_kda_prefill_out_q8_1")?,
             dsa_norms_q8_1: dev.function(mla_mod, c"fwe_glm_dsa_norms_q8_1")?,
             indexer_cache_push_and_fold: dev
                 .function(mla_mod, c"fwe_glm_indexer_cache_push_and_fold")?,
@@ -670,7 +700,12 @@ impl Glm5GpuKernels {
             indexer_topk_select_accum: dev
                 .function(mla_mod, c"fwe_glm_indexer_topk_select_accum")?,
             mla_attend: dev.function(mla_mod, c"fwe_glm_mla_attend")?,
+            mla_scores_f32: dev.function(mla_mod, c"fwe_glm_mla_scores_f32")?,
+            mla_combine_q8_1: dev.function(mla_mod, c"fwe_glm_mla_combine_q8_1")?,
             mla_attend_cta_q8_1: dev.function(mla_mod, c"fwe_glm_mla_attend_cta_q8_1")?,
+            fill_ctas: fill_ctas_per_multiprocessor(dev.capabilities().device())
+                .saturating_mul(dev.multiprocessor_count())
+                .max(1),
         })
     }
 }
@@ -957,7 +992,7 @@ struct ArenaSliceSpec {
     bytes: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 struct ArenaCursor {
     offset: usize,
 }
@@ -1036,6 +1071,12 @@ struct ScratchLayout {
     g_low: ArenaSliceSpec,
     g_proj: ArenaSliceSpec,
     kda_gated: ArenaSliceSpec,
+    kda_q_prep: ArenaSliceSpec,
+    kda_k_prep: ArenaSliceSpec,
+    kda_v_prep: ArenaSliceSpec,
+    kda_decay_prep: ArenaSliceSpec,
+    kda_beta_prep: ArenaSliceSpec,
+    kda_o_scratch: ArenaSliceSpec,
     // Phase 2: DSA
     q_a_raw: ArenaSliceSpec,
     q_resid: ArenaSliceSpec,
@@ -1051,6 +1092,7 @@ struct ScratchLayout {
     pool_scores: ArenaSliceSpec,
     selected_tokens: ArenaSliceSpec,
     selected_counts: ArenaSliceSpec,
+    mla_scores: ArenaSliceSpec,
     mla_attn: ArenaSliceSpec,
     mla_values: ArenaSliceSpec,
     // Phase 3: Dense FFN
@@ -1161,37 +1203,76 @@ impl ScratchLayout {
             .ok_or(CacheError::CapacityOverflow)?
             .max(16);
 
-        // Phase 1: KDA
+        // Phase 1: KDA.
+        // Lifetimes inside Phase 1 are disjoint across stages so we alias non-overlapping
+        // buffers without ever passing two aliased pointers to the same `__restrict__` kernel:
+        // - `f_low` / `g_low` die immediately after `quantize_two_q8_1`, before `kda_prefill_prep`
+        //   or `kda_step_batch*` runs, so they share the leading bytes of `kda_q_prep` /
+        //   `kda_k_prep` (`head_dim <= inner` whenever `heads >= 1`).
+        // - `f_proj` dies after `kda_prefill_prep`, before `kda_prefill_recurrence` writes
+        //   `kda_o_scratch`, so `kda_o_scratch` aliases `f_proj`.
+        // - `kda_gated` is only written by `kda_prefill_out_q8_1` (after `kda_q_prep` dies) or
+        //   by `kda_step_batch*` (which never touches `kda_q_prep`), so `kda_gated` aliases
+        //   `kda_q_prep`.
         let mut kda_cur = ArenaCursor::default();
         let q_proj = kda_cur.reserve_f32(checked_mul2(max_cols, kda.inner())?)?;
         let k_proj = kda_cur.reserve_f32(checked_mul2(max_cols, kda.inner())?)?;
         let v_proj = kda_cur.reserve_f32(checked_mul2(max_cols, kda.inner())?)?;
-        let f_low = kda_cur.reserve_f32(checked_mul2(max_cols, kda.head_dim())?)?;
         let f_proj = kda_cur.reserve_f32(checked_mul2(max_cols, kda.inner())?)?;
         let beta_proj = kda_cur.reserve_f32(checked_mul2(max_cols, kda.heads())?)?;
-        let g_low = kda_cur.reserve_f32(checked_mul2(max_cols, kda.head_dim())?)?;
         let g_proj = kda_cur.reserve_f32(checked_mul2(max_cols, kda.inner())?)?;
-        let kda_gated = kda_cur.reserve_f32(checked_mul2(max_cols, kda.inner())?)?;
+        let kda_q_prep = kda_cur.reserve_f32(checked_mul2(max_cols, kda.inner())?)?;
+        let kda_k_prep = kda_cur.reserve_f32(checked_mul2(max_cols, kda.inner())?)?;
+        let kda_v_prep = kda_cur.reserve_f32(checked_mul2(max_cols, kda.inner())?)?;
+        let kda_decay_prep = kda_cur.reserve_f32(checked_mul2(max_cols, kda.inner())?)?;
+        let kda_beta_prep = kda_cur.reserve_f32(checked_mul2(max_cols, kda.heads())?)?;
+        let low_bytes = checked_f32_bytes(checked_mul2(max_cols, kda.head_dim())?)?;
+        let f_low = ArenaSliceSpec {
+            offset: kda_q_prep.offset,
+            bytes: low_bytes,
+        };
+        let g_low = ArenaSliceSpec {
+            offset: kda_k_prep.offset,
+            bytes: low_bytes,
+        };
+        let kda_gated = kda_q_prep;
+        let kda_o_scratch = f_proj;
 
-        // Phase 2: DSA
+        // Phase 2: DSA.
+        // Only `q_absorbed`, `selected_tokens`, and `selected_counts` survive across the
+        // indexer-to-MLA boundary (`indexer_topk_select_accum` -> `mla_scores_f32`/`mla_attend`).
+        // All pre-MLA indexer buffers (`q_a_raw..pool_scores`) die before MLA starts, so the
+        // post-MLA buffers (`mla_scores`, `mla_attn`, `mla_values`) share their arena region
+        // without any overlapping lifetimes.
         let mut dsa_cur = ArenaCursor::default();
-        let q_a_raw = dsa_cur.reserve_f32(checked_mul2(max_cols, mla.q_rank())?)?;
-        let q_resid = dsa_cur.reserve_f32(checked_mul2(max_cols, mla.q_rank())?)?;
-        let q_heads = dsa_cur.reserve_f32(checked_mul3(max_cols, mla.heads(), mla.key_dim())?)?;
         let q_absorbed = dsa_cur.reserve_f32(checked_mul3(max_cols, mla.heads(), mla.latent())?)?;
-        let kv_raw = dsa_cur.reserve_f32(checked_mul2(max_cols, mla.latent())?)?;
-        let latent_cur = dsa_cur.reserve_f32(checked_mul2(max_cols, mla.latent())?)?;
-        let idx_q = dsa_cur.reserve_f32(checked_mul3(max_cols, idx.heads(), idx.head_dim())?)?;
-        let idx_k_raw = dsa_cur.reserve_f32(checked_mul2(max_cols, idx.head_dim())?)?;
-        let idx_k = dsa_cur.reserve_f32(checked_mul2(max_cols, idx.head_dim())?)?;
-        let idx_gate = dsa_cur.reserve_f32(checked_mul2(max_cols, idx.head_dim())?)?;
-        let idx_w = dsa_cur.reserve_f32(checked_mul2(max_cols, idx.heads())?)?;
-        let pool_scores = dsa_cur.reserve_f32(checked_mul2(max_cols, max_pools_stride)?)?;
         let selected_tokens = dsa_cur.reserve_f32(checked_mul2(max_cols, max_sel_stride)?)?;
         let selected_counts = dsa_cur.reserve_f32(max_cols)?;
-        let mla_attn = dsa_cur.reserve_f32(checked_mul3(max_cols, mla.heads(), mla.latent())?)?;
+        let mut dsa_pre_cur = dsa_cur;
+        let q_a_raw = dsa_pre_cur.reserve_f32(checked_mul2(max_cols, mla.q_rank())?)?;
+        let q_resid = dsa_pre_cur.reserve_f32(checked_mul2(max_cols, mla.q_rank())?)?;
+        let q_heads =
+            dsa_pre_cur.reserve_f32(checked_mul3(max_cols, mla.heads(), mla.key_dim())?)?;
+        let kv_raw = dsa_pre_cur.reserve_f32(checked_mul2(max_cols, mla.latent())?)?;
+        let latent_cur = dsa_pre_cur.reserve_f32(checked_mul2(max_cols, mla.latent())?)?;
+        let idx_q =
+            dsa_pre_cur.reserve_f32(checked_mul3(max_cols, idx.heads(), idx.head_dim())?)?;
+        let idx_k_raw = dsa_pre_cur.reserve_f32(checked_mul2(max_cols, idx.head_dim())?)?;
+        let idx_k = dsa_pre_cur.reserve_f32(checked_mul2(max_cols, idx.head_dim())?)?;
+        let idx_gate = dsa_pre_cur.reserve_f32(checked_mul2(max_cols, idx.head_dim())?)?;
+        let idx_w = dsa_pre_cur.reserve_f32(checked_mul2(max_cols, idx.heads())?)?;
+        let pool_scores = dsa_pre_cur.reserve_f32(checked_mul2(max_cols, max_pools_stride)?)?;
+        let mut dsa_post_cur = dsa_cur;
+        let mla_scores = dsa_post_cur.reserve_f32(checked_mul3(
+            max_cols.min(MLA_PARALLEL_STRIP_COLS),
+            mla.heads(),
+            max_sel_stride,
+        )?)?;
+        let mla_attn =
+            dsa_post_cur.reserve_f32(checked_mul3(max_cols, mla.heads(), mla.latent())?)?;
         let mla_values =
-            dsa_cur.reserve_f32(checked_mul3(max_cols, mla.heads(), mla.value_dim())?)?;
+            dsa_post_cur.reserve_f32(checked_mul3(max_cols, mla.heads(), mla.value_dim())?)?;
+        let dsa_total_bytes = dsa_pre_cur.total_bytes().max(dsa_post_cur.total_bytes());
 
         // Phase 3: Dense FFN
         let mut dense_cur = ArenaCursor::default();
@@ -1214,7 +1295,7 @@ impl ScratchLayout {
 
         let sublayer_arena_bytes = kda_cur
             .total_bytes()
-            .max(dsa_cur.total_bytes())
+            .max(dsa_total_bytes)
             .max(dense_cur.total_bytes())
             .max(moe_cur.total_bytes())
             .max(SCRATCH_SLICE_ALIGN);
@@ -1264,6 +1345,12 @@ impl ScratchLayout {
             g_low,
             g_proj,
             kda_gated,
+            kda_q_prep,
+            kda_k_prep,
+            kda_v_prep,
+            kda_decay_prep,
+            kda_beta_prep,
+            kda_o_scratch,
             q_a_raw,
             q_resid,
             q_heads,
@@ -1278,6 +1365,7 @@ impl ScratchLayout {
             pool_scores,
             selected_tokens,
             selected_counts,
+            mla_scores,
             mla_attn,
             mla_values,
             ffn_gate,
@@ -1344,6 +1432,12 @@ struct Glm5GpuScratch {
     g_low: DevicePtr,
     g_proj: DevicePtr,
     kda_gated: DevicePtr,
+    kda_q_prep: DevicePtr,
+    kda_k_prep: DevicePtr,
+    kda_v_prep: DevicePtr,
+    kda_decay_prep: DevicePtr,
+    kda_beta_prep: DevicePtr,
+    kda_o_scratch: DevicePtr,
     // Phase 2 (DSA) — aliased from `sublayer_work_arena`
     q_a_raw: DevicePtr,
     q_resid: DevicePtr,
@@ -1359,6 +1453,7 @@ struct Glm5GpuScratch {
     pool_scores: DevicePtr,
     selected_tokens: DevicePtr,
     selected_counts: DevicePtr,
+    mla_scores: DevicePtr,
     mla_attn: DevicePtr,
     mla_values: DevicePtr,
     // Phase 3 (Dense FFN) — aliased from `sublayer_work_arena`
@@ -1458,6 +1553,12 @@ impl Glm5GpuScratch {
             g_low: slice_arena(layout.g_low)?,
             g_proj: slice_arena(layout.g_proj)?,
             kda_gated: slice_arena(layout.kda_gated)?,
+            kda_q_prep: slice_arena(layout.kda_q_prep)?,
+            kda_k_prep: slice_arena(layout.kda_k_prep)?,
+            kda_v_prep: slice_arena(layout.kda_v_prep)?,
+            kda_decay_prep: slice_arena(layout.kda_decay_prep)?,
+            kda_beta_prep: slice_arena(layout.kda_beta_prep)?,
+            kda_o_scratch: slice_arena(layout.kda_o_scratch)?,
             q_a_raw: slice_arena(layout.q_a_raw)?,
             q_resid: slice_arena(layout.q_resid)?,
             q_heads: slice_arena(layout.q_heads)?,
@@ -1472,6 +1573,7 @@ impl Glm5GpuScratch {
             pool_scores: slice_arena(layout.pool_scores)?,
             selected_tokens: slice_arena(layout.selected_tokens)?,
             selected_counts: slice_arena(layout.selected_counts)?,
+            mla_scores: slice_arena(layout.mla_scores)?,
             mla_attn: slice_arena(layout.mla_attn)?,
             mla_values: slice_arena(layout.mla_values)?,
             ffn_gate: slice_arena(layout.ffn_gate)?,
@@ -1556,6 +1658,13 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
     ) -> Result<Self, Glm5RunnerError> {
         if weights.layers.len() != config.spec().layers() {
             return Err(Glm5RunnerError::ConfigMismatch);
+        }
+        // The KDA kernels stage one head in fixed LDS arrays and skip any launch with a wider
+        // head, so refuse such a config here rather than produce zeros mid-forward.
+        if config.kda_layer_count() > 0 && config.kda().head_dim() > KDA_MAX_HEAD_DIM {
+            return Err(Glm5RunnerError::Backend(Box::new(
+                BackendError::InvalidCapability("GLM-5 KDA requires head_dim <= 256"),
+            )));
         }
         let arena = Glm5GpuStateArena::alloc(&mut dev, &config, max_seq_len, initial_slots)?;
         let scratch = Glm5GpuScratch::alloc(&mut dev, &config, max_seq_len, max_scratch_cols)?;
@@ -1777,7 +1886,9 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
             .out_dim
             .checked_mul(4)
             .ok_or(CacheError::CapacityOverflow)?;
-        if n_cols == 1 {
+        if n_cols == 1
+            && ceil_div_u32(out_u32, Self::k1_rows_per_cta(mat.weight)) >= kernels.fill_ctas
+        {
             let fn_h = kernels.gemv_k1[w_idx];
             let y_slice = y_q8_1.slice(0, y_row_bytes)?;
             let o_slice = out.slice(0, out_col_bytes)?;
@@ -1822,7 +1933,14 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
         }
 
         let fn_h = kernels.gemv[w_idx];
-        let grid_x = ceil_div_u32(out_u32, WARPS_PER_BLOCK);
+        let warps_y = if out_u32 <= 64 {
+            1
+        } else if out_u32 <= 256 {
+            2
+        } else {
+            WARPS_PER_BLOCK
+        };
+        let grid_x = ceil_div_u32(out_u32, warps_y);
         let mut col_off = 0usize;
         while col_off < n_cols {
             let strip = (n_cols - col_off).min(MAX_DECODE_COLUMNS);
@@ -1863,7 +1981,7 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
             dev.launch(
                 fn_h,
                 [grid_x, 1, 1],
-                [32, WARPS_PER_BLOCK, 1],
+                [32, warps_y, 1],
                 0,
                 args,
                 StreamHandle::DEFAULT,
@@ -2025,7 +2143,9 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
             }
             let n_mats_u32 = to_u32(g_len)?;
 
-            if n_cols == 1 {
+            if n_cols == 1
+                && ceil_div_u32(end_last, Self::k1_rows_per_cta(weight)) >= kernels.fill_ctas
+            {
                 let fn_h = kernels.multi_gemv_k1[weight_index(weight)];
                 let y_slice = y_q8_1.slice(0, y_row_bytes)?;
                 let mut o_slices = [group[0].1; MULTI_GEMV_MAX_MATS];
@@ -2134,7 +2254,14 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
             }
 
             let fn_h = kernels.multi_gemv[weight_index(weight)];
-            let grid_x = ceil_div_u32(end_last, WARPS_PER_BLOCK);
+            let warps_y = if end_last <= 64 {
+                1
+            } else if end_last <= 256 {
+                2
+            } else {
+                WARPS_PER_BLOCK
+            };
+            let grid_x = ceil_div_u32(end_last, warps_y);
 
             let mut col_off = 0usize;
             while col_off < n_cols {
@@ -2242,7 +2369,7 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                 dev.launch(
                     fn_h,
                     [grid_x, 1, 1],
-                    [32, WARPS_PER_BLOCK, 1],
+                    [32, warps_y, 1],
                     0,
                     args,
                     StreamHandle::DEFAULT,
@@ -2605,7 +2732,7 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
             IeeeDotWeight::Iq3Xxs => &args_iq3,
             _ => &args_plain,
         };
-        dev.launch(fn_h, grid, [32, 8, 1], 0, args, StreamHandle::DEFAULT)?;
+        dev.launch(fn_h, grid, [32, 16, 1], 0, args, StreamHandle::DEFAULT)?;
         Ok(())
     }
 
@@ -2979,21 +3106,41 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
     ) -> Result<(), Glm5RunnerError> {
         let out_u32 = to_u32(out_dim)?;
         let cols_u32 = to_u32(cols)?;
+        let args = [
+            KernelArg::DevPtr(weights),
+            KernelArg::DevPtr(x),
+            KernelArg::DevPtr(out),
+            KernelArg::U32(to_u32(in_dim)?),
+            KernelArg::U32(out_u32),
+            KernelArg::U32(cols_u32),
+            KernelArg::F32(scale),
+        ];
+        if cols <= 2 {
+            let warps_y = if out_u32 <= 64 {
+                1
+            } else if out_u32 <= 160 {
+                2
+            } else {
+                WARPS_PER_BLOCK
+            };
+            let grid = [ceil_div_u32(out_u32, warps_y), cols_u32, 1];
+            dev.launch(
+                kernels.gemv_f32_scaled,
+                grid,
+                [32, warps_y, 1],
+                0,
+                &args,
+                StreamHandle::DEFAULT,
+            )?;
+            return Ok(());
+        }
         let grid = [ceil_div_u32(out_u32, 16), ceil_div_u32(cols_u32, 8), 1];
         dev.launch(
             kernels.gemm_f32_scaled_tiled,
             grid,
             [32, WARPS_PER_BLOCK, 1],
             0,
-            &[
-                KernelArg::DevPtr(weights),
-                KernelArg::DevPtr(x),
-                KernelArg::DevPtr(out),
-                KernelArg::U32(to_u32(in_dim)?),
-                KernelArg::U32(out_u32),
-                KernelArg::U32(cols_u32),
-                KernelArg::F32(scale),
-            ],
+            &args,
             StreamHandle::DEFAULT,
         )?;
         Ok(())
@@ -3130,6 +3277,7 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
 
         let max_pos = positions.iter().copied().max().unwrap_or(0);
         let max_visible_pools = (max_pos >> 2) + u32::from((max_pos & 3) == 3);
+        let single_slot_seq = single_slot_prefill && k > 1;
 
         let mut kda_idx = 0usize;
         let mut dsa_idx = 0usize;
@@ -3248,71 +3396,81 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
 
                     let ka = self.arena.kda_layers[kda_idx];
                     let kda_fused_q8_1 = head_dim.is_multiple_of(32);
-                    if single_slot_prefill {
-                        if kda_fused_q8_1 {
-                            self.dev.launch(
-                                self.kernels.kda_prefill_seq_q8_1,
-                                [to_u32(heads)?, 1, 1],
-                                [32, KDA_PREFILL_WARPS_PER_BLOCK, 1],
-                                0,
-                                &[
-                                    KernelArg::DevPtr(ka.conv_arena),
-                                    KernelArg::DevPtr(ka.state_arena),
-                                    KernelArg::U32(slot_ids[0]),
-                                    KernelArg::DevPtr(self.scratch.q_proj),
-                                    KernelArg::DevPtr(self.scratch.k_proj),
-                                    KernelArg::DevPtr(self.scratch.v_proj),
-                                    KernelArg::DevPtr(self.scratch.f_proj),
-                                    KernelArg::DevPtr(self.scratch.beta_proj),
-                                    KernelArg::DevPtr(self.scratch.g_proj),
-                                    KernelArg::DevPtr(kda_w.q_conv.ptr),
-                                    KernelArg::DevPtr(kda_w.k_conv.ptr),
-                                    KernelArg::DevPtr(kda_w.v_conv.ptr),
-                                    KernelArg::DevPtr(kda_w.dt_bias.ptr),
-                                    KernelArg::DevPtr(kda_w.ssm_a.ptr),
-                                    KernelArg::DevPtr(kda_w.norm.ptr),
-                                    KernelArg::DevPtr(self.scratch.kda_gated),
-                                    KernelArg::DevPtr(self.scratch.y_q8_1),
-                                    KernelArg::U32(to_u32(heads)?),
-                                    KernelArg::U32(to_u32(head_dim)?),
-                                    KernelArg::U32(to_u32(k)?),
-                                    KernelArg::F32(kda_bound),
-                                    KernelArg::F32(kda_cfg.rms_eps()),
-                                ],
-                                StreamHandle::DEFAULT,
-                            )?;
-                        } else {
-                            self.dev.launch(
-                                self.kernels.kda_prefill_seq,
-                                [to_u32(heads)?, 1, 1],
-                                [32, KDA_PREFILL_WARPS_PER_BLOCK, 1],
-                                0,
-                                &[
-                                    KernelArg::DevPtr(ka.conv_arena),
-                                    KernelArg::DevPtr(ka.state_arena),
-                                    KernelArg::U32(slot_ids[0]),
-                                    KernelArg::DevPtr(self.scratch.q_proj),
-                                    KernelArg::DevPtr(self.scratch.k_proj),
-                                    KernelArg::DevPtr(self.scratch.v_proj),
-                                    KernelArg::DevPtr(self.scratch.f_proj),
-                                    KernelArg::DevPtr(self.scratch.beta_proj),
-                                    KernelArg::DevPtr(self.scratch.g_proj),
-                                    KernelArg::DevPtr(kda_w.q_conv.ptr),
-                                    KernelArg::DevPtr(kda_w.k_conv.ptr),
-                                    KernelArg::DevPtr(kda_w.v_conv.ptr),
-                                    KernelArg::DevPtr(kda_w.dt_bias.ptr),
-                                    KernelArg::DevPtr(kda_w.ssm_a.ptr),
-                                    KernelArg::DevPtr(kda_w.norm.ptr),
-                                    KernelArg::DevPtr(self.scratch.kda_gated),
-                                    KernelArg::U32(to_u32(heads)?),
-                                    KernelArg::U32(to_u32(head_dim)?),
-                                    KernelArg::U32(to_u32(k)?),
-                                    KernelArg::F32(kda_bound),
-                                    KernelArg::F32(kda_cfg.rms_eps()),
-                                ],
-                                StreamHandle::DEFAULT,
-                            )?;
-                        }
+                    if single_slot_seq {
+                        let prep_grid_x = ceil_div_u32(to_u32(k * heads)?, KDA_PREFILL_STAGE_WARPS);
+                        self.dev.launch(
+                            self.kernels.kda_prefill_prep,
+                            [prep_grid_x, 1, 1],
+                            [32, KDA_PREFILL_STAGE_WARPS, 1],
+                            0,
+                            &[
+                                KernelArg::DevPtr(ka.conv_arena),
+                                KernelArg::U32(slot_ids[0]),
+                                KernelArg::DevPtr(self.scratch.q_proj),
+                                KernelArg::DevPtr(self.scratch.k_proj),
+                                KernelArg::DevPtr(self.scratch.v_proj),
+                                KernelArg::DevPtr(self.scratch.f_proj),
+                                KernelArg::DevPtr(self.scratch.beta_proj),
+                                KernelArg::DevPtr(kda_w.q_conv.ptr),
+                                KernelArg::DevPtr(kda_w.k_conv.ptr),
+                                KernelArg::DevPtr(kda_w.v_conv.ptr),
+                                KernelArg::DevPtr(kda_w.dt_bias.ptr),
+                                KernelArg::DevPtr(kda_w.ssm_a.ptr),
+                                KernelArg::DevPtr(self.scratch.kda_q_prep),
+                                KernelArg::DevPtr(self.scratch.kda_k_prep),
+                                KernelArg::DevPtr(self.scratch.kda_v_prep),
+                                KernelArg::DevPtr(self.scratch.kda_decay_prep),
+                                KernelArg::DevPtr(self.scratch.kda_beta_prep),
+                                KernelArg::U32(to_u32(heads)?),
+                                KernelArg::U32(to_u32(head_dim)?),
+                                KernelArg::U32(to_u32(k)?),
+                                KernelArg::F32(kda_bound),
+                            ],
+                            StreamHandle::DEFAULT,
+                        )?;
+                        self.dev.launch(
+                            self.kernels.kda_prefill_recurrence,
+                            [to_u32(heads)?, ceil_div_u32(to_u32(head_dim)?, 16), 1],
+                            [32, KDA_PREFILL_STAGE_WARPS, 1],
+                            0,
+                            &[
+                                KernelArg::DevPtr(ka.conv_arena),
+                                KernelArg::DevPtr(ka.state_arena),
+                                KernelArg::U32(slot_ids[0]),
+                                KernelArg::DevPtr(self.scratch.q_proj),
+                                KernelArg::DevPtr(self.scratch.k_proj),
+                                KernelArg::DevPtr(self.scratch.v_proj),
+                                KernelArg::DevPtr(self.scratch.kda_q_prep),
+                                KernelArg::DevPtr(self.scratch.kda_k_prep),
+                                KernelArg::DevPtr(self.scratch.kda_v_prep),
+                                KernelArg::DevPtr(self.scratch.kda_decay_prep),
+                                KernelArg::DevPtr(self.scratch.kda_beta_prep),
+                                KernelArg::DevPtr(self.scratch.kda_o_scratch),
+                                KernelArg::U32(to_u32(heads)?),
+                                KernelArg::U32(to_u32(head_dim)?),
+                                KernelArg::U32(to_u32(k)?),
+                            ],
+                            StreamHandle::DEFAULT,
+                        )?;
+                        self.dev.launch(
+                            self.kernels.kda_prefill_out_q8_1,
+                            [prep_grid_x, 1, 1],
+                            [32, KDA_PREFILL_STAGE_WARPS, 1],
+                            0,
+                            &[
+                                KernelArg::DevPtr(self.scratch.kda_o_scratch),
+                                KernelArg::DevPtr(self.scratch.g_proj),
+                                KernelArg::DevPtr(kda_w.norm.ptr),
+                                KernelArg::DevPtr(self.scratch.kda_gated),
+                                KernelArg::DevPtr(self.scratch.y_q8_1),
+                                KernelArg::U32(to_u32(heads)?),
+                                KernelArg::U32(to_u32(head_dim)?),
+                                KernelArg::U32(to_u32(k)?),
+                                KernelArg::F32(kda_cfg.rms_eps()),
+                                KernelArg::U32(u32::from(kda_fused_q8_1)),
+                            ],
+                            StreamHandle::DEFAULT,
+                        )?;
                     } else if kda_fused_q8_1 {
                         self.dev.launch(
                             self.kernels.kda_step_batch_q8_1,
@@ -3512,7 +3670,7 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                     )?;
 
                     // Push & fold k=4 indexer cache (`latent_cache` was appended in `dsa_norms_q8_1`).
-                    if single_slot_prefill && positions.windows(2).all(|w| w[1] == w[0] + 1) {
+                    if single_slot_seq && positions.windows(2).all(|w| w[1] == w[0] + 1) {
                         self.dev.launch(
                             self.kernels.indexer_cache_push_and_fold_seq,
                             [ceil_div_u32(to_u32(idx_d)?, 32), 1, 1],
@@ -3532,7 +3690,7 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                             ],
                             StreamHandle::DEFAULT,
                         )?;
-                    } else if single_slot_prefill {
+                    } else if single_slot_seq {
                         let row_bytes = idx_d * 4;
                         for t in 0..k {
                             self.dev.launch(
@@ -3626,14 +3784,22 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                         StreamHandle::DEFAULT,
                     )?;
 
-                    // MLA absorbed latent attention (+ fused Q8_1 quantization when supported).
-                    let mla_fused_q8_1 =
-                        latent <= MLA_ATTEND_CTA_MAX_LATENT && latent.is_multiple_of(32);
-                    if mla_fused_q8_1 {
+                    // MLA absorbed latent attention with fused Q8_1 output when `latent <= 512`
+                    // and a multiple of 32. Wide launches share each latent row across 8 heads in
+                    // LDS; narrow ones (decode) split the selected tokens across the device with
+                    // the 2-stage scores + combine pair. Both give bit-identical output.
+                    let mla_fused_q8_1 = latent <= MLA_Q8_1_MAX_LATENT && latent.is_multiple_of(32);
+                    let mla_cta_grid =
+                        ceil_div_u32(to_u32(mla_heads)?, MLA_CTA_HEADS).saturating_mul(to_u32(k)?);
+                    if mla_fused_q8_1 && mla_cta_grid >= self.kernels.fill_ctas {
                         self.dev.launch(
                             self.kernels.mla_attend_cta_q8_1,
-                            [ceil_div_u32(to_u32(mla_heads)?, 8), to_u32(k)?, 1],
-                            [32, 8, 1],
+                            [
+                                ceil_div_u32(to_u32(mla_heads)?, MLA_CTA_HEADS),
+                                to_u32(k)?,
+                                1,
+                            ],
+                            [32, MLA_CTA_HEADS, 1],
                             0,
                             &[
                                 KernelArg::DevPtr(self.scratch.q_absorbed),
@@ -3654,6 +3820,110 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                             ],
                             StreamHandle::DEFAULT,
                         )?;
+                    } else if mla_fused_q8_1 {
+                        let q_col_bytes = checked_mul2(mla_heads, latent)?
+                            .checked_mul(4)
+                            .ok_or(CacheError::CapacityOverflow)?;
+                        let sel_col_bytes = self
+                            .scratch
+                            .max_sel_stride
+                            .checked_mul(4)
+                            .ok_or(CacheError::CapacityOverflow)?;
+                        let y_col_bytes = checked_mul2(mla_heads, q8_1_row_bytes(latent)?)?;
+                        let scores_col_bytes =
+                            checked_mul2(mla_heads, self.scratch.max_sel_stride)?
+                                .checked_mul(4)
+                                .ok_or(CacheError::CapacityOverflow)?;
+                        let kq_scale = ieee_mla_kq_scale(&mla_spec);
+                        let mut col_off = 0usize;
+                        while col_off < k {
+                            let strip = (k - col_off).min(MLA_PARALLEL_STRIP_COLS);
+                            let strip_max_pos = positions[col_off..col_off + strip]
+                                .iter()
+                                .copied()
+                                .max()
+                                .unwrap_or(0);
+                            let max_sel_active = (strip_max_pos as usize)
+                                .saturating_add(1)
+                                .min(self.scratch.max_sel_stride)
+                                .max(1);
+                            let q_slice = self
+                                .scratch
+                                .q_absorbed
+                                .slice(col_off * q_col_bytes, strip * q_col_bytes)?;
+                            let slot_slice = d_slot_ids.slice(col_off * 4, strip * 4)?;
+                            let pos_slice = d_positions.slice(col_off * 4, strip * 4)?;
+                            let sel_tok_slice = self
+                                .scratch
+                                .selected_tokens
+                                .slice(col_off * sel_col_bytes, strip * sel_col_bytes)?;
+                            let sel_cnt_slice =
+                                self.scratch.selected_counts.slice(col_off * 4, strip * 4)?;
+                            let out_slice = self
+                                .scratch
+                                .mla_attn
+                                .slice(col_off * q_col_bytes, strip * q_col_bytes)?;
+                            let y_slice = self
+                                .scratch
+                                .y_q8_1
+                                .slice(col_off * y_col_bytes, strip * y_col_bytes)?;
+                            let scores_slice =
+                                self.scratch.mla_scores.slice(0, strip * scores_col_bytes)?;
+                            let status_slice = d_dsa_status.slice(col_off * 4, strip * 4)?;
+
+                            self.dev.launch(
+                                self.kernels.mla_scores_f32,
+                                [
+                                    ceil_div_u32(to_u32(max_sel_active)?, 8),
+                                    ceil_div_u32(to_u32(mla_heads)?, 8),
+                                    to_u32(strip)?,
+                                ],
+                                [32, 8, 1],
+                                0,
+                                &[
+                                    KernelArg::DevPtr(q_slice),
+                                    KernelArg::DevPtr(da.latent_cache),
+                                    KernelArg::DevPtr(slot_slice),
+                                    KernelArg::DevPtr(pos_slice),
+                                    KernelArg::DevPtr(sel_tok_slice),
+                                    KernelArg::DevPtr(sel_cnt_slice),
+                                    KernelArg::DevPtr(scores_slice),
+                                    KernelArg::DevPtr(status_slice),
+                                    KernelArg::U32(to_u32(mla_heads)?),
+                                    KernelArg::U32(to_u32(latent)?),
+                                    KernelArg::U32(to_u32(self.arena.max_seq_len)?),
+                                    KernelArg::U32(to_u32(self.scratch.max_sel_stride)?),
+                                    KernelArg::U32(to_u32(max_sel_active)?),
+                                    KernelArg::F32(kq_scale),
+                                    KernelArg::U32(to_u32(strip)?),
+                                ],
+                                StreamHandle::DEFAULT,
+                            )?;
+                            self.dev.launch(
+                                self.kernels.mla_combine_q8_1,
+                                [to_u32(mla_heads)?, to_u32(strip)?, 1],
+                                [32, to_u32(latent / 32)?, 1],
+                                0,
+                                &[
+                                    KernelArg::DevPtr(scores_slice),
+                                    KernelArg::DevPtr(da.latent_cache),
+                                    KernelArg::DevPtr(slot_slice),
+                                    KernelArg::DevPtr(sel_tok_slice),
+                                    KernelArg::DevPtr(sel_cnt_slice),
+                                    KernelArg::DevPtr(out_slice),
+                                    KernelArg::DevPtr(y_slice),
+                                    KernelArg::U32(to_u32(mla_heads)?),
+                                    KernelArg::U32(to_u32(latent)?),
+                                    KernelArg::U32(to_u32(self.arena.max_seq_len)?),
+                                    KernelArg::U32(to_u32(self.scratch.max_sel_stride)?),
+                                    KernelArg::U32(to_u32(max_sel_active)?),
+                                    KernelArg::U32(to_u32(strip)?),
+                                    KernelArg::U32(1),
+                                ],
+                                StreamHandle::DEFAULT,
+                            )?;
+                            col_off += strip;
+                        }
                     } else {
                         self.dev.launch(
                             self.kernels.mla_attend,
@@ -3727,8 +3997,9 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                 }
             }
 
-            // 2c. hc_attn post-combine (fused with 2d `hc_ffn rms_norm_q8_1` when no stage capture)
-            if let Some(stages) = stage_out.as_deref_mut() {
+            // 2c. hc_attn post-combine (fused with 2d `hc_ffn rms_norm_q8_1` when no stage capture
+            // is active and `hidden` fits the register-resident fused kernel)
+            if stage_out.is_some() || hidden > HC_COMBINE_NORM_MAX_HIDDEN {
                 self.dev.launch(
                     self.kernels.hc_combine,
                     [ceil_div_u32(to_u32(k * hidden)?, ELEM_BLOCK_THREADS), 1, 1],
@@ -3746,22 +4017,24 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
                     StreamHandle::DEFAULT,
                 )?;
                 core::mem::swap(&mut streams_cur, &mut streams_nxt);
-                Self::record_gpu_stage(
-                    &self.dev,
-                    &mut self.scratch.host_stage,
-                    &mut self.scratch.host_stage_f32,
-                    stages,
-                    &mut stage_cursor,
-                    StageId::LayerAttn { layer: layer_u16 },
-                    streams_cur,
-                    k * hc_dim,
-                )?;
+                if let Some(stages) = stage_out.as_deref_mut() {
+                    Self::record_gpu_stage(
+                        &self.dev,
+                        &mut self.scratch.host_stage,
+                        &mut self.scratch.host_stage_f32,
+                        stages,
+                        &mut stage_cursor,
+                        StageId::LayerAttn { layer: layer_u16 },
+                        streams_cur,
+                        k * hc_dim,
+                    )?;
+                }
                 y_q8_1_ready = false;
             } else {
                 self.dev.launch(
                     self.kernels.hc_combine_rms_norm_q8_1,
                     [to_u32(k)?, 1, 1],
-                    [32, 8, 1],
+                    [32, HC_COMBINE_NORM_WARPS, 1],
                     0,
                     &[
                         KernelArg::DevPtr(self.scratch.sublayer_cols),
@@ -4456,11 +4729,11 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
 
             // 2f. hc_ffn post-combine (fused with next layer's 2a `hc_attn rms_norm_q8_1` when
             // no stage capture is active and another layer follows).
-            if stage_out.is_none() && il + 1 < num_layers {
+            if stage_out.is_none() && il + 1 < num_layers && hidden <= HC_COMBINE_NORM_MAX_HIDDEN {
                 self.dev.launch(
                     self.kernels.hc_combine_rms_norm_q8_1,
                     [to_u32(k)?, 1, 1],
-                    [32, 8, 1],
+                    [32, HC_COMBINE_NORM_WARPS, 1],
                     0,
                     &[
                         KernelArg::DevPtr(self.scratch.sublayer_cols),
@@ -4623,7 +4896,15 @@ impl<B: GpuDeviceBackend> Glm5GpuExecutor<B> {
             &self.scratch.host_stage[..status_raw_bytes],
             &mut self.scratch.host_u32_stage[..status_words],
         )?;
-        if self.scratch.host_u32_stage[..k].iter().any(|&e| e != 0) {
+        let dsa_status = &self.scratch.host_u32_stage[..k];
+        if dsa_status.contains(&DSA_STATUS_MLA_SEL_OVERFLOW) {
+            return Err(Glm5RunnerError::Backend(Box::new(
+                BackendError::InvalidCapability(
+                    "MLA selection exceeded the launch bound (max_sel_active)",
+                ),
+            )));
+        }
+        if dsa_status.iter().any(|&e| e != 0) {
             return Err(Glm5RunnerError::Backend(Box::new(
                 BackendError::InvalidCapability("DSA indexer detected non-finite pool score"),
             )));
@@ -5151,16 +5432,21 @@ mod tests {
         MoeActivationMode, MoeWeightLayout, mat_mul_q8_1_ieee_int8_tile, moe_gemv_q8_1_ieee_lane32,
     };
     use fwe_core::ieee_kda::{
-        IeeeKdaArena, IeeeKdaLayerParams, IeeeKdaProjectedInputs, IeeeKdaSpec,
+        IEEE_KDA_CONV_HISTORY, IeeeKdaArena, IeeeKdaLayerParams, IeeeKdaProjectedInputs,
+        IeeeKdaSpec, ieee_sigmoid_f32, ieee_silu_f32, lane32_dot_f32, lane32_sum_sq_f32,
+        output_gate_ieee, output_norm_ieee,
     };
-    use fwe_core::ieee_lane32::{quantize_q8_1_row, vec_dot_ieee_lane32};
+    use fwe_core::ieee_lane32::{
+        ieee_add, ieee_exp_f32, ieee_fma, ieee_mul, ieee_rcp_f32, ieee_rsqrt_f32, ieee_sub,
+        quantize_q8_1_row, vec_dot_ieee_lane32,
+    };
     use fwe_core::ieee_mla_indexer::{
         DsaColumnSlot, ieee_indexer_cache_push_and_fold, ieee_indexer_k_norm,
         ieee_indexer_score_pools, ieee_indexer_topk_select, ieee_mla_attend,
         ieee_mla_latent_append_f16, ieee_mla_rms_norm_mul,
     };
-    use fwe_core::kda::{KdaSpec, KdaWeights};
-    use fwe_core::quant::{Q8_0_BLOCK_BYTES, QK8_0, quantize_q8_0_block};
+    use fwe_core::kda::{KDA_L2_EPS, KdaSpec, KdaWeights};
+    use fwe_core::quant::{Q8_0_BLOCK_BYTES, QK8_0, f16_to_f32, quantize_q8_0_block};
     use fwe_core::tensor::DeviceKind;
 
     use crate::glm5_ieee_ref::Glm5IeeeReferenceRunner;
@@ -5211,10 +5497,15 @@ mod tests {
         }
     }
 
+    /// Mock multiprocessor count of a 40-CU RDNA 3.5 APU (20 2-CU WGPs): `fill_ctas = 4 * 20 = 80`.
+    const MOCK_MULTIPROCESSORS: u32 = 20;
+
     #[derive(Debug)]
     struct MockGpuDevice {
         target: MockTarget,
         caps: DeviceCapabilities,
+        multiprocessors: u32,
+        inject_mla_sel_overflow: bool,
         compiler: MockCompiler,
         next_addr: u64,
         allocs: BTreeMap<u64, Vec<u8>>,
@@ -5239,7 +5530,14 @@ mod tests {
         hc_combine_rms_norm_launches: u64,
         rms_norm_warp_launches: u64,
         quantize_two_launches: u64,
-        kda_q8_1_launches: u64,
+        gemv_f32_scaled_launches: u64,
+        gemm_f32_scaled_tiled_launches: u64,
+        kda_step_batch_q8_1_launches: u64,
+        kda_prefill_prep_launches: u64,
+        kda_prefill_recurrence_launches: u64,
+        kda_prefill_out_q8_1_launches: u64,
+        mla_scores_f32_launches: u64,
+        mla_combine_q8_1_launches: u64,
         mla_attend_cta_q8_1_launches: u64,
         indexer_push_seq_launches: u64,
         fail_after_allocs: Option<usize>,
@@ -5250,7 +5548,7 @@ mod tests {
             Ok(Self {
                 target: MockTarget,
                 caps: DeviceCapabilities::new(
-                    DeviceKind::Cuda,
+                    DeviceKind::Hip,
                     "Mock IEEE GPU",
                     MemoryTopology::Discrete,
                     16 * 1024 * 1024 * 1024,
@@ -5259,6 +5557,8 @@ mod tests {
                     Vec::new(),
                     vec![QuantType::Q8_0],
                 )?,
+                multiprocessors: MOCK_MULTIPROCESSORS,
+                inject_mla_sel_overflow: false,
                 compiler: MockCompiler,
                 next_addr: 0x1000_0000,
                 allocs: BTreeMap::new(),
@@ -5283,7 +5583,14 @@ mod tests {
                 hc_combine_rms_norm_launches: 0,
                 rms_norm_warp_launches: 0,
                 quantize_two_launches: 0,
-                kda_q8_1_launches: 0,
+                gemv_f32_scaled_launches: 0,
+                gemm_f32_scaled_tiled_launches: 0,
+                kda_step_batch_q8_1_launches: 0,
+                kda_prefill_prep_launches: 0,
+                kda_prefill_recurrence_launches: 0,
+                kda_prefill_out_q8_1_launches: 0,
+                mla_scores_f32_launches: 0,
+                mla_combine_q8_1_launches: 0,
                 mla_attend_cta_q8_1_launches: 0,
                 indexer_push_seq_launches: 0,
                 fail_after_allocs: None,
@@ -5735,6 +6042,13 @@ mod tests {
                 let n_mats = arg_u32(args, 19 + off)? as usize;
                 let in_dim = arg_u32(args, 20 + off)? as usize;
                 let k = arg_u32(args, 21 + off)? as usize;
+                assert_eq!(block[0], 32);
+                assert!(matches!(block[1], 1 | 2 | 4));
+                assert_eq!(block[2], 1);
+                assert_eq!(
+                    grid,
+                    [ceil_div_u32(ends[n_mats - 1] as u32, block[1]), 1, 1]
+                );
                 let row_w = w
                     .quant_type()
                     .row_bytes(in_dim)
@@ -5811,6 +6125,10 @@ mod tests {
                 let in_dim = arg_u32(args, 3 + off)? as usize;
                 let out_dim = arg_u32(args, 4 + off)? as usize;
                 let k = arg_u32(args, 5 + off)? as usize;
+                assert_eq!(block[0], 32);
+                assert!(matches!(block[1], 1 | 2 | 4));
+                assert_eq!(block[2], 1);
+                assert_eq!(grid, [ceil_div_u32(out_dim as u32, block[1]), 1, 1]);
                 let row_w = w
                     .quant_type()
                     .row_bytes(in_dim)
@@ -5953,7 +6271,7 @@ mod tests {
                 let n_cols = arg_u32(args, 9 + off)? as usize;
                 let top_k = arg_u32(args, 10 + off)? as usize;
                 let limit = arg_f32(args, 11 + off)?;
-                assert_eq!(block, [32, 8, 1]);
+                assert_eq!(block, [32, 16, 1]);
                 assert_eq!(grid, [(out_dim / 32) as u32, (n_cols * top_k) as u32, 1]);
                 let in_start = y_in_ptr.raw();
                 let in_end = in_start.saturating_add(y_in_ptr.byte_len() as u64);
@@ -6688,7 +7006,17 @@ mod tests {
                     let out_dim = arg_u32(args, 4)? as usize;
                     let cols = arg_u32(args, 5)? as usize;
                     let scale = arg_f32(args, 6)?;
-                    if name == "fwe_glm_gemm_f32_scaled_tiled" {
+                    if name == "fwe_glm_gemv_f32_scaled" {
+                        self.gemv_f32_scaled_launches += 1;
+                        assert_eq!(block[0], 32);
+                        assert!(matches!(block[1], 1 | 2 | 4));
+                        assert_eq!(block[2], 1);
+                        assert_eq!(
+                            grid,
+                            [ceil_div_u32(out_dim as u32, block[1]), cols as u32, 1]
+                        );
+                    } else {
+                        self.gemm_f32_scaled_tiled_launches += 1;
                         assert_eq!(block, [32, WARPS_PER_BLOCK, 1]);
                         assert_eq!(
                             grid,
@@ -6890,8 +7218,9 @@ mod tests {
                     let hidden = arg_u32(args, 6)? as usize;
                     let cols = arg_u32(args, 7)? as usize;
                     let rms_eps = arg_f32(args, 8)?;
-                    assert_eq!(block, [32, 8, 1]);
+                    assert_eq!(block, [32, HC_COMBINE_NORM_WARPS, 1]);
                     assert_eq!(grid, [cols as u32, 1, 1]);
+                    assert!(hidden <= HC_COMBINE_NORM_MAX_HIDDEN);
                     let hc_dim = hidden * HC_STREAMS;
                     let y = self.read_f32(y_ptr, cols * hidden)?;
                     let res = self.read_f32(r_ptr, cols * hc_dim)?;
@@ -6999,16 +7328,10 @@ mod tests {
                     }
                     self.write_f32(out_ptr, &out)
                 }
-                "fwe_glm_kda_step_batch"
-                | "fwe_glm_kda_prefill_seq"
-                | "fwe_glm_kda_step_batch_q8_1"
-                | "fwe_glm_kda_prefill_seq_q8_1" => {
-                    let is_prefill =
-                        name == "fwe_glm_kda_prefill_seq" || name == "fwe_glm_kda_prefill_seq_q8_1";
-                    let has_q8_1 = name == "fwe_glm_kda_step_batch_q8_1"
-                        || name == "fwe_glm_kda_prefill_seq_q8_1";
+                "fwe_glm_kda_step_batch" | "fwe_glm_kda_step_batch_q8_1" => {
+                    let has_q8_1 = name == "fwe_glm_kda_step_batch_q8_1";
                     if has_q8_1 {
-                        self.kda_q8_1_launches += 1;
+                        self.kda_step_batch_q8_1_launches += 1;
                     }
                     let tail_off = usize::from(has_q8_1);
                     let conv_ptr = arg_ptr(args, 0)?;
@@ -7016,17 +7339,12 @@ mod tests {
                     let heads = arg_u32(args, 16 + tail_off)? as usize;
                     let hd = arg_u32(args, 17 + tail_off)? as usize;
                     let count = arg_u32(args, 18 + tail_off)? as usize;
-                    if is_prefill {
-                        assert_eq!(grid, [heads as u32, 1, 1]);
-                        assert_eq!(block, [32, KDA_PREFILL_WARPS_PER_BLOCK, 1]);
-                    } else {
-                        assert_eq!(grid, [(count * heads) as u32, 1, 1]);
-                        assert_eq!(block, [32, KDA_STEP_WARPS_PER_BLOCK, 1]);
-                    }
+                    assert_eq!(grid, [(count * heads) as u32, 1, 1]);
+                    assert_eq!(block, [32, KDA_STEP_WARPS_PER_BLOCK, 1]);
                     let bound = arg_f32(args, 19 + tail_off)?;
                     let eps = arg_f32(args, 20 + tail_off)?;
                     let inner = heads * hd;
-                    let conv_slot = 3 * inner * (KDA_CONV_KERNEL - 1);
+                    let conv_slot = 3 * inner * IEEE_KDA_CONV_HISTORY;
                     let state_slot = heads * hd * hd;
                     let num_slots = conv_ptr.byte_len() / (conv_slot * 4);
                     let conv_all = self.read_f32(conv_ptr, num_slots * conv_slot)?;
@@ -7076,17 +7394,10 @@ mod tests {
                         out_gate_proj: &g,
                     };
                     let mut out = vec![0.0_f32; count * inner];
-                    if is_prefill {
-                        let slot = arg_u32(args, 2)?;
-                        arena
-                            .prefill_projected_slot(slot, &params, &inputs, count, &mut out)
-                            .map_err(|_| BackendError::InvalidCapability("kda prefill"))?;
-                    } else {
-                        let slots = self.read_u32(arg_ptr(args, 2)?, count)?;
-                        arena
-                            .step_projected_batch(&slots, &params, &inputs, &mut out)
-                            .map_err(|_| BackendError::InvalidCapability("kda step"))?;
-                    }
+                    let slots = self.read_u32(arg_ptr(args, 2)?, count)?;
+                    arena
+                        .step_projected_batch(&slots, &params, &inputs, &mut out)
+                        .map_err(|_| BackendError::InvalidCapability("kda step"))?;
                     self.write_f32(conv_ptr, arena.conv_arena())?;
                     self.write_f32(state_ptr, arena.state_arena())?;
                     self.write_f32(out_ptr, &out)?;
@@ -7099,6 +7410,286 @@ mod tests {
                             quantize_q8_1_row(
                                 &out[c * inner..(c + 1) * inner],
                                 &mut y[c * row_b..(c + 1) * row_b],
+                            )
+                            .map_err(|_| BackendError::InvalidCapability("quantize_q8_1_row"))?;
+                        }
+                        self.write_bytes(y_ptr, &y)?;
+                    }
+                    Ok(())
+                }
+                "fwe_glm_kda_prefill_prep" => {
+                    self.kda_prefill_prep_launches += 1;
+                    let conv_ptr = arg_ptr(args, 0)?;
+                    let slot_id = arg_u32(args, 1)? as usize;
+                    let q_ptr = arg_ptr(args, 2)?;
+                    let k_ptr = arg_ptr(args, 3)?;
+                    let v_ptr = arg_ptr(args, 4)?;
+                    let f_ptr = arg_ptr(args, 5)?;
+                    let beta_ptr = arg_ptr(args, 6)?;
+                    let qcw_ptr = arg_ptr(args, 7)?;
+                    let kcw_ptr = arg_ptr(args, 8)?;
+                    let vcw_ptr = arg_ptr(args, 9)?;
+                    let dt_ptr = arg_ptr(args, 10)?;
+                    let a_ptr = arg_ptr(args, 11)?;
+                    let q_prep_ptr = arg_ptr(args, 12)?;
+                    let k_prep_ptr = arg_ptr(args, 13)?;
+                    let v_prep_ptr = arg_ptr(args, 14)?;
+                    let decay_prep_ptr = arg_ptr(args, 15)?;
+                    let beta_prep_ptr = arg_ptr(args, 16)?;
+                    let heads = arg_u32(args, 17)? as usize;
+                    let hd = arg_u32(args, 18)? as usize;
+                    let n_tokens = arg_u32(args, 19)? as usize;
+                    let gate_bound = arg_f32(args, 20)?;
+                    assert_eq!(block, [32, KDA_PREFILL_STAGE_WARPS, 1]);
+                    assert_eq!(
+                        grid,
+                        [
+                            ceil_div_u32((n_tokens * heads) as u32, KDA_PREFILL_STAGE_WARPS),
+                            1,
+                            1
+                        ]
+                    );
+                    let inner = heads * hd;
+                    let conv_proj_stride = inner * IEEE_KDA_CONV_HISTORY;
+                    let conv_slot_len = 3 * conv_proj_stride;
+                    let conv_slot = self.read_f32(
+                        conv_ptr.slice(slot_id * conv_slot_len * 4, conv_slot_len * 4)?,
+                        conv_slot_len,
+                    )?;
+                    let q_proj = self.read_f32(q_ptr, n_tokens * inner)?;
+                    let k_proj = self.read_f32(k_ptr, n_tokens * inner)?;
+                    let v_proj = self.read_f32(v_ptr, n_tokens * inner)?;
+                    let f_proj = self.read_f32(f_ptr, n_tokens * inner)?;
+                    let beta_proj = self.read_f32(beta_ptr, n_tokens * heads)?;
+                    let q_conv_w = self.read_f32(qcw_ptr, inner * KDA_CONV_KERNEL)?;
+                    let k_conv_w = self.read_f32(kcw_ptr, inner * KDA_CONV_KERNEL)?;
+                    let v_conv_w = self.read_f32(vcw_ptr, inner * KDA_CONV_KERNEL)?;
+                    let dt_bias = self.read_f32(dt_ptr, inner)?;
+                    let ssm_a = self.read_f32(a_ptr, heads)?;
+
+                    let conv_readonly =
+                        |conv_all: &[f32], proj: &[f32], w: &[f32], tok: usize, c: usize| -> f32 {
+                            let win = &conv_all[c * IEEE_KDA_CONV_HISTORY..];
+                            let cw = &w[c * KDA_CONV_KERNEL..];
+                            let mut acc = 0.0_f32;
+                            for (m, &w_m) in cw.iter().enumerate().take(KDA_CONV_KERNEL) {
+                                let pos = tok + m;
+                                let tap = if pos < 3 {
+                                    win[pos]
+                                } else {
+                                    proj[(pos - 3) * inner + c]
+                                };
+                                acc = ieee_add(acc, ieee_mul(tap, w_m));
+                            }
+                            ieee_silu_f32(acc)
+                        };
+
+                    let mut q_prep = vec![0.0_f32; n_tokens * inner];
+                    let mut k_prep = vec![0.0_f32; n_tokens * inner];
+                    let mut v_prep = vec![0.0_f32; n_tokens * inner];
+                    let mut decay_prep = vec![0.0_f32; n_tokens * inner];
+                    let mut beta_prep = vec![0.0_f32; n_tokens * heads];
+                    let conv_q = &conv_slot[..conv_proj_stride];
+                    let conv_k = &conv_slot[conv_proj_stride..2 * conv_proj_stride];
+                    let conv_v = &conv_slot[2 * conv_proj_stride..];
+                    let mut q_tmp = vec![0.0_f32; hd];
+                    let mut k_tmp = vec![0.0_f32; hd];
+
+                    for tok in 0..n_tokens {
+                        for h in 0..heads {
+                            let h_base = h * hd;
+                            let a_h = ssm_a[h];
+                            for i in 0..hd {
+                                let c = h_base + i;
+                                q_tmp[i] = conv_readonly(conv_q, &q_proj, &q_conv_w, tok, c);
+                                k_tmp[i] = conv_readonly(conv_k, &k_proj, &k_conv_w, tok, c);
+                                v_prep[tok * inner + c] =
+                                    conv_readonly(conv_v, &v_proj, &v_conv_w, tok, c);
+                                let t =
+                                    ieee_mul(ieee_add(f_proj[tok * inner + c], dt_bias[c]), a_h);
+                                let g_c = ieee_mul(ieee_sigmoid_f32(-t), gate_bound);
+                                decay_prep[tok * inner + c] = ieee_exp_f32(g_c);
+                            }
+                            let q_inv =
+                                ieee_rsqrt_f32(ieee_add(lane32_sum_sq_f32(&q_tmp), KDA_L2_EPS));
+                            let k_inv =
+                                ieee_rsqrt_f32(ieee_add(lane32_sum_sq_f32(&k_tmp), KDA_L2_EPS));
+                            for i in 0..hd {
+                                let c = h_base + i;
+                                q_prep[tok * inner + c] = ieee_mul(q_tmp[i], q_inv);
+                                k_prep[tok * inner + c] = ieee_mul(k_tmp[i], k_inv);
+                            }
+                            beta_prep[tok * heads + h] =
+                                ieee_sigmoid_f32(beta_proj[tok * heads + h]);
+                        }
+                    }
+                    self.write_f32(q_prep_ptr, &q_prep)?;
+                    self.write_f32(k_prep_ptr, &k_prep)?;
+                    self.write_f32(v_prep_ptr, &v_prep)?;
+                    self.write_f32(decay_prep_ptr, &decay_prep)?;
+                    self.write_f32(beta_prep_ptr, &beta_prep)
+                }
+                "fwe_glm_kda_prefill_recurrence" => {
+                    self.kda_prefill_recurrence_launches += 1;
+                    let conv_ptr = arg_ptr(args, 0)?;
+                    let state_ptr = arg_ptr(args, 1)?;
+                    let slot_id = arg_u32(args, 2)? as usize;
+                    let q_proj_ptr = arg_ptr(args, 3)?;
+                    let k_proj_ptr = arg_ptr(args, 4)?;
+                    let v_proj_ptr = arg_ptr(args, 5)?;
+                    let q_prep_ptr = arg_ptr(args, 6)?;
+                    let k_prep_ptr = arg_ptr(args, 7)?;
+                    let v_prep_ptr = arg_ptr(args, 8)?;
+                    let decay_prep_ptr = arg_ptr(args, 9)?;
+                    let beta_prep_ptr = arg_ptr(args, 10)?;
+                    let o_out_ptr = arg_ptr(args, 11)?;
+                    let heads = arg_u32(args, 12)? as usize;
+                    let hd = arg_u32(args, 13)? as usize;
+                    let n_tokens = arg_u32(args, 14)? as usize;
+                    assert_eq!(block, [32, KDA_PREFILL_STAGE_WARPS, 1]);
+                    assert_eq!(grid, [heads as u32, ceil_div_u32(hd as u32, 16), 1]);
+                    let inner = heads * hd;
+                    let conv_proj_stride = inner * IEEE_KDA_CONV_HISTORY;
+                    let conv_slot_len = 3 * conv_proj_stride;
+                    let state_slot_len = heads * hd * hd;
+
+                    let conv_slice =
+                        conv_ptr.slice(slot_id * conv_slot_len * 4, conv_slot_len * 4)?;
+                    let state_slice =
+                        state_ptr.slice(slot_id * state_slot_len * 4, state_slot_len * 4)?;
+                    let mut conv_slot = self.read_f32(conv_slice, conv_slot_len)?;
+                    let mut state_slot = self.read_f32(state_slice, state_slot_len)?;
+                    let q_proj = self.read_f32(q_proj_ptr, n_tokens * inner)?;
+                    let k_proj = self.read_f32(k_proj_ptr, n_tokens * inner)?;
+                    let v_proj = self.read_f32(v_proj_ptr, n_tokens * inner)?;
+                    let q_prep = self.read_f32(q_prep_ptr, n_tokens * inner)?;
+                    let k_prep = self.read_f32(k_prep_ptr, n_tokens * inner)?;
+                    let v_prep = self.read_f32(v_prep_ptr, n_tokens * inner)?;
+                    let decay_prep = self.read_f32(decay_prep_ptr, n_tokens * inner)?;
+                    let beta_prep = self.read_f32(beta_prep_ptr, n_tokens * heads)?;
+
+                    let update_conv = |conv_all: &mut [f32], proj: &[f32]| {
+                        for c in 0..inner {
+                            let win = &mut conv_all[c * IEEE_KDA_CONV_HISTORY..];
+                            let nh0 = if n_tokens < 3 {
+                                win[n_tokens]
+                            } else {
+                                proj[(n_tokens - 3) * inner + c]
+                            };
+                            let nh1 = if n_tokens + 1 < 3 {
+                                win[n_tokens + 1]
+                            } else {
+                                proj[(n_tokens - 2) * inner + c]
+                            };
+                            let nh2 = if n_tokens + 2 < 3 {
+                                win[n_tokens + 2]
+                            } else {
+                                proj[(n_tokens - 1) * inner + c]
+                            };
+                            win[0] = nh0;
+                            win[1] = nh1;
+                            win[2] = nh2;
+                        }
+                    };
+                    update_conv(&mut conv_slot[..conv_proj_stride], &q_proj);
+                    update_conv(
+                        &mut conv_slot[conv_proj_stride..2 * conv_proj_stride],
+                        &k_proj,
+                    );
+                    update_conv(&mut conv_slot[2 * conv_proj_stride..], &v_proj);
+
+                    let q_scale = ieee_rsqrt_f32(hd as f32);
+                    let mut o_out = vec![0.0_f32; n_tokens * inner];
+                    let mut s_tmp = vec![0.0_f32; hd];
+                    for tok in 0..n_tokens {
+                        for h in 0..heads {
+                            let h_base = h * hd;
+                            let tok_head = tok * inner + h_base;
+                            let q_h = &q_prep[tok_head..tok_head + hd];
+                            let k_h = &k_prep[tok_head..tok_head + hd];
+                            let v_h = &v_prep[tok_head..tok_head + hd];
+                            let d_h = &decay_prep[tok_head..tok_head + hd];
+                            let beta_h = beta_prep[tok * heads + h];
+                            let state_head = &mut state_slot[h * hd * hd..(h + 1) * hd * hd];
+                            for j in 0..hd {
+                                let s_row = &mut state_head[j * hd..(j + 1) * hd];
+                                for i in 0..hd {
+                                    s_tmp[i] = ieee_mul(s_row[i], d_h[i]);
+                                }
+                                let dot_k = lane32_dot_f32(&s_tmp, k_h)
+                                    .map_err(|_| BackendError::InvalidCapability("kda dot_k"))?;
+                                let delta_j = ieee_mul(ieee_sub(v_h[j], dot_k), beta_h);
+                                for i in 0..hd {
+                                    s_row[i] = ieee_fma(k_h[i], delta_j, s_tmp[i]);
+                                }
+                                let dot_q = lane32_dot_f32(s_row, q_h)
+                                    .map_err(|_| BackendError::InvalidCapability("kda dot_q"))?;
+                                o_out[tok_head + j] = ieee_mul(dot_q, q_scale);
+                            }
+                        }
+                    }
+                    self.write_f32(conv_slice, &conv_slot)?;
+                    self.write_f32(state_slice, &state_slot)?;
+                    self.write_f32(o_out_ptr, &o_out)
+                }
+                "fwe_glm_kda_prefill_out_q8_1" => {
+                    self.kda_prefill_out_q8_1_launches += 1;
+                    let o_ptr = arg_ptr(args, 0)?;
+                    let g_ptr = arg_ptr(args, 1)?;
+                    let norm_ptr = arg_ptr(args, 2)?;
+                    let gated_ptr = arg_ptr(args, 3)?;
+                    let y_ptr = arg_ptr(args, 4)?;
+                    let heads = arg_u32(args, 5)? as usize;
+                    let hd = arg_u32(args, 6)? as usize;
+                    let n_tokens = arg_u32(args, 7)? as usize;
+                    let rms_eps = arg_f32(args, 8)?;
+                    let write_q8_1 = arg_u32(args, 9)? != 0;
+                    assert_eq!(block, [32, KDA_PREFILL_STAGE_WARPS, 1]);
+                    assert_eq!(
+                        grid,
+                        [
+                            ceil_div_u32((n_tokens * heads) as u32, KDA_PREFILL_STAGE_WARPS),
+                            1,
+                            1
+                        ]
+                    );
+                    let inner = heads * hd;
+                    let spec = IeeeKdaSpec::new(
+                        heads,
+                        hd,
+                        GateForm::LowerBoundSigmoid { bound: -5.0 },
+                        rms_eps,
+                    )
+                    .map_err(|_| BackendError::InvalidCapability("kda spec"))?;
+                    let o_in = self.read_f32(o_ptr, n_tokens * inner)?;
+                    let g_in = self.read_f32(g_ptr, n_tokens * inner)?;
+                    let norm_w = self.read_f32(norm_ptr, hd)?;
+                    let mut gated = vec![0.0_f32; n_tokens * inner];
+                    for tok in 0..n_tokens {
+                        let off = tok * inner;
+                        output_norm_ieee(
+                            &spec,
+                            &o_in[off..off + inner],
+                            &norm_w,
+                            &mut gated[off..off + inner],
+                        )
+                        .map_err(|_| BackendError::InvalidCapability("kda out_norm"))?;
+                        output_gate_ieee(
+                            &spec,
+                            &mut gated[off..off + inner],
+                            &g_in[off..off + inner],
+                        )
+                        .map_err(|_| BackendError::InvalidCapability("kda out_gate"))?;
+                    }
+                    self.write_f32(gated_ptr, &gated)?;
+                    if write_q8_1 && hd.is_multiple_of(32) {
+                        let row_b = q8_1_row_bytes(inner)
+                            .map_err(|_| BackendError::InvalidCapability("q8_1_row_bytes"))?;
+                        let mut y = vec![0_u8; n_tokens * row_b];
+                        for tok in 0..n_tokens {
+                            quantize_q8_1_row(
+                                &gated[tok * inner..(tok + 1) * inner],
+                                &mut y[tok * row_b..(tok + 1) * row_b],
                             )
                             .map_err(|_| BackendError::InvalidCapability("quantize_q8_1_row"))?;
                         }
@@ -7323,45 +7914,153 @@ mod tests {
                     self.write_u32(tie_ptr, &ties)?;
                     self.write_u32(err_ptr, &errs)
                 }
-                "fwe_glm_mla_attend_cta_q8_1" => {
-                    self.mla_attend_cta_q8_1_launches += 1;
+                "fwe_glm_mla_scores_f32" => {
+                    self.mla_scores_f32_launches += 1;
                     let q_ptr = arg_ptr(args, 0)?;
                     let cache_ptr = arg_ptr(args, 1)?;
                     let s_ptr = arg_ptr(args, 2)?;
                     let p_ptr = arg_ptr(args, 3)?;
                     let st_ptr = arg_ptr(args, 4)?;
                     let cnt_ptr = arg_ptr(args, 5)?;
-                    let out_ptr = arg_ptr(args, 6)?;
-                    let y_ptr = arg_ptr(args, 7)?;
+                    let scores_ptr = arg_ptr(args, 6)?;
+                    let status_ptr = arg_ptr(args, 7)?;
                     let n_heads = arg_u32(args, 8)? as usize;
                     let latent = arg_u32(args, 9)? as usize;
                     let max_tok = arg_u32(args, 10)? as usize;
                     let ms_stride = arg_u32(args, 11)? as usize;
-                    let kq_scale = arg_f32(args, 12)?;
-                    let k_cols = arg_u32(args, 13)? as usize;
-                    let write_q8_1 = arg_u32(args, 14)? != 0;
+                    let ms_active = arg_u32(args, 12)? as usize;
+                    let kq_scale = arg_f32(args, 13)?;
+                    let k_cols = arg_u32(args, 14)? as usize;
                     assert_eq!(block, [32, 8, 1]);
-                    assert_eq!(grid, [ceil_div_u32(n_heads as u32, 8), k_cols as u32, 1]);
+                    assert_eq!(
+                        grid,
+                        [
+                            ceil_div_u32(ms_active as u32, 8),
+                            ceil_div_u32(n_heads as u32, 8),
+                            k_cols as u32
+                        ]
+                    );
                     let q = self.read_f32(q_ptr, k_cols * n_heads * latent)?;
                     let cache = self.read_u16(cache_ptr, cache_ptr.byte_len() / 2)?;
                     let sids = self.read_u32(s_ptr, k_cols)?;
                     let pos = self.read_u32(p_ptr, k_cols)?;
-                    let slots: Vec<DsaColumnSlot> = sids
-                        .iter()
-                        .zip(pos.iter())
-                        .map(|(&slot_id, &position)| DsaColumnSlot {
-                            slot_id: slot_id as usize,
-                            position: position as usize,
-                        })
-                        .collect();
+                    let sel_toks = self.read_u32(st_ptr, k_cols * ms_stride)?;
+                    let sel_cnts = self.read_u32(cnt_ptr, k_cols)?;
+                    let mut status = self.read_u32(status_ptr, k_cols)?;
+                    let mut scores = vec![f32::NEG_INFINITY; k_cols * n_heads * ms_stride];
+                    let mut kv_f32 = vec![0.0_f32; latent];
+                    for col in 0..k_cols {
+                        let slot = sids[col] as usize;
+                        let query_pos = pos[col] as usize;
+                        let n_sel = sel_cnts[col] as usize;
+                        if (n_sel > ms_active || self.inject_mla_sel_overflow) && status[col] == 0 {
+                            // Mirrors `GLM_MLA_SEL_OVERFLOW_STATUS` in `glm_mla_indexer.cu`.
+                            status[col] = 0xffff_fffe;
+                        }
+                        let n_lim = n_sel.min(ms_active);
+                        let slot_base = slot * max_tok * latent;
+                        let sel_list = &sel_toks[col * ms_stride..(col + 1) * ms_stride];
+                        for (i, &tok_u32) in sel_list.iter().enumerate().take(n_lim) {
+                            let tok = tok_u32 as usize;
+                            let valid = tok <= query_pos && tok < max_tok;
+                            if valid {
+                                let kv_row = &cache[slot_base + tok * latent..][..latent];
+                                for (dst, &bits) in kv_f32.iter_mut().zip(kv_row) {
+                                    *dst = f16_to_f32(bits);
+                                }
+                            }
+                            for h in 0..n_heads {
+                                let sc_off = (col * n_heads + h) * ms_stride + i;
+                                scores[sc_off] = if valid {
+                                    let q_off = (col * n_heads + h) * latent;
+                                    let dot = lane32_dot_f32(&q[q_off..q_off + latent], &kv_f32)
+                                        .map_err(|_| {
+                                            BackendError::InvalidCapability("mla_scores dot")
+                                        })?;
+                                    ieee_mul(dot, kq_scale)
+                                } else {
+                                    f32::NEG_INFINITY
+                                };
+                            }
+                        }
+                    }
+                    self.write_u32(status_ptr, &status)?;
+                    self.write_f32(scores_ptr, &scores)
+                }
+                "fwe_glm_mla_combine_q8_1" => {
+                    self.mla_combine_q8_1_launches += 1;
+                    let scores_ptr = arg_ptr(args, 0)?;
+                    let cache_ptr = arg_ptr(args, 1)?;
+                    let s_ptr = arg_ptr(args, 2)?;
+                    let st_ptr = arg_ptr(args, 3)?;
+                    let cnt_ptr = arg_ptr(args, 4)?;
+                    let out_ptr = arg_ptr(args, 5)?;
+                    let y_ptr = arg_ptr(args, 6)?;
+                    let n_heads = arg_u32(args, 7)? as usize;
+                    let latent = arg_u32(args, 8)? as usize;
+                    let max_tok = arg_u32(args, 9)? as usize;
+                    let ms_stride = arg_u32(args, 10)? as usize;
+                    let ms_active = arg_u32(args, 11)? as usize;
+                    let k_cols = arg_u32(args, 12)? as usize;
+                    let write_q8_1 = arg_u32(args, 13)? != 0;
+                    assert_eq!(block, [32, (latent / 32) as u32, 1]);
+                    assert_eq!(grid, [n_heads as u32, k_cols as u32, 1]);
+                    let scores = self.read_f32(scores_ptr, k_cols * n_heads * ms_stride)?;
+                    let cache = self.read_u16(cache_ptr, cache_ptr.byte_len() / 2)?;
+                    let sids = self.read_u32(s_ptr, k_cols)?;
                     let sel_toks = self.read_u32(st_ptr, k_cols * ms_stride)?;
                     let sel_cnts = self.read_u32(cnt_ptr, k_cols)?;
                     let mut out = vec![0.0_f32; k_cols * n_heads * latent];
-                    ieee_mla_attend(
-                        &q, &cache, &slots, &sel_toks, &sel_cnts, n_heads, latent, max_tok,
-                        ms_stride, kq_scale, &mut out,
-                    )
-                    .map_err(|_| BackendError::InvalidCapability("mla_attend_cta_q8_1"))?;
+                    let neg_inf = f32::NEG_INFINITY;
+                    let mut acc = vec![0.0_f32; latent];
+                    for col in 0..k_cols {
+                        let slot = sids[col] as usize;
+                        assert!(
+                            sel_cnts[col] as usize <= ms_active,
+                            "max_sel_active must cover every selected token"
+                        );
+                        let n_lim = sel_cnts[col] as usize;
+                        let slot_base = slot * max_tok * latent;
+                        let sel_list = &sel_toks[col * ms_stride..(col + 1) * ms_stride];
+                        for h in 0..n_heads {
+                            let sc_head = &scores[(col * n_heads + h) * ms_stride..][..ms_stride];
+                            acc.fill(0.0_f32);
+                            let mut running_max = neg_inf;
+                            let mut running_sum = 0.0_f32;
+                            for i in 0..n_lim {
+                                let s = sc_head[i];
+                                if s == neg_inf {
+                                    continue;
+                                }
+                                let tok = sel_list[i] as usize;
+                                let kv_row = &cache[slot_base + tok * latent..][..latent];
+                                let (ms, vs) = if s > running_max {
+                                    let old_max = running_max;
+                                    running_max = s;
+                                    let ms = ieee_exp_f32(ieee_sub(old_max, running_max));
+                                    for a in &mut acc {
+                                        *a = ieee_mul(*a, ms);
+                                    }
+                                    (ms, 1.0_f32)
+                                } else {
+                                    (1.0_f32, ieee_exp_f32(ieee_sub(s, running_max)))
+                                };
+                                for (a, &bits) in acc.iter_mut().zip(kv_row) {
+                                    *a = ieee_fma(f16_to_f32(bits), vs, *a);
+                                }
+                                running_sum = ieee_fma(running_sum, ms, vs);
+                            }
+                            let inv_sum = if running_sum == 0.0_f32 {
+                                0.0_f32
+                            } else {
+                                ieee_rcp_f32(running_sum)
+                            };
+                            let out_off = (col * n_heads + h) * latent;
+                            for (dst, &a) in out[out_off..out_off + latent].iter_mut().zip(&acc) {
+                                *dst = ieee_mul(a, inv_sum);
+                            }
+                        }
+                    }
                     self.write_f32(out_ptr, &out)?;
                     if write_q8_1 {
                         let row_b = q8_1_row_bytes(latent)
@@ -7379,7 +8078,12 @@ mod tests {
                     }
                     Ok(())
                 }
-                "fwe_glm_mla_attend" => {
+                "fwe_glm_mla_attend" | "fwe_glm_mla_attend_cta_q8_1" => {
+                    let is_cta = name == "fwe_glm_mla_attend_cta_q8_1";
+                    if is_cta {
+                        self.mla_attend_cta_q8_1_launches += 1;
+                    }
+                    let tail = usize::from(is_cta);
                     let q_ptr = arg_ptr(args, 0)?;
                     let cache_ptr = arg_ptr(args, 1)?;
                     let s_ptr = arg_ptr(args, 2)?;
@@ -7387,12 +8091,24 @@ mod tests {
                     let st_ptr = arg_ptr(args, 4)?;
                     let cnt_ptr = arg_ptr(args, 5)?;
                     let out_ptr = arg_ptr(args, 6)?;
-                    let n_heads = arg_u32(args, 7)? as usize;
-                    let latent = arg_u32(args, 8)? as usize;
-                    let max_tok = arg_u32(args, 9)? as usize;
-                    let ms_stride = arg_u32(args, 10)? as usize;
-                    let kq_scale = arg_f32(args, 11)?;
-                    let k_cols = arg_u32(args, 12)? as usize;
+                    let n_heads = arg_u32(args, 7 + tail)? as usize;
+                    let latent = arg_u32(args, 8 + tail)? as usize;
+                    let max_tok = arg_u32(args, 9 + tail)? as usize;
+                    let ms_stride = arg_u32(args, 10 + tail)? as usize;
+                    let kq_scale = arg_f32(args, 11 + tail)?;
+                    let k_cols = arg_u32(args, 12 + tail)? as usize;
+                    if is_cta {
+                        assert_eq!(block, [32, MLA_CTA_HEADS, 1]);
+                        assert_eq!(
+                            grid,
+                            [
+                                ceil_div_u32(n_heads as u32, MLA_CTA_HEADS),
+                                k_cols as u32,
+                                1
+                            ]
+                        );
+                        assert_eq!(arg_u32(args, 14)?, 1, "runtime always writes Q8_1");
+                    }
                     let q = self.read_f32(q_ptr, k_cols * n_heads * latent)?;
                     let cache = self.read_u16(cache_ptr, cache_ptr.byte_len() / 2)?;
                     let sids = self.read_u32(s_ptr, k_cols)?;
@@ -7413,7 +8129,22 @@ mod tests {
                         ms_stride, kq_scale, &mut out,
                     )
                     .map_err(|_| BackendError::InvalidCapability("mla_attend"))?;
-                    self.write_f32(out_ptr, &out)
+                    self.write_f32(out_ptr, &out)?;
+                    if is_cta {
+                        let row_b = q8_1_row_bytes(latent)
+                            .map_err(|_| BackendError::InvalidCapability("q8_1_row_bytes"))?;
+                        let rows = k_cols * n_heads;
+                        let mut y = vec![0_u8; rows * row_b];
+                        for r in 0..rows {
+                            quantize_q8_1_row(
+                                &out[r * latent..(r + 1) * latent],
+                                &mut y[r * row_b..(r + 1) * row_b],
+                            )
+                            .map_err(|_| BackendError::InvalidCapability("quantize_q8_1_row"))?;
+                        }
+                        self.write_bytes(arg_ptr(args, 7)?, &y)?;
+                    }
+                    Ok(())
                 }
                 other => {
                     let _ = other;
@@ -7443,6 +8174,10 @@ mod tests {
 
         fn kernel_prelude(&self) -> &'static str {
             ""
+        }
+
+        fn multiprocessor_count(&self) -> u32 {
+            self.multiprocessors
         }
 
         fn upload_readonly_weight(&mut self, bytes: &[u8]) -> Result<DevicePtr, BackendError> {
@@ -7885,6 +8620,25 @@ mod tests {
             policy: Glm5GpuPrefillPolicy,
             bank_mapped: bool,
         ) -> Result<(Self, Option<FillCounter>), Box<dyn std::error::Error>> {
+            let max_scratch_cols = max_seq_len.clamp(MAX_DECODE_COLUMNS, 64);
+            Self::build_with_scratch_cols(
+                config,
+                max_seq_len,
+                initial_slots,
+                max_scratch_cols,
+                policy,
+                bank_mapped,
+            )
+        }
+
+        fn build_with_scratch_cols(
+            config: Glm5Config,
+            max_seq_len: usize,
+            initial_slots: usize,
+            max_scratch_cols: usize,
+            policy: Glm5GpuPrefillPolicy,
+            bank_mapped: bool,
+        ) -> Result<(Self, Option<FillCounter>), Box<dyn std::error::Error>> {
             let host = MockSyntheticWeights::new(config.clone())?;
             let mut dev = MockGpuDevice::new()?;
             let units = test_units()?;
@@ -8105,7 +8859,7 @@ mod tests {
                 config,
                 max_seq_len,
                 initial_slots,
-                max_seq_len.clamp(MAX_DECODE_COLUMNS, 64),
+                max_scratch_cols,
                 policy,
                 kernels,
                 weights,
@@ -8202,6 +8956,31 @@ mod tests {
                 tok = argmax_token(&gl)?;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn executor_refuses_kda_head_dim_wider_than_the_kernels_stage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let spec = Glm5Spec::new(
+            32,
+            vec![Glm5Mixer::Kda, Glm5Mixer::Dsa],
+            1,
+            0,
+            1e-6,
+            1e-6,
+            10,
+        )?;
+        let kda = KdaSpec::new(2, 288, GateForm::LowerBoundSigmoid { bound: -5.0 }, 1e-6)?;
+        let mla = MlaSpec::new(2, 32, 64, 32, 32, 1e-6)?;
+        let indexer = IndexerSpec::new(2, 32, 4, 8, 1e-5)?;
+        let ffn = Glm5FfnSpec::new(32, 4, 2, 32, 32, 2.5, vec![7.0; 2], vec![7.0; 2])?;
+        let cfg = Glm5Config::new(spec, 64, 128, false, vec![60], kda, mla, indexer, ffn)?;
+        let Err(err) = MockGpuProvider::build(cfg, 8, 1, Glm5GpuPrefillPolicy::default(), false)
+        else {
+            return Err("KDA head_dim 288 must be refused at executor build".into());
+        };
+        assert!(err.to_string().contains("head_dim <= 256"), "{err}");
         Ok(())
     }
 
@@ -8585,6 +9364,12 @@ mod tests {
         );
         assert!(gpu_w.executor.backend().head_int8_tile_launches > 0);
         assert!(gpu_w.executor.backend().moe_int8_tile_launches > 0);
+        assert!(gpu_w.executor.backend().kda_prefill_prep_launches > 0);
+        assert!(gpu_w.executor.backend().kda_prefill_recurrence_launches > 0);
+        assert!(gpu_w.executor.backend().kda_prefill_out_q8_1_launches > 0);
+        assert!(gpu_w.executor.backend().mla_scores_f32_launches > 0);
+        assert!(gpu_w.executor.backend().mla_combine_q8_1_launches > 0);
+        assert!(gpu_w.executor.backend().gemm_f32_scaled_tiled_launches > 0);
 
         let tok = argmax_token(&pre_logits)?;
         gpu_w.executor.backend().reset_transfer_counters();
@@ -8597,15 +9382,19 @@ mod tests {
             gpu_w.executor.backend().d2h_count.load(Ordering::Relaxed),
             1
         );
-        assert!(gpu_w.executor.backend().gemv_k1_launches > 0);
-        assert!(gpu_w.executor.backend().multi_gemv_k1_launches > 0);
+        // Tiny config dims (`out_dim <= 64`, `end_last <= 258`) stay below `fill_ctas = 80`
+        // and intentionally dispatch adaptive 1-row/warp `gemv`/`multi_gemv` + `gemv_f32_scaled`.
+        assert_eq!(gpu_w.executor.backend().gemv_k1_launches, 0);
+        assert_eq!(gpu_w.executor.backend().multi_gemv_k1_launches, 0);
+        assert!(gpu_w.executor.backend().mmvq_launches > 0);
+        assert!(gpu_w.executor.backend().multi_gemv_launches > 0);
+        assert!(gpu_w.executor.backend().gemv_f32_scaled_launches > 0);
         assert!(gpu_w.executor.backend().head_gemv_k1_launches > 0);
         assert!(gpu_w.executor.backend().moe_gate_up_swiglu_launches > 0);
         assert!(gpu_w.executor.backend().moe_down_accum_launches > 0);
         assert!(gpu_w.executor.backend().hc_combine_rms_norm_launches > 0);
         assert!(gpu_w.executor.backend().quantize_two_launches > 0);
-        assert!(gpu_w.executor.backend().kda_q8_1_launches > 0);
-        assert!(gpu_w.executor.backend().mla_attend_cta_q8_1_launches > 0);
+        assert!(gpu_w.executor.backend().kda_step_batch_q8_1_launches > 0);
         assert!(gpu_w.executor.backend().indexer_push_seq_launches > 0);
 
         // Single-token `forward_columns` also uses 1 H2D + 1 D2H (no extra `project_lm_head_gpu`
@@ -8666,9 +9455,12 @@ mod tests {
         // 4. Scratch aliasing: all 4 sublayer phases share the same arena base, `y_q8_1_alt` is
         //    distinct from `y_q8_1`, and `estimate_glm5_gpu_scratch_bytes` matches exactly.
         let s = &gpu_w.executor.scratch;
-        assert_eq!(s.q_proj.raw(), s.q_a_raw.raw());
+        assert_eq!(s.q_proj.raw(), s.q_absorbed.raw());
         assert_eq!(s.q_proj.raw(), s.ffn_gate.raw());
         assert_eq!(s.q_proj.raw(), s.router_logits.raw());
+        assert_eq!(s.kda_o_scratch.raw(), s.f_proj.raw());
+        assert_eq!(s.kda_gated.raw(), s.kda_q_prep.raw());
+        assert_eq!(s.q_a_raw.raw(), s.mla_scores.raw());
         assert_eq!(s.q_proj.raw() % (SCRATCH_SLICE_ALIGN as u64), 0);
         assert_ne!(s.y_q8_1.raw(), s.y_q8_1_alt.raw());
         assert_eq!(
@@ -8757,6 +9549,300 @@ mod tests {
         let ref_pre = oracle.forward_prefill_slot(&mut ref_w, 0, &prompt64, false)?;
         assert_eq!(fork_fnv1a64_f32(&gpu_pre), fork_fnv1a64_f32(&ref_pre));
         assert!(gpu_w.executor.backend().rms_norm_warp_launches > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_executor_single_token_prefill_multistrip_mla_k1_gate_and_scratch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg = mock_tiny_config()?;
+        let policy = Glm5GpuPrefillPolicy::default();
+
+        // 1. `forward_prefill_slot` with `1` token dispatches `kda_step_batch_q8_1` (0
+        //    `kda_prefill_prep` and 0 `indexer_cache_push_and_fold_seq` launches), while `> 1`
+        //    tokens dispatches the 3-stage parallel KDA prefill pipeline with 0 differing bits.
+        {
+            let (mut gpu_w, _) = MockGpuProvider::build(cfg.clone(), 64, 2, policy, false)?;
+            let mut ref_w = MockSyntheticWeights::new(cfg.clone())?;
+            let mut runner = Glm5Runner::new_gpu_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+            let mut oracle = Glm5IeeeReferenceRunner::new_boxed(cfg.clone(), 64, 2, policy)?;
+
+            let gpu_one = runner
+                .forward_prefill_chunk(&mut gpu_w, &[7], true)?
+                .ok_or("missing 1-token prefill logits")?
+                .to_vec();
+            let ref_one = oracle.forward_prefill_slot(&mut ref_w, 0, &[7], false)?;
+            assert_eq!(fork_fnv1a64_f32(&gpu_one), fork_fnv1a64_f32(&ref_one));
+            assert!(
+                gpu_one
+                    .iter()
+                    .zip(ref_one.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            assert!(gpu_w.executor.backend().kda_step_batch_q8_1_launches > 0);
+            assert_eq!(gpu_w.executor.backend().kda_prefill_prep_launches, 0);
+            assert_eq!(gpu_w.executor.backend().kda_prefill_recurrence_launches, 0);
+            assert_eq!(gpu_w.executor.backend().kda_prefill_out_q8_1_launches, 0);
+            assert_eq!(gpu_w.executor.backend().indexer_push_seq_launches, 0);
+            assert!(gpu_w.executor.backend().gemv_f32_scaled_launches > 0);
+            assert_eq!(gpu_w.executor.backend().gemm_f32_scaled_tiled_launches, 0);
+
+            // Follow with a 5-token chunk on the same slot (starting from non-zero state!):
+            // must dispatch the 3-stage KDA prefill pipeline and match the oracle bit-for-bit.
+            let next5 = [11u32, 17, 23, 29, 31];
+            let gpu_next = runner
+                .forward_prefill_chunk(&mut gpu_w, &next5, true)?
+                .ok_or("missing 5-token continuation logits")?
+                .to_vec();
+            let ref_next = oracle.forward_prefill_slot(&mut ref_w, 0, &next5, false)?;
+            assert_eq!(fork_fnv1a64_f32(&gpu_next), fork_fnv1a64_f32(&ref_next));
+            assert!(
+                gpu_next
+                    .iter()
+                    .zip(ref_next.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            assert_eq!(gpu_w.executor.backend().kda_prefill_prep_launches, 2);
+            assert_eq!(gpu_w.executor.backend().kda_prefill_recurrence_launches, 2);
+            assert_eq!(gpu_w.executor.backend().kda_prefill_out_q8_1_launches, 2);
+            assert_eq!(gpu_w.executor.backend().indexer_push_seq_launches, 1);
+            assert!(gpu_w.executor.backend().gemm_f32_scaled_tiled_launches > 0);
+        }
+
+        // 2. `forward_prefill_slot` with `> 64` tokens (`75` tokens in one chunk,
+        //    `max_scratch_cols = 80`) exercises multi-strip (`MLA_PARALLEL_STRIP_COLS = 64`)
+        //    `mla_scores_f32` + `mla_combine_q8_1` with 0 differing bits vs reference oracle.
+        {
+            let prompt75: Vec<u32> = (0..75).map(|i| ((i * 7 + 5) % 64) as u32).collect();
+            let (mut gpu_w, _) =
+                MockGpuProvider::build_with_scratch_cols(cfg.clone(), 96, 1, 80, policy, false)?;
+            let mut ref_w = MockSyntheticWeights::new(cfg.clone())?;
+            let mut runner = Glm5Runner::new_gpu_boxed(cfg.clone(), 96, KvPrecision::F16)?;
+            let mut oracle = Glm5IeeeReferenceRunner::new_boxed(cfg.clone(), 96, 1, policy)?;
+
+            let gpu_pre = runner
+                .forward_prefill_chunk(&mut gpu_w, &prompt75, true)?
+                .ok_or("missing 75-token prefill logits")?
+                .to_vec();
+            let ref_pre = oracle.forward_prefill_slot(&mut ref_w, 0, &prompt75, false)?;
+            assert_eq!(fork_fnv1a64_f32(&gpu_pre), fork_fnv1a64_f32(&ref_pre));
+            assert!(
+                gpu_pre
+                    .iter()
+                    .zip(ref_pre.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            // 1 DSA layer x ceil_div(75, 64) = 2 strips -> exactly 2 launches each. One head
+            // group x 75 columns stays below `fill_ctas = 80`, so the 8-head kernel stays idle.
+            assert_eq!(gpu_w.executor.backend().mla_scores_f32_launches, 2);
+            assert_eq!(gpu_w.executor.backend().mla_combine_q8_1_launches, 2);
+            assert_eq!(gpu_w.executor.backend().mla_attend_cta_q8_1_launches, 0);
+        }
+
+        // 2b. A 90-token chunk gives a `1 x 90 >= 80` CTA grid: the 8-head LDS-shared
+        //     `mla_attend_cta_q8_1` replaces the 2-stage pair, still with 0 differing bits.
+        {
+            let prompt90: Vec<u32> = (0..90).map(|i| ((i * 11 + 3) % 64) as u32).collect();
+            let (mut gpu_w, _) =
+                MockGpuProvider::build_with_scratch_cols(cfg.clone(), 128, 1, 96, policy, false)?;
+            let mut ref_w = MockSyntheticWeights::new(cfg.clone())?;
+            let mut runner = Glm5Runner::new_gpu_boxed(cfg.clone(), 128, KvPrecision::F16)?;
+            let mut oracle = Glm5IeeeReferenceRunner::new_boxed(cfg.clone(), 128, 1, policy)?;
+            let gpu_pre = runner
+                .forward_prefill_chunk(&mut gpu_w, &prompt90, true)?
+                .ok_or("missing 90-token prefill logits")?
+                .to_vec();
+            let ref_pre = oracle.forward_prefill_slot(&mut ref_w, 0, &prompt90, false)?;
+            assert!(
+                gpu_pre
+                    .iter()
+                    .zip(ref_pre.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            assert_eq!(gpu_w.executor.backend().mla_attend_cta_q8_1_launches, 1);
+            assert_eq!(gpu_w.executor.backend().mla_scores_f32_launches, 0);
+            assert_eq!(gpu_w.executor.backend().mla_combine_q8_1_launches, 0);
+
+            // The following decode step is a 1-column launch and goes back to the 2-stage pair.
+            let tok = argmax_token(&gpu_pre)?;
+            let gl = runner
+                .forward_decode_batch(&mut gpu_w, &mut [], &[tok])?
+                .to_vec();
+            let rl = oracle.forward_decode_batch(&mut ref_w, &[0], &[tok], false)?;
+            assert!(
+                gl.iter()
+                    .zip(rl.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+            assert_eq!(gpu_w.executor.backend().mla_scores_f32_launches, 1);
+            assert_eq!(gpu_w.executor.backend().mla_combine_q8_1_launches, 1);
+        }
+
+        // 3. Large-`out_dim` (`>= 80 * 8 = 640`) verifies `gemv_k1` and `multi_gemv_k1` fire
+        //    when the grid reaches `fill_ctas` (`4 x MOCK_MULTIPROCESSORS = 80`).
+        {
+            let hidden = 32usize;
+            let mixers = vec![Glm5Mixer::Kda, Glm5Mixer::Dsa];
+            let spec = Glm5Spec::new(hidden, mixers, 1, 0, 1e-6, 1e-6, 10)?;
+            let kda = KdaSpec::new(8, 32, GateForm::LowerBoundSigmoid { bound: -5.0 }, 1e-6)?;
+            let mla = MlaSpec::new(8, 32, 64, 32, 32, 1e-6)?;
+            let indexer = IndexerSpec::new(2, 32, 4, 8, 1e-5)?;
+            let ffn = Glm5FfnSpec::new(32, 4, 2, 32, 32, 2.5, vec![7.0; 2], vec![7.0; 2])?;
+            let wide_cfg = Glm5Config::new(spec, 640, 32, false, vec![60], kda, mla, indexer, ffn)?;
+            let (mut gpu_w, _) = MockGpuProvider::build(wide_cfg.clone(), 32, 1, policy, false)?;
+            let mut ref_w = MockSyntheticWeights::new(wide_cfg.clone())?;
+            let mut runner = Glm5Runner::new_gpu_boxed(wide_cfg.clone(), 32, KvPrecision::F16)?;
+            let mut oracle = Glm5IeeeReferenceRunner::new_boxed(wide_cfg, 32, 1, policy)?;
+
+            let gl = runner
+                .forward_decode_batch(&mut gpu_w, &mut [], &[13])?
+                .to_vec();
+            let rl = oracle.forward_decode_batch(&mut ref_w, &[0], &[13], false)?;
+            assert_eq!(fork_fnv1a64_f32(&gl), fork_fnv1a64_f32(&rl));
+            // `lm_head` has `out_dim = 640` (`ceil_div(640, 8) = 80 >= 80`) -> `gemv_k1`,
+            // KDA multi-proj has `3*256 + 32 + 8 + 32 = 840` (`ceil_div = 105 >= 80`) -> `multi_gemv_k1`.
+            assert!(gpu_w.executor.backend().gemv_k1_launches > 0);
+            assert!(gpu_w.executor.backend().multi_gemv_k1_launches > 0);
+        }
+
+        // 4. Production `GLM-5.3-Flash` at `max_cols = 2,048`: the KDA phase (with its prefill
+        //    stage buffers) fits inside the MoE phase (`kda_end <= moe_end`), and the DSA phase
+        //    with aliased pre/post-MLA regions plus strip-sized `mla_scores` is no larger than
+        //    its slices laid out back to back without aliasing.
+        {
+            let prod_cfg = Glm5Config::glm5_3_flash()?;
+            let max_seq_len = 131_072usize;
+            let max_cols = 2_048usize;
+            let layout = ScratchLayout::compute(&prod_cfg, max_seq_len, max_cols)?;
+            let kda_end = [
+                layout.q_proj,
+                layout.k_proj,
+                layout.v_proj,
+                layout.f_low,
+                layout.f_proj,
+                layout.beta_proj,
+                layout.g_low,
+                layout.g_proj,
+                layout.kda_gated,
+                layout.kda_q_prep,
+                layout.kda_k_prep,
+                layout.kda_v_prep,
+                layout.kda_decay_prep,
+                layout.kda_beta_prep,
+                layout.kda_o_scratch,
+            ]
+            .into_iter()
+            .map(|s| s.offset + s.bytes)
+            .max()
+            .unwrap_or(0);
+            let dsa_end = [
+                layout.q_a_raw,
+                layout.q_resid,
+                layout.q_heads,
+                layout.q_absorbed,
+                layout.kv_raw,
+                layout.latent_cur,
+                layout.idx_q,
+                layout.idx_k_raw,
+                layout.idx_k,
+                layout.idx_gate,
+                layout.idx_w,
+                layout.pool_scores,
+                layout.selected_tokens,
+                layout.selected_counts,
+                layout.mla_scores,
+                layout.mla_attn,
+                layout.mla_values,
+            ]
+            .into_iter()
+            .map(|s| s.offset + s.bytes)
+            .max()
+            .unwrap_or(0);
+            let moe_end = layout.shared_down.offset + layout.shared_down.bytes;
+            assert!(
+                kda_end <= moe_end,
+                "production KDA phase ({kda_end}) must fit inside MoE phase ({moe_end})"
+            );
+            // Every DSA slice except `mla_scores`, laid out back to back without aliasing.
+            let mut unaliased_dsa_cur = ArenaCursor::default();
+            let mla = prod_cfg.mla();
+            let idx = prod_cfg.indexer();
+            for elems in [
+                max_cols * mla.q_rank(),
+                max_cols * mla.q_rank(),
+                max_cols * mla.heads() * mla.key_dim(),
+                max_cols * mla.heads() * mla.latent(),
+                max_cols * mla.latent(),
+                max_cols * mla.latent(),
+                max_cols * idx.heads() * idx.head_dim(),
+                max_cols * idx.head_dim(),
+                max_cols * idx.head_dim(),
+                max_cols * idx.head_dim(),
+                max_cols * idx.heads(),
+                max_cols * layout.max_pools_stride,
+                max_cols * layout.max_sel_stride,
+                max_cols,
+                max_cols * mla.heads() * mla.latent(),
+                max_cols * mla.heads() * mla.value_dim(),
+            ] {
+                unaliased_dsa_cur.reserve_f32(elems)?;
+            }
+            let unaliased_sublayer_arena = unaliased_dsa_cur.total_bytes().max(moe_end);
+            assert!(
+                dsa_end <= unaliased_dsa_cur.total_bytes(),
+                "production DSA phase ({dsa_end}) must not exceed its unaliased slices ({})",
+                unaliased_dsa_cur.total_bytes()
+            );
+            assert!(
+                layout.sublayer_arena_bytes <= unaliased_sublayer_arena,
+                "production sublayer arena ({}) must not exceed the unaliased layout ({unaliased_sublayer_arena})",
+                layout.sublayer_arena_bytes
+            );
+            assert_eq!(
+                estimate_glm5_gpu_scratch_bytes(&prod_cfg, max_seq_len, max_cols)?,
+                layout.total_device_bytes
+            );
+        }
+
+        // 5. Device-class `fill_ctas` scaling: HIP multiplies 2-CU WGPs by 4 (`20 -> 80`), while
+        //    CUDA multiplies individual SMs by 1 (`132 -> 132 <= 256` CTAs for `out_dim = 4096`
+        //    16-row/CTA K=1 GEMV).
+        assert_eq!(fill_ctas_per_multiprocessor(DeviceKind::Hip) * 20, 80);
+        assert_eq!(fill_ctas_per_multiprocessor(DeviceKind::Cuda) * 132, 132);
+        assert!(ceil_div_u32(4_096, 16) >= fill_ctas_per_multiprocessor(DeviceKind::Cuda) * 132);
+
+        // 6. Deferred `GLM_MLA_SEL_OVERFLOW_STATUS` (`0xffff_fffe`) surfaces the specific launch
+        //    bound error without committing partial trunk, mean or tie outputs.
+        {
+            let cfg = mock_tiny_config()?;
+            let (mut gpu_w, _) = MockGpuProvider::build(cfg.clone(), 32, 1, policy, false)?;
+            gpu_w.executor.backend_mut().inject_mla_sel_overflow = true;
+            let embed = vec![0.125_f32; cfg.hidden()];
+            let mut trunk_out = vec![-7.0_f32; cfg.hidden()];
+            let mut hc_means = vec![-9.0_f32; cfg.hidden()];
+            let mut ties = vec![42_u64; 1];
+            let Err(err) = gpu_w.executor.run_trunk_chunk(
+                &[0],
+                &[0],
+                &embed,
+                false,
+                &mut trunk_out,
+                &mut hc_means,
+                &mut ties,
+                InPassLmHead::None,
+                None,
+            ) else {
+                return Err("MLA selection overflow status must abort commit".into());
+            };
+            assert!(
+                err.to_string()
+                    .contains("MLA selection exceeded the launch bound"),
+                "unexpected error: {err}"
+            );
+            assert!(trunk_out.iter().all(|&v| v == -7.0));
+            assert!(hc_means.iter().all(|&v| v == -9.0));
+            assert_eq!(ties, vec![42]);
+        }
         Ok(())
     }
 }

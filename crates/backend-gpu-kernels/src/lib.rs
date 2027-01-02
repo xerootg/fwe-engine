@@ -278,7 +278,7 @@ pub fn verify_device_probe_readback(
 }
 
 /// Every `extern "C" __global__` entry point exported across [`SHARED_KERNEL_UNITS`].
-pub const SHARED_ENTRY_POINTS: [&CStr; 184] = [
+pub const SHARED_ENTRY_POINTS: [&CStr; 180] = [
     c"fwe_gemv_f32_k_col",
     c"fwe_gemv_q8_0_k_col",
     c"fwe_gemv_iq4_nl_k_col",
@@ -342,12 +342,6 @@ pub const SHARED_ENTRY_POINTS: [&CStr; 184] = [
     c"fwe_glm_multi_gemv_iq4_xs_k1",
     c"fwe_glm_rms_norm_f32",
     c"fwe_glm_rms_norm_weighted_f32",
-    c"fwe_glm_l2_norm_f32",
-    c"fwe_glm_layer_norm_f32",
-    c"fwe_glm_layer_norm_affine_f32",
-    c"fwe_glm_sigmoid_f32",
-    c"fwe_glm_silu_f32",
-    c"fwe_glm_softmax_f32",
     c"fwe_glm_swiglu_clamp_f32",
     c"fwe_glm_hc_embed_f32",
     c"fwe_glm_hc_coefficients_f32",
@@ -355,7 +349,6 @@ pub const SHARED_ENTRY_POINTS: [&CStr; 184] = [
     c"fwe_glm_hc_combine_f32",
     c"fwe_glm_hc_mean_f32",
     c"fwe_glm_router_top_k_f32",
-    c"fwe_glm_moe_accumulate_f32",
     c"fwe_glm_moe_accumulate_with_shared_f32",
     c"fwe_glm_gemv_f32_scaled",
     c"fwe_glm_rms_norm_q8_1",
@@ -366,9 +359,10 @@ pub const SHARED_ENTRY_POINTS: [&CStr; 184] = [
     c"fwe_glm_hc_combine_rms_norm_q8_1",
     c"fwe_glm_quantize_two_q8_1",
     c"fwe_glm_kda_step_batch",
-    c"fwe_glm_kda_prefill_seq",
     c"fwe_glm_kda_step_batch_q8_1",
-    c"fwe_glm_kda_prefill_seq_q8_1",
+    c"fwe_glm_kda_prefill_prep",
+    c"fwe_glm_kda_prefill_recurrence",
+    c"fwe_glm_kda_prefill_out_q8_1",
     c"fwe_glm_mla_rms_norm_mul",
     c"fwe_glm_indexer_k_norm",
     c"fwe_glm_mla_latent_append_f16",
@@ -379,8 +373,10 @@ pub const SHARED_ENTRY_POINTS: [&CStr; 184] = [
     c"fwe_glm_indexer_topk_select",
     c"fwe_glm_indexer_topk_select_accum",
     c"fwe_glm_mla_attend",
-    c"fwe_glm_mla_attend_cta_q8_1",
     c"fwe_glm_dsa_norms_q8_1",
+    c"fwe_glm_mla_scores_f32",
+    c"fwe_glm_mla_combine_q8_1",
+    c"fwe_glm_mla_attend_cta_q8_1",
     c"fwe_glm_moe_gemv_q8_0",
     c"fwe_glm_moe_gemv_q4_k",
     c"fwe_glm_moe_gemv_q5_k",
@@ -1357,8 +1353,8 @@ int main(int argc, char** argv) {
                 .args([
                     "-std=c++20",
                     "-O2",
-                    "-ffp-contract=off",
                     "-pthread",
+                    "-ffp-contract=off",
                     "-Wall",
                     "-Wextra",
                     "-Wno-unknown-pragmas",
@@ -2032,8 +2028,8 @@ int main(int argc, char** argv) {
                 .args([
                     "-std=c++20",
                     "-O2",
-                    "-ffp-contract=off",
                     "-pthread",
+                    "-ffp-contract=off",
                     "-Wall",
                     "-Wextra",
                     "-Wno-unknown-pragmas",
@@ -2184,9 +2180,8 @@ int main(int argc, char** argv) {
         use fwe_core::glm5::{HC_MIX, HC_STREAMS};
         use fwe_core::ieee_glm5_ops::{
             ieee_gemv_f32_scaled, ieee_hc_coefficients, ieee_hc_collapse, ieee_hc_combine,
-            ieee_hc_embed, ieee_hc_mean, ieee_l2_norm, ieee_layer_norm, ieee_moe_accumulate,
-            ieee_rms_norm_unweighted, ieee_rms_norm_weighted, ieee_route_top_k, ieee_sigmoid_slice,
-            ieee_silu_slice, ieee_softmax, ieee_swiglu_clamp,
+            ieee_hc_embed, ieee_hc_mean, ieee_moe_accumulate, ieee_rms_norm_unweighted,
+            ieee_rms_norm_weighted, ieee_route_top_k, ieee_swiglu_clamp,
         };
         use fwe_core::ieee_lane32::ieee_rsqrt_f32;
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -2420,41 +2415,6 @@ int main(int argc, char** argv) {
         fwe_glm_rms_norm_weighted_f32(x_vec.data(), w_vec.data(), out_rms_w.data(), n_vec, cols, rms_eps);
     });
 
-    std::vector<float> out_l2((size_t)cols * n_vec);
-    pool.run_warp_grid(cols, [&]() {
-        fwe_glm_l2_norm_f32(x_vec.data(), out_l2.data(), n_vec, cols, hc_eps);
-    });
-
-    std::vector<float> out_ln_plain((size_t)cols * n_short);
-    pool.run_warp_grid(cols, [&]() {
-        fwe_glm_layer_norm_f32(x_short.data(), out_ln_plain.data(), n_short, cols, hc_eps);
-    });
-
-    std::vector<float> out_ln_aff((size_t)cols * n_vec);
-    pool.run_warp_grid(cols, [&]() {
-        fwe_glm_layer_norm_affine_f32(x_vec.data(), w_vec.data(), b_vec.data(), out_ln_aff.data(), n_vec, cols, hc_eps);
-    });
-
-    std::vector<float> out_sig((size_t)cols * n_vec);
-    pool.run_1d((u64)cols * n_vec, [&]() {
-        fwe_glm_sigmoid_f32(x_vec.data(), out_sig.data(), n_vec, cols);
-    });
-
-    std::vector<float> out_silu((size_t)cols * n_vec);
-    pool.run_1d((u64)cols * n_vec, [&]() {
-        fwe_glm_silu_f32(x_vec.data(), out_silu.data(), n_vec, cols);
-    });
-
-    std::vector<float> out_sm((size_t)cols * n_vec);
-    pool.run_warp_grid(cols, [&]() {
-        fwe_glm_softmax_f32(x_vec.data(), out_sm.data(), n_vec, cols);
-    });
-
-    std::vector<float> out_sm_short((size_t)cols * n_short);
-    pool.run_warp_grid(cols, [&]() {
-        fwe_glm_softmax_f32(x_short.data(), out_sm_short.data(), n_short, cols);
-    });
-
     std::vector<float> out_swiglu((size_t)cols * n_vec);
     pool.run_1d((u64)cols * n_vec, [&]() {
         fwe_glm_swiglu_clamp_f32(gate_vec.data(), up_vec.data(), out_swiglu.data(), n_vec, cols, swiglu_limit);
@@ -2519,14 +2479,6 @@ int main(int argc, char** argv) {
         );
     });
 
-    std::vector<float> out_moe_only((size_t)cols * hidden);
-    pool.run_1d((u64)cols * hidden, [&]() {
-        fwe_glm_moe_accumulate_f32(
-            moe_exps.data(), out_r_w_norm.data(), out_moe_only.data(),
-            hidden, top_k, cols
-        );
-    });
-
     std::vector<float> out_moe_shared((size_t)cols * hidden);
     pool.run_1d((u64)cols * hidden, [&]() {
         fwe_glm_moe_accumulate_with_shared_f32(
@@ -2544,18 +2496,13 @@ int main(int argc, char** argv) {
     });
 
     if (!write_f32(out_fp, out_rms_u) || !write_f32(out_fp, out_rms_short) ||
-        !write_f32(out_fp, out_rms_w) || !write_f32(out_fp, out_l2) ||
-        !write_f32(out_fp, out_ln_plain) || !write_f32(out_fp, out_ln_aff) ||
-        !write_f32(out_fp, out_sig) || !write_f32(out_fp, out_silu) ||
-        !write_f32(out_fp, out_sm) || !write_f32(out_fp, out_sm_short) ||
-        !write_f32(out_fp, out_swiglu) || !write_f32(out_fp, out_hc_emb) ||
+        !write_f32(out_fp, out_rms_w) || !write_f32(out_fp, out_swiglu) || !write_f32(out_fp, out_hc_emb) ||
         !write_f32(out_fp, out_hc_norm) || !write_f32(out_fp, out_hc_pre) ||
         !write_f32(out_fp, out_hc_post) || !write_f32(out_fp, out_hc_comb) ||
         !write_f32(out_fp, out_hc_col) || !write_f32(out_fp, out_hc_comb_res) ||
         !write_f32(out_fp, out_hc_mean) || !write_u32(out_fp, out_r_exp_norm) ||
         !write_f32(out_fp, out_r_w_norm) || !write_u32(out_fp, out_r_exp_raw) ||
-        !write_f32(out_fp, out_r_w_raw) || !write_f32(out_fp, out_moe_only) ||
-        !write_f32(out_fp, out_moe_shared) || !write_f32(out_fp, out_gemv_scaled)) {
+        !write_f32(out_fp, out_r_w_raw) || !write_f32(out_fp, out_moe_shared) || !write_f32(out_fp, out_gemv_scaled)) {
         return 7;
     }
     fclose(in_fp);
@@ -2636,8 +2583,8 @@ int main(int argc, char** argv) {
                 .args([
                     "-std=c++20",
                     "-O2",
-                    "-ffp-contract=off",
                     "-pthread",
+                    "-ffp-contract=off",
                     "-Wall",
                     "-Wextra",
                     "-Wno-unknown-pragmas",
@@ -2793,13 +2740,6 @@ int main(int argc, char** argv) {
                 let mut ref_rms_u = vec![0.0_f32; cols * n_vec];
                 let mut ref_rms_short = vec![0.0_f32; cols * n_short];
                 let mut ref_rms_w = vec![0.0_f32; cols * n_vec];
-                let mut ref_l2 = vec![0.0_f32; cols * n_vec];
-                let mut ref_ln_plain = vec![0.0_f32; cols * n_short];
-                let mut ref_ln_aff = vec![0.0_f32; cols * n_vec];
-                let mut ref_sig = vec![0.0_f32; cols * n_vec];
-                let mut ref_silu = vec![0.0_f32; cols * n_vec];
-                let mut ref_sm = vec![0.0_f32; cols * n_vec];
-                let mut ref_sm_short = vec![0.0_f32; cols * n_short];
                 let mut ref_swiglu = vec![0.0_f32; cols * n_vec];
                 let mut ref_hc_emb = vec![0.0_f32; cols * HC_STREAMS * hidden];
                 let mut ref_hc_norm = vec![0.0_f32; cols * HC_STREAMS * hidden];
@@ -2813,7 +2753,6 @@ int main(int argc, char** argv) {
                 let mut ref_r_w_norm = vec![0.0_f32; cols * top_k];
                 let mut ref_r_exp_raw = vec![0u32; cols * top_k];
                 let mut ref_r_w_raw = vec![0.0_f32; cols * top_k];
-                let mut ref_moe_only = vec![0.0_f32; cols * hidden];
                 let mut ref_moe_shared = vec![0.0_f32; cols * hidden];
 
                 for c in 0..cols {
@@ -2838,32 +2777,6 @@ int main(int argc, char** argv) {
                         &mut ref_rms_w[c * n_vec..(c + 1) * n_vec],
                     )
                     .map_err(|e| e.to_string())?;
-                    ieee_l2_norm(xv, hc_eps, &mut ref_l2[c * n_vec..(c + 1) * n_vec])
-                        .map_err(|e| e.to_string())?;
-                    ieee_layer_norm(
-                        xs,
-                        None,
-                        None,
-                        hc_eps,
-                        &mut ref_ln_plain[c * n_short..(c + 1) * n_short],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    ieee_layer_norm(
-                        xv,
-                        Some(&w_vec),
-                        Some(&b_vec),
-                        hc_eps,
-                        &mut ref_ln_aff[c * n_vec..(c + 1) * n_vec],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    ieee_sigmoid_slice(xv, &mut ref_sig[c * n_vec..(c + 1) * n_vec])
-                        .map_err(|e| e.to_string())?;
-                    ieee_silu_slice(xv, &mut ref_silu[c * n_vec..(c + 1) * n_vec])
-                        .map_err(|e| e.to_string())?;
-                    ieee_softmax(xv, &mut ref_sm[c * n_vec..(c + 1) * n_vec])
-                        .map_err(|e| e.to_string())?;
-                    ieee_softmax(xs, &mut ref_sm_short[c * n_short..(c + 1) * n_short])
-                        .map_err(|e| e.to_string())?;
                     ieee_swiglu_clamp(
                         &gate_vec[c * n_vec..(c + 1) * n_vec],
                         &up_vec[c * n_vec..(c + 1) * n_vec],
@@ -2946,14 +2859,6 @@ int main(int argc, char** argv) {
                     ieee_moe_accumulate(
                         &moe_exps[c * top_k * hidden..(c + 1) * top_k * hidden],
                         &ref_r_w_norm[c * top_k..(c + 1) * top_k],
-                        None,
-                        hidden,
-                        &mut ref_moe_only[c * hidden..(c + 1) * hidden],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    ieee_moe_accumulate(
-                        &moe_exps[c * top_k * hidden..(c + 1) * top_k * hidden],
-                        &ref_r_w_norm[c * top_k..(c + 1) * top_k],
                         Some(&moe_shared[c * hidden..(c + 1) * hidden]),
                         hidden,
                         &mut ref_moe_shared[c * hidden..(c + 1) * hidden],
@@ -3021,13 +2926,6 @@ int main(int argc, char** argv) {
                 check_f32_block(&mut cursor, "rms_norm_unweighted", &ref_rms_u)?;
                 check_f32_block(&mut cursor, "rms_norm_short", &ref_rms_short)?;
                 check_f32_block(&mut cursor, "rms_norm_weighted", &ref_rms_w)?;
-                check_f32_block(&mut cursor, "l2_norm", &ref_l2)?;
-                check_f32_block(&mut cursor, "layer_norm_plain", &ref_ln_plain)?;
-                check_f32_block(&mut cursor, "layer_norm_affine", &ref_ln_aff)?;
-                check_f32_block(&mut cursor, "sigmoid", &ref_sig)?;
-                check_f32_block(&mut cursor, "silu", &ref_silu)?;
-                check_f32_block(&mut cursor, "softmax", &ref_sm)?;
-                check_f32_block(&mut cursor, "softmax_short", &ref_sm_short)?;
                 check_f32_block(&mut cursor, "swiglu_clamp", &ref_swiglu)?;
                 check_f32_block(&mut cursor, "hc_embed", &ref_hc_emb)?;
                 check_f32_block(&mut cursor, "hc_normalize", &ref_hc_norm)?;
@@ -3041,7 +2939,6 @@ int main(int argc, char** argv) {
                 check_f32_block(&mut cursor, "router_weights_norm", &ref_r_w_norm)?;
                 check_u32_block(&mut cursor, "router_experts_raw", &ref_r_exp_raw)?;
                 check_f32_block(&mut cursor, "router_weights_raw", &ref_r_w_raw)?;
-                check_f32_block(&mut cursor, "moe_accumulate", &ref_moe_only)?;
                 check_f32_block(&mut cursor, "moe_accumulate_shared", &ref_moe_shared)?;
                 check_f32_block(&mut cursor, "gemv_f32_scaled", &ref_gemv_scaled)?;
                 assert_eq!(cursor, got_words.len());
@@ -3055,6 +2952,7 @@ int main(int argc, char** argv) {
         use fwe_core::ieee_kda::{
             IeeeKdaArena, IeeeKdaLayerParams, IeeeKdaProjectedInputs, IeeeKdaSpec,
         };
+        use fwe_core::ieee_lane32::{q8_1_row_bytes, quantize_q8_1_row};
         use fwe_core::kda::{GateForm, KDA_CONV_KERNEL};
         use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -3177,7 +3075,18 @@ inline T __shfl_xor_sync(MaskT, T val, int lane_mask, int width = 32) {
 }
 
 template <typename MaskT>
-inline unsigned long long __ballot_sync(MaskT, int pred) { return pred ? 1ull : 0ull; }
+inline unsigned long long __ballot_sync(MaskT mask, int pred) {
+    const unsigned int lane = g_tid & 31u;
+    const unsigned int buf = g_shfl_buf[g_tid];
+    g_shfl_buf[g_tid] = buf ^ 1u;
+    g_shfl_bits[buf][lane] = pred ? 1u : 0u;
+    warp_barrier_wait();
+    unsigned long long acc = 0ull;
+    for (unsigned int i = 0u; i < 32u; ++i) {
+        if (g_shfl_bits[buf][i] != 0u) acc |= (1ull << i);
+    }
+    return acc & (unsigned long long)mask;
+}
 "#;
 
         let driver_main = r#"
@@ -3215,6 +3124,15 @@ struct RunCtx {
     std::vector<float>* beta_proj;
     std::vector<float>* out_gate_proj;
     std::vector<float>* gated_out;
+    std::vector<float>* gated_out_noq;
+    std::vector<float>* q_prep;
+    std::vector<float>* k_prep;
+    std::vector<float>* v_prep;
+    std::vector<float>* decay_prep;
+    std::vector<float>* beta_prep;
+    std::vector<float>* o_scratch;
+    std::vector<u8>* y_q8_1_out;
+    std::vector<u8>* y_q8_1_noq;
 };
 
 static RunCtx* g_run_ctx = nullptr;
@@ -3259,32 +3177,91 @@ static void run_lane_fiber() {
             }
         }
     } else {
-        const u32 grid_x = ctx.heads;
-        for (u32 bx = 0u; bx < grid_x; ++bx) {
+        const u32 prep_grid_x = (ctx.k_or_tokens * ctx.heads + 3u) / 4u;
+        for (u32 bx = 0u; bx < prep_grid_x; ++bx) {
             if (tid == 0u) g_blockIdx = {bx, 0u, 0u};
             __syncthreads();
-            fwe_glm_kda_prefill_seq(
+            fwe_glm_kda_prefill_prep(
                 ctx.conv_arena->data(),
-                ctx.state_arena->data(),
                 ctx.slot_id_prefill,
                 ctx.q_proj->data(),
                 ctx.k_proj->data(),
                 ctx.v_proj->data(),
                 ctx.f_proj->data(),
                 ctx.beta_proj->data(),
-                ctx.out_gate_proj->data(),
                 ctx.q_conv_w->data(),
                 ctx.k_conv_w->data(),
                 ctx.v_conv_w->data(),
                 ctx.dt_bias->data(),
                 ctx.ssm_a->data(),
-                ctx.norm_w->data(),
-                ctx.gated_out->data(),
+                ctx.q_prep->data(),
+                ctx.k_prep->data(),
+                ctx.v_prep->data(),
+                ctx.decay_prep->data(),
+                ctx.beta_prep->data(),
                 ctx.heads,
                 ctx.head_dim,
                 ctx.k_or_tokens,
-                ctx.gate_bound,
-                ctx.rms_eps
+                ctx.gate_bound
+            );
+            __syncthreads();
+        }
+        const u32 rec_grid_y = (ctx.head_dim + 15u) / 16u;
+        for (u32 by = 0u; by < rec_grid_y; ++by) {
+            for (u32 bx = 0u; bx < ctx.heads; ++bx) {
+                if (tid == 0u) g_blockIdx = {bx, by, 0u};
+                __syncthreads();
+                fwe_glm_kda_prefill_recurrence(
+                    ctx.conv_arena->data(),
+                    ctx.state_arena->data(),
+                    ctx.slot_id_prefill,
+                    ctx.q_proj->data(),
+                    ctx.k_proj->data(),
+                    ctx.v_proj->data(),
+                    ctx.q_prep->data(),
+                    ctx.k_prep->data(),
+                    ctx.v_prep->data(),
+                    ctx.decay_prep->data(),
+                    ctx.beta_prep->data(),
+                    ctx.o_scratch->data(),
+                    ctx.heads,
+                    ctx.head_dim,
+                    ctx.k_or_tokens
+                );
+                __syncthreads();
+            }
+        }
+        for (u32 bx = 0u; bx < prep_grid_x; ++bx) {
+            if (tid == 0u) g_blockIdx = {bx, 0u, 0u};
+            __syncthreads();
+            fwe_glm_kda_prefill_out_q8_1(
+                ctx.o_scratch->data(),
+                ctx.out_gate_proj->data(),
+                ctx.norm_w->data(),
+                ctx.gated_out->data(),
+                ctx.y_q8_1_out->empty() ? nullptr : ctx.y_q8_1_out->data(),
+                ctx.heads,
+                ctx.head_dim,
+                ctx.k_or_tokens,
+                ctx.rms_eps,
+                1u
+            );
+            __syncthreads();
+        }
+        for (u32 bx = 0u; bx < prep_grid_x; ++bx) {
+            if (tid == 0u) g_blockIdx = {bx, 0u, 0u};
+            __syncthreads();
+            fwe_glm_kda_prefill_out_q8_1(
+                ctx.o_scratch->data(),
+                ctx.out_gate_proj->data(),
+                ctx.norm_w->data(),
+                ctx.gated_out_noq->data(),
+                ctx.y_q8_1_noq->empty() ? nullptr : ctx.y_q8_1_noq->data(),
+                ctx.heads,
+                ctx.head_dim,
+                ctx.k_or_tokens,
+                ctx.rms_eps,
+                0u
             );
             __syncthreads();
         }
@@ -3313,6 +3290,7 @@ int main(int argc, char** argv) {
     const u32 slot_id_prefill = hdr[6];
     const float gate_bound = fwe_uint_as_float(hdr[7]);
     const float rms_eps = fwe_uint_as_float(hdr[8]);
+    if (mode > 1u) { fclose(fin); return 9; }
 
     const size_t inner = (size_t)heads * (size_t)head_dim;
     const size_t conv_slot = 3u * inner * 3u;
@@ -3340,6 +3318,18 @@ int main(int argc, char** argv) {
     std::vector<float> beta_proj(total_rows * (size_t)heads);
     std::vector<float> out_gate_proj(total_rows * inner);
     std::vector<float> gated_out(total_rows * inner, 0.0f);
+    std::vector<float> gated_out_noq(mode == 1u ? total_rows * inner : 0u, 0.0f);
+    std::vector<float> q_prep(mode == 1u ? total_rows * inner : 0u, 0.0f);
+    std::vector<float> k_prep(mode == 1u ? total_rows * inner : 0u, 0.0f);
+    std::vector<float> v_prep(mode == 1u ? total_rows * inner : 0u, 0.0f);
+    std::vector<float> decay_prep(mode == 1u ? total_rows * inner : 0u, 0.0f);
+    std::vector<float> beta_prep(mode == 1u ? total_rows * (size_t)heads : 0u, 0.0f);
+    std::vector<float> o_scratch(mode == 1u ? total_rows * inner : 0u, 0.0f);
+    const size_t y_q8_bytes = (mode == 1u && (head_dim & 31u) == 0u)
+        ? (total_rows * (inner / 32u) * 36u)
+        : 0u;
+    std::vector<u8> y_q8_1_out(y_q8_bytes, 0x5au);
+    std::vector<u8> y_q8_1_noq(y_q8_bytes, 0x5au);
 
     if (!read_exact(fin, q_conv_w.data(), q_conv_w.size() * sizeof(float)) ||
         !read_exact(fin, k_conv_w.data(), k_conv_w.size() * sizeof(float)) ||
@@ -3364,14 +3354,14 @@ int main(int argc, char** argv) {
         mode, heads, head_dim, k_or_tokens, n_steps, slot_id_prefill, gate_bound, rms_eps, inner,
         &slot_ids, &q_conv_w, &k_conv_w, &v_conv_w, &dt_bias, &ssm_a, &norm_w,
         &conv_arena, &state_arena, &q_proj, &k_proj, &v_proj, &f_proj, &beta_proj,
-        &out_gate_proj, &gated_out
+        &out_gate_proj, &gated_out, &gated_out_noq, &q_prep, &k_prep, &v_prep, &decay_prep,
+        &beta_prep, &o_scratch, &y_q8_1_out, &y_q8_1_noq
     };
     g_run_ctx = &ctx;
 
-    // mode 0: step_batch (8 warps/CTA); mode 1: prefill_seq on-chip fast path (8 warps/CTA,
-    // exercising both `s_reg` rows 0..63 and `sm_s_hi` rows 64..127 at `head_dim = 128`);
-    // mode 2: prefill_seq 1-warp CTA (exercising streaming fallback at `head_dim >= 48`).
-    g_n_warps = (mode == 0u) ? 8u : ((mode == 1u) ? 8u : 1u);
+    // mode 0: step_batch (8 warps/CTA); mode 1: 3-stage single-slot prefill
+    // (prep -> recurrence -> out_q8_1, 4 warps/CTA).
+    g_n_warps = (mode == 0u) ? 8u : 4u;
     g_blockDim = {32u, g_n_warps, 1u};
     const u32 total_threads = g_n_warps * 32u;
 
@@ -3392,8 +3382,11 @@ int main(int argc, char** argv) {
     FILE* fout = fopen(argv[2], "wb");
     if (!fout) return 7;
     if (!write_exact(fout, gated_out.data(), gated_out.size() * sizeof(float)) ||
+        (mode == 1u && !write_exact(fout, gated_out_noq.data(), gated_out_noq.size() * sizeof(float))) ||
         !write_exact(fout, conv_arena.data(), conv_arena.size() * sizeof(float)) ||
-        !write_exact(fout, state_arena.data(), state_arena.size() * sizeof(float))) {
+        !write_exact(fout, state_arena.data(), state_arena.size() * sizeof(float)) ||
+        (mode == 1u && y_q8_bytes > 0u && !write_exact(fout, y_q8_1_out.data(), y_q8_bytes)) ||
+        (mode == 1u && y_q8_bytes > 0u && !write_exact(fout, y_q8_1_noq.data(), y_q8_bytes))) {
         fclose(fout);
         return 8;
     }
@@ -3476,7 +3469,6 @@ int main(int argc, char** argv) {
                     "-std=c++20",
                     "-O2",
                     "-ffp-contract=off",
-                    "-pthread",
                     "-Wall",
                     "-Wextra",
                     "-Wno-unknown-pragmas",
@@ -3495,7 +3487,7 @@ int main(int argc, char** argv) {
                 ));
             }
 
-            let run_emu = |payload: &[u8]| -> Result<Vec<u32>, String> {
+            let run_emu_raw = |payload: &[u8]| -> Result<Vec<u8>, String> {
                 std::fs::write(&files.inp, payload)
                     .map_err(|e| format!("failed writing {label} glm_kda payload: {e}"))?;
                 let run = Command::new(&files.bin)
@@ -3510,8 +3502,11 @@ int main(int argc, char** argv) {
                         String::from_utf8_lossy(&run.stderr)
                     ));
                 }
-                let raw = std::fs::read(&files.out)
-                    .map_err(|e| format!("failed reading {label} glm_kda output: {e}"))?;
+                std::fs::read(&files.out)
+                    .map_err(|e| format!("failed reading {label} glm_kda output: {e}"))
+            };
+            let run_emu = |payload: &[u8]| -> Result<Vec<u32>, String> {
+                let raw = run_emu_raw(payload)?;
                 parse_f32_bits(&raw)
             };
 
@@ -3728,8 +3723,8 @@ int main(int argc, char** argv) {
                     "{label} solo k=1 vs batch k=4 state_arena drifted for head_dim={head_dim}"
                 );
 
-                // --- Test B: Multi-token prefill (`t_prefill`) on slot 1 of a 2-slot arena vs Rust
-                //     `prefill_projected_slot` AND sequential GPU single-token decode steps ---
+                // --- Test B: 3-stage multi-token prefill (`t_prefill`) on slot 1 of a zeroed 2-slot
+                //     arena vs Rust `prefill_projected_slot` AND sequential GPU decode steps ---
                 let prefill_slots = 2usize;
                 let target_slot = 1u32;
                 let pq = det_vec(&mut rng, t_prefill * inner, 2.0);
@@ -3792,19 +3787,29 @@ int main(int argc, char** argv) {
                 push_f32s(&mut prefill_payload, &pb);
                 push_f32s(&mut prefill_payload, &pg);
 
-                let got_prefill = run_emu(&prefill_payload)?;
+                let raw_prefill = run_emu_raw(&prefill_payload)?;
                 let p_out_len = t_prefill * inner;
-                assert_eq!(got_prefill.len(), p_out_len + p_conv_total + p_state_total);
-
-                // Also verify the `blockDim.y = 1` streaming fallback path on `prefill_seq`
-                // matches the `blockDim.y = 8` on-chip (`s_reg` + `sm_s_hi`) path bit-for-bit.
-                let mut fallback_prefill_payload = prefill_payload.clone();
-                fallback_prefill_payload[0..4].copy_from_slice(&2u32.to_le_bytes());
-                let got_prefill_fallback = run_emu(&fallback_prefill_payload)?;
+                let p_y_bytes = if head_dim.is_multiple_of(32) {
+                    2 * t_prefill * q8_1_row_bytes(inner).map_err(|e| e.to_string())?
+                } else {
+                    0
+                };
                 assert_eq!(
-                    got_prefill_fallback, got_prefill,
-                    "{label} prefill_seq fallback (blockDim.y=1) vs on-chip (blockDim.y=8) bit mismatch for head_dim={head_dim}"
+                    raw_prefill.len(),
+                    4 * (2 * p_out_len + p_conv_total + p_state_total) + p_y_bytes
                 );
+                let got_all = parse_f32_bits(&raw_prefill[..raw_prefill.len() - p_y_bytes])?;
+                assert_eq!(
+                    &got_all[..p_out_len],
+                    &got_all[p_out_len..2 * p_out_len],
+                    "{label} 3-stage prefill gated_out depends on write_q8_1 for head_dim={head_dim}"
+                );
+                // `[gated_out | conv_arena | state_arena]`, the layout `step_batch` writes.
+                let got_prefill: Vec<u32> = got_all[..p_out_len]
+                    .iter()
+                    .chain(&got_all[2 * p_out_len..])
+                    .copied()
+                    .collect();
 
                 // Also run the same 5 tokens as 5 single-token decode steps via `step_batch`.
                 let mut seq_decode_payload = Vec::new();
@@ -3841,7 +3846,7 @@ int main(int argc, char** argv) {
                 let got_seq_decode = run_emu(&seq_decode_payload)?;
                 assert_eq!(
                     got_prefill, got_seq_decode,
-                    "{label} prefill_seq (T=5) vs 5x step_batch (k=1) bit mismatch for head_dim={head_dim}"
+                    "{label} 3-stage prefill (T=5) vs 5x step_batch (k=1) bit mismatch for head_dim={head_dim}"
                 );
 
                 let want_p_out: Vec<u32> = ref_prefill_out.iter().map(|v| v.to_bits()).collect();
@@ -3858,18 +3863,162 @@ int main(int argc, char** argv) {
                 assert_eq!(
                     &got_prefill[..p_out_len],
                     want_p_out.as_slice(),
-                    "{label} prefill_seq output vs Rust mismatch for head_dim={head_dim}"
+                    "{label} 3-stage prefill output vs Rust mismatch for head_dim={head_dim}"
                 );
                 assert_eq!(
                     &got_prefill[p_out_len..p_out_len + p_conv_total],
                     want_p_conv.as_slice(),
-                    "{label} prefill_seq conv_arena vs Rust mismatch for head_dim={head_dim}"
+                    "{label} 3-stage prefill conv_arena vs Rust mismatch for head_dim={head_dim}"
                 );
                 assert_eq!(
                     &got_prefill[p_out_len + p_conv_total..],
                     want_p_state.as_slice(),
-                    "{label} prefill_seq state_arena vs Rust mismatch for head_dim={head_dim}"
+                    "{label} 3-stage prefill state_arena vs Rust mismatch for head_dim={head_dim}"
                 );
+
+                // --- Test C: 3-stage parallel KDA prefill pipeline (`prep` -> `recurrence` ->
+                //     `out_q8_1`) for `n_tokens = 1, 2, 5` with non-zero initial `conv_arena` &
+                //     `state_arena` and both `write_q8_1 = 1` and `write_q8_1 = 0`. ---
+                if head_dim == 128 || head_dim == 16 || head_dim == 256 {
+                    let token_counts: &[usize] = if head_dim == 256 { &[1, 2] } else { &[1, 2, 5] };
+                    for &nt in token_counts {
+                        let init_conv = det_vec(&mut rng, p_conv_total, 1.1);
+                        let init_state = det_vec(&mut rng, p_state_total, 0.7);
+                        let sq = det_vec(&mut rng, nt * inner, 2.0);
+                        let sk = det_vec(&mut rng, nt * inner, 2.0);
+                        let sv = det_vec(&mut rng, nt * inner, 2.0);
+                        let sf = det_vec(&mut rng, nt * inner, 3.0);
+                        let sb = det_vec(&mut rng, nt * heads, 2.0);
+                        let sg = det_vec(&mut rng, nt * inner, 2.5);
+                        let s_in = IeeeKdaProjectedInputs {
+                            q_proj: &sq,
+                            k_proj: &sk,
+                            v_proj: &sv,
+                            f_proj: &sf,
+                            beta_proj: &sb,
+                            out_gate_proj: &sg,
+                        };
+                        let mut ref_s_arena = IeeeKdaArena::new_boxed(spec, prefill_slots)
+                            .map_err(|e| e.to_string())?;
+                        for s in 0..prefill_slots {
+                            ref_s_arena
+                                .restore_slot_snapshot(
+                                    s,
+                                    &init_conv[s * c_stride..(s + 1) * c_stride],
+                                    &init_state[s * s_stride..(s + 1) * s_stride],
+                                )
+                                .map_err(|e| e.to_string())?;
+                        }
+                        let mut ref_s_out = vec![0.0_f32; nt * inner];
+                        ref_s_arena
+                            .prefill_projected_slot(target_slot, &params, &s_in, nt, &mut ref_s_out)
+                            .map_err(|e| e.to_string())?;
+
+                        let mut stage_payload = Vec::new();
+                        push_u32s(
+                            &mut stage_payload,
+                            &[
+                                1u32,
+                                heads as u32,
+                                head_dim as u32,
+                                prefill_slots as u32,
+                                nt as u32,
+                                1u32,
+                                target_slot,
+                                gate_bound.to_bits(),
+                                rms_eps.to_bits(),
+                            ],
+                        );
+                        push_f32s(&mut stage_payload, &q_conv_w);
+                        push_f32s(&mut stage_payload, &k_conv_w);
+                        push_f32s(&mut stage_payload, &v_conv_w);
+                        push_f32s(&mut stage_payload, &dt_bias);
+                        push_f32s(&mut stage_payload, &ssm_a);
+                        push_f32s(&mut stage_payload, &norm_w);
+                        push_f32s(&mut stage_payload, &init_conv);
+                        push_f32s(&mut stage_payload, &init_state);
+                        push_f32s(&mut stage_payload, &sq);
+                        push_f32s(&mut stage_payload, &sk);
+                        push_f32s(&mut stage_payload, &sv);
+                        push_f32s(&mut stage_payload, &sf);
+                        push_f32s(&mut stage_payload, &sb);
+                        push_f32s(&mut stage_payload, &sg);
+
+                        let raw = run_emu_raw(&stage_payload)?;
+                        let f32_out_bytes = nt * inner * 4;
+                        let conv_bytes = p_conv_total * 4;
+                        let state_bytes = p_state_total * 4;
+                        let y_q8_bytes = if head_dim.is_multiple_of(32) {
+                            nt * q8_1_row_bytes(inner).map_err(|e| e.to_string())?
+                        } else {
+                            0
+                        };
+                        assert_eq!(
+                            raw.len(),
+                            2 * f32_out_bytes + conv_bytes + state_bytes + 2 * y_q8_bytes
+                        );
+                        let mut off = 0usize;
+                        let got_g1 = parse_f32_bits(&raw[off..off + f32_out_bytes])?;
+                        off += f32_out_bytes;
+                        let got_g0 = parse_f32_bits(&raw[off..off + f32_out_bytes])?;
+                        off += f32_out_bytes;
+                        let got_sc = parse_f32_bits(&raw[off..off + conv_bytes])?;
+                        off += conv_bytes;
+                        let got_ss = parse_f32_bits(&raw[off..off + state_bytes])?;
+                        off += state_bytes;
+                        let got_y1 = &raw[off..off + y_q8_bytes];
+                        off += y_q8_bytes;
+                        let got_y0 = &raw[off..off + y_q8_bytes];
+
+                        let want_s_out: Vec<u32> = ref_s_out.iter().map(|v| v.to_bits()).collect();
+                        let want_s_conv: Vec<u32> = ref_s_arena
+                            .conv_arena()
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect();
+                        let want_s_state: Vec<u32> = ref_s_arena
+                            .state_arena()
+                            .iter()
+                            .map(|v| v.to_bits())
+                            .collect();
+                        assert_eq!(
+                            got_g1, want_s_out,
+                            "{label} 3-stage KDA prefill gated_out (write_q8_1=1) mismatch head_dim={head_dim} nt={nt}"
+                        );
+                        assert_eq!(
+                            got_g0, want_s_out,
+                            "{label} 3-stage KDA prefill gated_out (write_q8_1=0) mismatch head_dim={head_dim} nt={nt}"
+                        );
+                        assert_eq!(
+                            got_sc, want_s_conv,
+                            "{label} 3-stage KDA prefill conv_arena mismatch head_dim={head_dim} nt={nt}"
+                        );
+                        assert_eq!(
+                            got_ss, want_s_state,
+                            "{label} 3-stage KDA prefill state_arena mismatch head_dim={head_dim} nt={nt}"
+                        );
+                        if y_q8_bytes > 0 {
+                            let row_b = q8_1_row_bytes(inner).map_err(|e| e.to_string())?;
+                            let mut want_y = vec![0u8; nt * row_b];
+                            for t in 0..nt {
+                                quantize_q8_1_row(
+                                    &ref_s_out[t * inner..(t + 1) * inner],
+                                    &mut want_y[t * row_b..(t + 1) * row_b],
+                                )
+                                .map_err(|e| e.to_string())?;
+                            }
+                            assert_eq!(
+                                got_y1,
+                                want_y.as_slice(),
+                                "{label} 3-stage KDA prefill y_q8_1_out (write_q8_1=1) mismatch head_dim={head_dim} nt={nt}"
+                            );
+                            assert!(
+                                got_y0.iter().all(|&b| b == 0x5a),
+                                "{label} 3-stage KDA prefill write_q8_1=0 clobbered y_q8_1_out head_dim={head_dim} nt={nt}"
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -5243,7 +5392,6 @@ int main(int argc, char** argv) {
                     "-std=c++20",
                     "-O2",
                     "-ffp-contract=off",
-                    "-pthread",
                     "-Wall",
                     "-Wextra",
                     "-Wno-unknown-pragmas",
@@ -6031,7 +6179,6 @@ int main(int argc, char** argv) {
                     "-std=c++20",
                     "-O2",
                     "-ffp-contract=off",
-                    "-pthread",
                     "-Wall",
                     "-Wextra",
                     "-Wno-unknown-pragmas",
@@ -6099,7 +6246,7 @@ int main(int argc, char** argv) {
         use fwe_core::ggml_quant::{IQ2XS_GRID, IQ3XXS_GRID, write_block_scale_headers};
         use fwe_core::glm5::{HC_MIX, HC_STREAMS};
         use fwe_core::ieee_glm5_ops::{
-            ieee_hc_coefficients, ieee_hc_collapse, ieee_rms_norm_unweighted,
+            ieee_hc_coefficients, ieee_hc_collapse, ieee_hc_combine, ieee_rms_norm_unweighted,
             ieee_rms_norm_weighted, ieee_swiglu_clamp,
         };
         use fwe_core::ieee_int8_tile::{
@@ -6110,7 +6257,8 @@ int main(int argc, char** argv) {
             IeeeDotWeight, q8_1_row_bytes, quantize_q8_1_row, vec_dot_ieee_lane32,
         };
         use fwe_core::ieee_mla_indexer::{
-            DsaColumnSlot, ieee_indexer_k_norm, ieee_indexer_topk_select, ieee_mla_rms_norm_mul,
+            DsaColumnSlot, ieee_indexer_k_norm, ieee_indexer_topk_select, ieee_mla_attend,
+            ieee_mla_rms_norm_mul,
         };
         use fwe_core::quant::f32_to_f16;
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -6140,7 +6288,7 @@ int main(int argc, char** argv) {
 
         // ---- Fixture A: glm_small fused Q8_1 kernels ----
         const SM_COLS: usize = 3;
-        const SM_N: usize = 2112;
+        const SM_N: usize = 4160;
         const SM_HID: usize = 64;
         const RMS_EPS: f32 = 1e-5;
         const HC_EPS: f32 = 1e-6;
@@ -6236,6 +6384,49 @@ int main(int argc, char** argv) {
                 quantize_q8_1_row(&sw, &mut want_sw_y[c * sm_y_row..(c + 1) * sm_y_row])
                     .map_err(|e| e.to_string())?;
             }
+        }
+
+        // ---- Fixture A2: register-resident `fwe_glm_hc_combine_rms_norm_q8_1` ----
+        // `hidden = 2080`: register slot 4 only partly filled (warp 1 onward idle there) and the
+        // `8320`-float stream row spans a full and a ragged LDS tile.
+        const HCC_COLS: usize = 2;
+        const HCC_HID: usize = 2080;
+        let hcc_dim = HC_STREAMS * HCC_HID;
+        let hcc_y: Vec<f32> = (0..HCC_COLS * HCC_HID).map(|_| next_f32(3.0)).collect();
+        let hcc_res: Vec<f32> = (0..HCC_COLS * hcc_dim).map(|_| next_f32(2.0)).collect();
+        let hcc_post: Vec<f32> = (0..HCC_COLS * HC_STREAMS).map(|_| next_f32(1.5)).collect();
+        let hcc_comb: Vec<f32> = (0..HCC_COLS * HC_STREAMS * HC_STREAMS)
+            .map(|_| next_f32(1.0))
+            .collect();
+        let hcc_y_row = q8_1_row_bytes(hcc_dim).map_err(|e| e.to_string())?;
+        let mut want_hcc_streams = vec![0.0_f32; HCC_COLS * hcc_dim];
+        let mut want_hcc_y = vec![0u8; HCC_COLS * hcc_y_row];
+        for c in 0..HCC_COLS {
+            let post: [f32; HC_STREAMS] = hcc_post[c * HC_STREAMS..(c + 1) * HC_STREAMS]
+                .try_into()
+                .map_err(|_| "hcc post slice".to_owned())?;
+            let comb: [[f32; HC_STREAMS]; HC_STREAMS] = core::array::from_fn(|s_i| {
+                core::array::from_fn(|d_i| {
+                    hcc_comb[c * HC_STREAMS * HC_STREAMS + s_i * HC_STREAMS + d_i]
+                })
+            });
+            ieee_hc_combine(
+                &hcc_y[c * HCC_HID..(c + 1) * HCC_HID],
+                &hcc_res[c * hcc_dim..(c + 1) * hcc_dim],
+                &post,
+                &comb,
+                &mut want_hcc_streams[c * hcc_dim..(c + 1) * hcc_dim],
+            )
+            .map_err(|e| e.to_string())?;
+            let mut normed = vec![0.0_f32; hcc_dim];
+            ieee_rms_norm_unweighted(
+                &want_hcc_streams[c * hcc_dim..(c + 1) * hcc_dim],
+                RMS_EPS,
+                &mut normed,
+            )
+            .map_err(|e| e.to_string())?;
+            quantize_q8_1_row(&normed, &mut want_hcc_y[c * hcc_y_row..(c + 1) * hcc_y_row])
+                .map_err(|e| e.to_string())?;
         }
 
         // ---- Fixture B: glm_mla_indexer new kernels ----
@@ -6338,9 +6529,119 @@ int main(int argc, char** argv) {
         // Then col 0..2 budget=0 launch on a fresh status_accum -> sticky 0xffffffff.
         let want_status_accum = vec![0u32, 3u32, 0u32, 4u32, 0u32, 4u32];
 
+        // ---- Fixture B2: 2-stage parallel MLA attention (`scores_f32` -> `combine_q8_1`) ----
+        // Case 1: production `latent = 512` (16 active warps), `n_heads = 10` (2 8-head CTAs),
+        // `n_sel = [19, 13]` spanning multiple 8-token tiles with out-of-range causal & OOB tokens.
+        const MLA2_C1_SLOTS: usize = 3;
+        const MLA2_C1_MAX_TOK: usize = 32;
+        const MLA2_C1_HEADS: usize = 10;
+        const MLA2_C1_LATENT: usize = 512;
+        const MLA2_C1_COLS: usize = 2;
+        const MLA2_C1_SEL_STRIDE: usize = 24;
+        let mla2_c1_kq_scale = fwe_core::ieee_lane32::ieee_rsqrt_f32(192.0);
+        let mla2_c1_slot_ids = [2u32, 0u32];
+        let mla2_c1_query_pos = [20u32, 12u32];
+        let mla2_c1_sel_cnt = [19u32, 13u32];
+        let mut mla2_c1_sel_toks = vec![0u32; MLA2_C1_COLS * MLA2_C1_SEL_STRIDE];
+        let c1_col0: [u32; 19] = [
+            0, 1, 2, 3, 5, 7, 9, 10, 11, 13, 14, 15, 17, 18, 20, 21, 25, 29, 31,
+        ];
+        let c1_col1: [u32; 13] = [0, 2, 4, 6, 8, 9, 10, 11, 12, 13, 14, 15, 28];
+        mla2_c1_sel_toks[..19].copy_from_slice(&c1_col0);
+        mla2_c1_sel_toks[MLA2_C1_SEL_STRIDE..MLA2_C1_SEL_STRIDE + 13].copy_from_slice(&c1_col1);
+        let mla2_c1_q: Vec<f32> = (0..MLA2_C1_COLS * MLA2_C1_HEADS * MLA2_C1_LATENT)
+            .map(|_| next_f32(0.8))
+            .collect();
+        let mla2_c1_cache: Vec<u16> = (0..MLA2_C1_SLOTS * MLA2_C1_MAX_TOK * MLA2_C1_LATENT)
+            .map(|_| f32_to_f16(next_f32(0.75)))
+            .collect();
+        let mla2_c1_slots = [
+            DsaColumnSlot::new(mla2_c1_slot_ids[0] as usize, mla2_c1_query_pos[0] as usize),
+            DsaColumnSlot::new(mla2_c1_slot_ids[1] as usize, mla2_c1_query_pos[1] as usize),
+        ];
+        let mut want_mla2_c1_out = vec![0.0_f32; MLA2_C1_COLS * MLA2_C1_HEADS * MLA2_C1_LATENT];
+        ieee_mla_attend(
+            &mla2_c1_q,
+            &mla2_c1_cache,
+            &mla2_c1_slots,
+            &mla2_c1_sel_toks,
+            &mla2_c1_sel_cnt,
+            MLA2_C1_HEADS,
+            MLA2_C1_LATENT,
+            MLA2_C1_MAX_TOK,
+            MLA2_C1_SEL_STRIDE,
+            mla2_c1_kq_scale,
+            &mut want_mla2_c1_out,
+        )
+        .map_err(|e| e.to_string())?;
+        let mla2_c1_y_row = q8_1_row_bytes(MLA2_C1_LATENT).map_err(|e| e.to_string())?;
+        let mut want_mla2_c1_y = vec![0u8; MLA2_C1_COLS * MLA2_C1_HEADS * mla2_c1_y_row];
+        for r in 0..(MLA2_C1_COLS * MLA2_C1_HEADS) {
+            quantize_q8_1_row(
+                &want_mla2_c1_out[r * MLA2_C1_LATENT..(r + 1) * MLA2_C1_LATENT],
+                &mut want_mla2_c1_y[r * mla2_c1_y_row..(r + 1) * mla2_c1_y_row],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let want_mla2_c1_y_sentinel = vec![0xa5u8; want_mla2_c1_y.len()];
+
+        // Case 2: `latent = 64` (2 active warps, 14 early-exit warps in `combine_q8_1`),
+        // col 0 has 11 tokens with causal & OOB skips, col 1 has all tokens causally masked.
+        const MLA2_C2_SLOTS: usize = 2;
+        const MLA2_C2_MAX_TOK: usize = 24;
+        const MLA2_C2_HEADS: usize = 4;
+        const MLA2_C2_LATENT: usize = 64;
+        const MLA2_C2_COLS: usize = 2;
+        const MLA2_C2_SEL_STRIDE: usize = 16;
+        let mla2_c2_kq_scale = fwe_core::ieee_lane32::ieee_rsqrt_f32(64.0);
+        let mla2_c2_slot_ids = [1u32, 0u32];
+        let mla2_c2_query_pos = [10u32, 5u32];
+        let mla2_c2_sel_cnt = [11u32, 10u32];
+        let mut mla2_c2_sel_toks = vec![0u32; MLA2_C2_COLS * MLA2_C2_SEL_STRIDE];
+        let c2_col0: [u32; 11] = [0, 1, 2, 4, 6, 7, 8, 9, 10, 11, 22];
+        let c2_col1: [u32; 10] = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        mla2_c2_sel_toks[..11].copy_from_slice(&c2_col0);
+        mla2_c2_sel_toks[MLA2_C2_SEL_STRIDE..MLA2_C2_SEL_STRIDE + 10].copy_from_slice(&c2_col1);
+        let mla2_c2_q: Vec<f32> = (0..MLA2_C2_COLS * MLA2_C2_HEADS * MLA2_C2_LATENT)
+            .map(|_| next_f32(0.8))
+            .collect();
+        let mla2_c2_cache: Vec<u16> = (0..MLA2_C2_SLOTS * MLA2_C2_MAX_TOK * MLA2_C2_LATENT)
+            .map(|_| f32_to_f16(next_f32(0.75)))
+            .collect();
+        let mla2_c2_slots = [
+            DsaColumnSlot::new(mla2_c2_slot_ids[0] as usize, mla2_c2_query_pos[0] as usize),
+            DsaColumnSlot::new(mla2_c2_slot_ids[1] as usize, mla2_c2_query_pos[1] as usize),
+        ];
+        let mut want_mla2_c2_out = vec![0.0_f32; MLA2_C2_COLS * MLA2_C2_HEADS * MLA2_C2_LATENT];
+        ieee_mla_attend(
+            &mla2_c2_q,
+            &mla2_c2_cache,
+            &mla2_c2_slots,
+            &mla2_c2_sel_toks,
+            &mla2_c2_sel_cnt,
+            MLA2_C2_HEADS,
+            MLA2_C2_LATENT,
+            MLA2_C2_MAX_TOK,
+            MLA2_C2_SEL_STRIDE,
+            mla2_c2_kq_scale,
+            &mut want_mla2_c2_out,
+        )
+        .map_err(|e| e.to_string())?;
+        let mla2_c2_y_row = q8_1_row_bytes(MLA2_C2_LATENT).map_err(|e| e.to_string())?;
+        let mut want_mla2_c2_y = vec![0u8; MLA2_C2_COLS * MLA2_C2_HEADS * mla2_c2_y_row];
+        for r in 0..(MLA2_C2_COLS * MLA2_C2_HEADS) {
+            quantize_q8_1_row(
+                &want_mla2_c2_out[r * MLA2_C2_LATENT..(r + 1) * MLA2_C2_LATENT],
+                &mut want_mla2_c2_y[r * mla2_c2_y_row..(r + 1) * mla2_c2_y_row],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let want_mla2_c2_y_sentinel = vec![0xa5u8; want_mla2_c2_y.len()];
+
         // ---- Fixture C: glm_mmvq multi-gemv + glm_moe_tile gate_up/head/bucketed across all 9 formats ----
         const IN_DIM: usize = 256;
         const OUT_DIM: usize = 19;
+        const FUSED_GU_OUT_DIM: usize = 32;
         const MULTI_OUTS: [usize; 6] = [5, 9, 4, 11, 7, 6];
         const MULTI_K: usize = 4;
         const HEAD_N_HEADS: usize = 3;
@@ -6414,6 +6715,24 @@ int main(int argc, char** argv) {
         push_f32(&mut payload, &idx_k_bias);
         push_f32(&mut payload, &topk_scores);
         push_f32(&mut payload, &topk_scores_nan);
+        push_u32(&mut payload, &mla2_c1_slot_ids);
+        push_u32(&mut payload, &mla2_c1_query_pos);
+        push_u32(&mut payload, &mla2_c1_sel_cnt);
+        push_u32(&mut payload, &mla2_c1_sel_toks);
+        push_f32(&mut payload, &[mla2_c1_kq_scale]);
+        push_f32(&mut payload, &mla2_c1_q);
+        for &v in &mla2_c1_cache {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        push_u32(&mut payload, &mla2_c2_slot_ids);
+        push_u32(&mut payload, &mla2_c2_query_pos);
+        push_u32(&mut payload, &mla2_c2_sel_cnt);
+        push_u32(&mut payload, &mla2_c2_sel_toks);
+        push_f32(&mut payload, &[mla2_c2_kq_scale]);
+        push_f32(&mut payload, &mla2_c2_q);
+        for &v in &mla2_c2_cache {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
         for &g in &IQ2XS_GRID {
             payload.extend_from_slice(&g.to_le_bytes());
         }
@@ -6423,6 +6742,10 @@ int main(int argc, char** argv) {
         payload.extend_from_slice(&y_all);
         push_u32(&mut payload, &gu_slots);
         push_u32(&mut payload, &bucket_slots);
+        push_f32(&mut payload, &hcc_y);
+        push_f32(&mut payload, &hcc_res);
+        push_f32(&mut payload, &hcc_post);
+        push_f32(&mut payload, &hcc_comb);
 
         let mut want_bytes: Vec<(String, Vec<u8>)> = Vec::new();
         let f32_to_bytes =
@@ -6439,6 +6762,11 @@ int main(int argc, char** argv) {
         want_bytes.push(("hc_pre_norm_q8_1_norm".into(), f32_to_bytes(&want_hc_norm)));
         want_bytes.push(("hc_pre_norm_q8_1_y".into(), want_hc_y));
         want_bytes.push(("swiglu_clamp_q8_1_y".into(), want_sw_y));
+        want_bytes.push((
+            "hc_combine_rms_norm_q8_1_streams".into(),
+            f32_to_bytes(&want_hcc_streams),
+        ));
+        want_bytes.push(("hc_combine_rms_norm_q8_1_y".into(), want_hcc_y));
         want_bytes.push(("dsa_norms_q_resid".into(), f32_to_bytes(&want_q_resid)));
         want_bytes.push(("dsa_norms_q_resid_y".into(), want_q_resid_y));
         want_bytes.push(("dsa_norms_lat_cur".into(), f32_to_bytes(&want_lat_cur)));
@@ -6450,6 +6778,37 @@ int main(int argc, char** argv) {
             "topk_accum_zero_budget".into(),
             u32_to_bytes(&[0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0, 0, 0]),
         ));
+        want_bytes.push(("mla2_c1_out_q1".into(), f32_to_bytes(&want_mla2_c1_out)));
+        want_bytes.push(("mla2_c1_y_q1".into(), want_mla2_c1_y.clone()));
+        want_bytes.push(("mla2_c1_out_q0".into(), f32_to_bytes(&want_mla2_c1_out)));
+        want_bytes.push((
+            "mla2_c1_y_q0_sentinel".into(),
+            want_mla2_c1_y_sentinel.clone(),
+        ));
+        want_bytes.push(("mla2_c2_out_q1".into(), f32_to_bytes(&want_mla2_c2_out)));
+        want_bytes.push(("mla2_c2_y_q1".into(), want_mla2_c2_y.clone()));
+        want_bytes.push(("mla2_c2_out_q0".into(), f32_to_bytes(&want_mla2_c2_out)));
+        want_bytes.push((
+            "mla2_c2_y_q0_sentinel".into(),
+            want_mla2_c2_y_sentinel.clone(),
+        ));
+        // `n_sel = [19, 13]` under `max_sel_active = 16`: only column 0 overflows.
+        want_bytes.push(("mla2_status_in_bounds".into(), u32_to_bytes(&[0, 0])));
+        want_bytes.push((
+            "mla2_status_overflow".into(),
+            u32_to_bytes(&[0xffff_fffe, 0]),
+        ));
+        want_bytes.push(("mla_cta_c1_out_q1".into(), f32_to_bytes(&want_mla2_c1_out)));
+        want_bytes.push(("mla_cta_c1_y_q1".into(), want_mla2_c1_y.clone()));
+        want_bytes.push(("mla_cta_c1_out_q0".into(), f32_to_bytes(&want_mla2_c1_out)));
+        want_bytes.push((
+            "mla_cta_c1_y_q0_sentinel".into(),
+            want_mla2_c1_y_sentinel.clone(),
+        ));
+        want_bytes.push(("mla_cta_c2_out_q1".into(), f32_to_bytes(&want_mla2_c2_out)));
+        want_bytes.push(("mla_cta_c2_y_q1".into(), want_mla2_c2_y.clone()));
+        want_bytes.push(("mla_cta_c2_out_q0".into(), f32_to_bytes(&want_mla2_c2_out)));
+        want_bytes.push(("mla_cta_c2_y_q0_sentinel".into(), want_mla2_c2_y_sentinel));
 
         for (fi, &weight) in formats.iter().enumerate() {
             let qtype = weight.quant_type();
@@ -6493,6 +6852,7 @@ int main(int argc, char** argv) {
             payload.extend_from_slice(&bank_up);
 
             // Multi-GEMV 6 matrices (slice rows from bank slots 0..4 + bank_up slot 0).
+            let mut k1_refs: Vec<Vec<f32>> = Vec::with_capacity(MULTI_OUTS.len());
             for (m, &d) in MULTI_OUTS.iter().enumerate() {
                 let src_bank = if m < MOE_SLOTS { &bank } else { &bank_up };
                 let s = m % MOE_SLOTS;
@@ -6510,7 +6870,21 @@ int main(int argc, char** argv) {
                     }
                 }
                 want_bytes.push((format!("multi_gemv_{qtype:?}_m{m}"), f32_to_bytes(&ref_m)));
+                k1_refs.push(ref_m[..d].to_vec());
             }
+            // K=1 multi-row kernels on column 0: the multi-matrix form (warps straddling the odd
+            // `ends` 5 and 29) and the single-matrix form on 4 rows (no tail) and 11 rows (tail).
+            for (m, r) in k1_refs.iter().enumerate() {
+                want_bytes.push((format!("multi_gemv_k1_{qtype:?}_m{m}"), f32_to_bytes(r)));
+            }
+            want_bytes.push((
+                format!("gemv_k1_{qtype:?}_4rows"),
+                f32_to_bytes(&k1_refs[2]),
+            ));
+            want_bytes.push((
+                format!("gemv_k1_{qtype:?}_11rows"),
+                f32_to_bytes(&k1_refs[3]),
+            ));
 
             // Gate+Up MoE GEMV
             let layout =
@@ -6609,17 +6983,94 @@ int main(int argc, char** argv) {
                     f32_to_bytes(&ref_mt),
                 ));
             }
+
+            // 16-warp `fwe_glm_moe_gate_up_swiglu_q8_1_*` (`FUSED_GU_OUT_DIM = 32`, `block = (32, 16, 1)`).
+            let fused_mat_bytes = FUSED_GU_OUT_DIM * row_bytes;
+            let fused_stride = fused_mat_bytes.next_multiple_of(256);
+            let mut fbank = vec![0u8; MOE_SLOTS * fused_stride];
+            let mut fbank_up = vec![0u8; MOE_SLOTS * fused_stride];
+            for s in 0..MOE_SLOTS {
+                for (dst_bank, salt) in [(&mut fbank, 11usize), (&mut fbank_up, 29usize)] {
+                    let mat = &mut dst_bank[s * fused_stride..s * fused_stride + fused_mat_bytes];
+                    for r in 0..FUSED_GU_OUT_DIM {
+                        let row = &mut mat[r * row_bytes..(r + 1) * row_bytes];
+                        for (idx, b) in row.iter_mut().enumerate() {
+                            *b = ((fi * 53 + s * 41 + r * 17 + idx * 31 + salt) & 0xff) as u8;
+                        }
+                        let sc: u16 = match (s + r + salt) % 3 {
+                            0 => 0x2c00,
+                            1 => 0xac00,
+                            _ => 0x0001,
+                        };
+                        for sb in row.chunks_exact_mut(qtype.block_bytes()) {
+                            write_block_scale_headers(qtype, sb, sc, 0x2800);
+                        }
+                    }
+                }
+            }
+            payload.extend_from_slice(&(fused_stride as u64).to_le_bytes());
+            payload.extend_from_slice(&(fbank.len() as u64).to_le_bytes());
+            payload.extend_from_slice(&fbank);
+            payload.extend_from_slice(&fbank_up);
+            let flayout = MoeWeightLayout::bank_slots(
+                weight,
+                IN_DIM,
+                FUSED_GU_OUT_DIM,
+                fused_stride,
+                0,
+                MOE_SLOTS,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut ref_fg = vec![0.0_f32; MOE_PAIRS * FUSED_GU_OUT_DIM];
+            let mut ref_fu = vec![0.0_f32; MOE_PAIRS * FUSED_GU_OUT_DIM];
+            moe_gemv_q8_1_ieee_lane32(
+                flayout,
+                &fbank,
+                &gu_slots,
+                &y_all[..MOE_N_COLS * y_row_bytes],
+                MOE_N_COLS,
+                MOE_TOP_K,
+                MoeActivationMode::SharedPerColumn,
+                &mut ref_fg,
+            )
+            .map_err(|e| e.to_string())?;
+            moe_gemv_q8_1_ieee_lane32(
+                flayout,
+                &fbank_up,
+                &gu_slots,
+                &y_all[..MOE_N_COLS * y_row_bytes],
+                MOE_N_COLS,
+                MOE_TOP_K,
+                MoeActivationMode::SharedPerColumn,
+                &mut ref_fu,
+            )
+            .map_err(|e| e.to_string())?;
+            let f_y_row = q8_1_row_bytes(FUSED_GU_OUT_DIM).map_err(|e| e.to_string())?;
+            let mut ref_fsw = vec![0u8; MOE_PAIRS * f_y_row];
+            let mut sw_tmp = vec![0.0_f32; FUSED_GU_OUT_DIM];
+            for p in 0..MOE_PAIRS {
+                ieee_swiglu_clamp(
+                    &ref_fg[p * FUSED_GU_OUT_DIM..(p + 1) * FUSED_GU_OUT_DIM],
+                    &ref_fu[p * FUSED_GU_OUT_DIM..(p + 1) * FUSED_GU_OUT_DIM],
+                    SWIGLU_LIMIT,
+                    &mut sw_tmp,
+                )
+                .map_err(|e| e.to_string())?;
+                quantize_q8_1_row(&sw_tmp, &mut ref_fsw[p * f_y_row..(p + 1) * f_y_row])
+                    .map_err(|e| e.to_string())?;
+            }
+            want_bytes.push((format!("moe_gate_up_swiglu_q8_1_{qtype:?}"), ref_fsw));
         }
 
-        let cta256_stub = r#"
+        let cta512_stub = r#"
 #include <atomic>
-#include <barrier>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <math.h>
-#include <thread>
+#include <ucontext.h>
 #include <vector>
 
 #define __global__
@@ -6635,28 +7086,41 @@ int main(int argc, char** argv) {
 #define __restrict__
 
 struct dim3 { unsigned int x, y, z; };
+static constexpr unsigned int MAX_FIBERS = 512u;
 static dim3 blockIdx = {0, 0, 0};
-static dim3 blockDim = {32, 8, 1};
-static thread_local dim3 threadIdx = {0, 0, 0};
+static dim3 blockDim = {32, 16, 1};
+static dim3 g_threadIdx[MAX_FIBERS];
+static unsigned int g_cur_tid = 0u;
+#define threadIdx (g_threadIdx[g_cur_tid])
 struct alignas(16) float4 { float x, y, z, w; };
 float sm_collapsed[65536];
 
-static std::atomic<int> g_active_threads{256};
-static std::barrier<> g_bar_256(256);
-static std::barrier<> g_bar_128(128);
-static std::barrier<> g_bar_32(32);
-static std::barrier<> g_warp_sync[8] = {
-    std::barrier<>(32), std::barrier<>(32), std::barrier<>(32), std::barrier<>(32),
-    std::barrier<>(32), std::barrier<>(32), std::barrier<>(32), std::barrier<>(32)
+enum FiberWait : unsigned char {
+    WAIT_NONE = 0,
+    WAIT_WARP = 1,
+    WAIT_CTA = 2,
+    WAIT_DONE = 3,
 };
-static uint32_t g_shfl_bits[8][32];
-static uint32_t g_ballot_bits[8][32];
+
+static ucontext_t g_sched_ctx;
+static ucontext_t g_ctx[MAX_FIBERS];
+alignas(16) static unsigned char g_stacks[MAX_FIBERS][65536];
+static FiberWait g_wait[MAX_FIBERS];
+static unsigned int g_shfl_phase[MAX_FIBERS];
+static unsigned int g_ballot_phase[MAX_FIBERS];
+static uint32_t g_shfl_bits[16][2][32];
+static uint32_t g_ballot_bits[16][2][32];
+
+static inline void warp_barrier_wait() {
+    const unsigned int cur = g_cur_tid;
+    g_wait[cur] = WAIT_WARP;
+    swapcontext(&g_ctx[cur], &g_sched_ctx);
+}
 
 inline void __syncthreads() {
-    const int n = g_active_threads.load(std::memory_order_relaxed);
-    if (n == 256) g_bar_256.arrive_and_wait();
-    else if (n == 128) g_bar_128.arrive_and_wait();
-    else g_bar_32.arrive_and_wait();
+    const unsigned int cur = g_cur_tid;
+    g_wait[cur] = WAIT_CTA;
+    swapcontext(&g_ctx[cur], &g_sched_ctx);
 }
 
 inline unsigned int atomicAdd(unsigned int* addr, unsigned int val) {
@@ -6667,14 +7131,15 @@ template <typename MaskT, typename T>
 inline T __shfl_sync(MaskT, T val, int src_lane, int width = 32) {
     uint32_t raw = 0;
     std::memcpy(&raw, &val, sizeof(T));
-    const unsigned int lin = threadIdx.y * blockDim.x + threadIdx.x;
+    const unsigned int lin = g_cur_tid;
     const unsigned int w = lin >> 5u;
     const unsigned int lane = lin & 31u;
-    g_shfl_bits[w][lane] = raw;
-    g_warp_sync[w].arrive_and_wait();
+    const unsigned int p = g_shfl_phase[lin];
+    g_shfl_phase[lin] = p ^ 1u;
+    g_shfl_bits[w][p][lane] = raw;
+    warp_barrier_wait();
     const unsigned int base = lane & ~(unsigned int)(width - 1);
-    const uint32_t out_raw = g_shfl_bits[w][base | ((unsigned int)src_lane & (unsigned int)(width - 1))];
-    g_warp_sync[w].arrive_and_wait();
+    const uint32_t out_raw = g_shfl_bits[w][p][base | ((unsigned int)src_lane & (unsigned int)(width - 1))];
     T out{};
     std::memcpy(&out, &out_raw, sizeof(T));
     return out;
@@ -6684,15 +7149,16 @@ template <typename MaskT, typename T>
 inline T __shfl_down_sync(MaskT, T val, unsigned int delta, int width = 32) {
     uint32_t raw = 0;
     std::memcpy(&raw, &val, sizeof(T));
-    const unsigned int lin = threadIdx.y * blockDim.x + threadIdx.x;
+    const unsigned int lin = g_cur_tid;
     const unsigned int w = lin >> 5u;
     const unsigned int lane = lin & 31u;
-    g_shfl_bits[w][lane] = raw;
-    g_warp_sync[w].arrive_and_wait();
+    const unsigned int p = g_shfl_phase[lin];
+    g_shfl_phase[lin] = p ^ 1u;
+    g_shfl_bits[w][p][lane] = raw;
+    warp_barrier_wait();
     const unsigned int sub = lane & (unsigned int)(width - 1);
     const unsigned int src = (sub + delta < (unsigned int)width) ? (lane + delta) : lane;
-    const uint32_t out_raw = g_shfl_bits[w][src];
-    g_warp_sync[w].arrive_and_wait();
+    const uint32_t out_raw = g_shfl_bits[w][p][src];
     T out{};
     std::memcpy(&out, &out_raw, sizeof(T));
     return out;
@@ -6702,52 +7168,128 @@ template <typename MaskT, typename T>
 inline T __shfl_xor_sync(MaskT, T val, int lane_mask, int width = 32) {
     uint32_t raw = 0;
     std::memcpy(&raw, &val, sizeof(T));
-    const unsigned int lin = threadIdx.y * blockDim.x + threadIdx.x;
+    const unsigned int lin = g_cur_tid;
     const unsigned int w = lin >> 5u;
     const unsigned int lane = lin & 31u;
-    g_shfl_bits[w][lane] = raw;
-    g_warp_sync[w].arrive_and_wait();
+    const unsigned int p = g_shfl_phase[lin];
+    g_shfl_phase[lin] = p ^ 1u;
+    g_shfl_bits[w][p][lane] = raw;
+    warp_barrier_wait();
     const unsigned int partner = lane ^ ((unsigned int)lane_mask & (unsigned int)(width - 1));
-    const uint32_t out_raw = g_shfl_bits[w][partner];
-    g_warp_sync[w].arrive_and_wait();
+    const uint32_t out_raw = g_shfl_bits[w][p][partner];
     T out{};
     std::memcpy(&out, &out_raw, sizeof(T));
     return out;
 }
 
 template <typename MaskT>
-inline unsigned long long __ballot_sync(MaskT, int pred) {
-    const unsigned int lin = threadIdx.y * blockDim.x + threadIdx.x;
+inline unsigned long long __ballot_sync(MaskT mask, int pred) {
+    const unsigned int lin = g_cur_tid;
     const unsigned int w = lin >> 5u;
     const unsigned int lane = lin & 31u;
-    g_ballot_bits[w][lane] = pred ? 1u : 0u;
-    g_warp_sync[w].arrive_and_wait();
-    unsigned long long mask = 0ull;
+    const unsigned int p = g_ballot_phase[lin];
+    g_ballot_phase[lin] = p ^ 1u;
+    g_ballot_bits[w][p][lane] = pred ? 1u : 0u;
+    warp_barrier_wait();
+    unsigned long long out = 0ull;
     for (unsigned int i = 0u; i < 32u; ++i) {
-        if (g_ballot_bits[w][i] != 0u) mask |= (1ull << i);
+        if (g_ballot_bits[w][p][i] != 0u) out |= (1ull << i);
     }
-    g_warp_sync[w].arrive_and_wait();
-    return mask;
+    return out & (unsigned long long)mask;
 }
 "#;
 
         let driver_main = r#"
-static std::barrier<> g_start(257);
-static std::barrier<> g_done(257);
 static std::function<void()> g_fn;
-static std::atomic<bool> g_stop{false};
+
+static void fiber_entry() {
+    const u32 tid = g_cur_tid;
+    if (blockDim.x == 32u) {
+        g_threadIdx[tid] = {tid % 32u, tid / 32u, 0u};
+    } else {
+        g_threadIdx[tid] = {tid, 0u, 0u};
+    }
+    g_fn();
+    g_wait[tid] = WAIT_DONE;
+    swapcontext(&g_ctx[tid], &g_sched_ctx);
+}
+
+static inline void resume_range(u32 t0, u32 t1, bool descending) {
+    if (descending) {
+        for (u32 t = t1; t > t0; --t) {
+            g_cur_tid = t - 1u;
+            swapcontext(&g_sched_ctx, &g_ctx[t - 1u]);
+        }
+    } else {
+        for (u32 t = t0; t < t1; ++t) {
+            g_cur_tid = t;
+            swapcontext(&g_sched_ctx, &g_ctx[t]);
+        }
+    }
+}
 
 template <typename Fn>
 static void launch(u32 gx, u32 gy, u32 gz, u32 bdx, u32 bdy, Fn&& fn) {
     blockDim = {bdx, bdy, 1u};
-    g_active_threads.store((int)(bdx * bdy), std::memory_order_relaxed);
+    const u32 n = bdx * bdy;
+    if (n == 0u || n > MAX_FIBERS) std::abort();
+    g_fn = fn;
+    u32 sched_epoch = 0u;
     for (u32 bz = 0; bz < gz; ++bz) {
         for (u32 by = 0; by < gy; ++by) {
             for (u32 bx = 0; bx < gx; ++bx) {
                 blockIdx = {bx, by, bz};
-                g_fn = fn;
-                g_start.arrive_and_wait();
-                g_done.arrive_and_wait();
+                std::memset(sm_collapsed, 0xff, sizeof(sm_collapsed));
+                for (u32 t = 0; t < n; ++t) {
+                    g_wait[t] = WAIT_NONE;
+                    g_shfl_phase[t] = 0u;
+                    g_ballot_phase[t] = 0u;
+                    getcontext(&g_ctx[t]);
+                    g_ctx[t].uc_stack.ss_sp = g_stacks[t];
+                    g_ctx[t].uc_stack.ss_size = sizeof(g_stacks[t]);
+                    g_ctx[t].uc_link = &g_sched_ctx;
+                    makecontext(&g_ctx[t], fiber_entry, 0);
+                }
+                // Alternate descending and ascending resumption across CTAs and barriers so a
+                // missing barrier between low-to-high or high-to-low lane writes cannot hide.
+                resume_range(0u, n, ((++sched_epoch) & 1u) != 0u);
+                for (;;) {
+                    bool progressed = false;
+                    const u32 n_warps = (n + 31u) / 32u;
+                    for (u32 w = 0; w < n_warps; ++w) {
+                        const u32 t0 = w * 32u;
+                        const u32 t1 = (t0 + 32u < n) ? (t0 + 32u) : n;
+                        bool warp_ready = true;
+                        for (u32 t = t0; t < t1; ++t) {
+                            if (g_wait[t] != WAIT_WARP) { warp_ready = false; break; }
+                        }
+                        if (warp_ready) {
+                            progressed = true;
+                            for (u32 t = t0; t < t1; ++t) g_wait[t] = WAIT_NONE;
+                            resume_range(t0, t1, ((++sched_epoch) & 1u) != 0u);
+                        }
+                    }
+                    if (progressed) continue;
+
+                    bool all_cta = true;
+                    for (u32 t = 0; t < n; ++t) {
+                        if (g_wait[t] != WAIT_CTA) { all_cta = false; break; }
+                    }
+                    if (all_cta) {
+                        for (u32 t = 0; t < n; ++t) g_wait[t] = WAIT_NONE;
+                        resume_range(0u, n, ((++sched_epoch) & 1u) != 0u);
+                        continue;
+                    }
+
+                    bool all_done = true;
+                    for (u32 t = 0; t < n; ++t) {
+                        if (g_wait[t] != WAIT_DONE) { all_done = false; break; }
+                    }
+                    if (all_done) break;
+
+                    std::fprintf(stderr, "fiber scheduler deadlock (n=%u)\n", n);
+                    std::abort();
+                }
             }
         }
     }
@@ -6775,31 +7317,16 @@ int main(int argc, char** argv) {
     FILE* fout = std::fopen(argv[2], "wb");
     if (!fin || !fout) return 3;
 
-    std::thread pool[256];
-    for (u32 tid = 0; tid < 256u; ++tid) {
-        pool[tid] = std::thread([tid]() {
-            for (;;) {
-                g_start.arrive_and_wait();
-                if (g_stop.load(std::memory_order_relaxed)) break;
-                const u32 n = (u32)g_active_threads.load(std::memory_order_relaxed);
-                if (tid < n) {
-                    if (blockDim.x == 32u) {
-                        threadIdx = {tid % 32u, tid / 32u, 0u};
-                    } else {
-                        threadIdx = {tid, 0u, 0u};
-                    }
-                    g_fn();
-                }
-                g_done.arrive_and_wait();
-            }
-        });
-    }
-
-    const u32 SM_COLS = 3u, SM_N = 2112u, SM_HID = 64u;
+    const u32 SM_COLS = 3u, SM_N = 4160u, SM_HID = 64u;
+    const u32 HCC_COLS = 2u, HCC_HID = 2080u;
     const float RMS_EPS = 1e-5f, HC_EPS = 1e-6f, SWIGLU_LIMIT = 10.0f;
     const u32 DSA_COLS = 3u, Q_RANK = 128u, LATENT = 64u, IDX_D = 64u, SLOT_MAX_TOK = 32u;
     const u32 TOPK_STRIDE = 8u, TOPK_SEL_STRIDE = 12u, TOPK_BUDGET = 2u;
-    const u32 IN_DIM = 256u, OUT_DIM = 19u;
+    const u32 MLA2_C1_SLOTS = 3u, MLA2_C1_MAX_TOK = 32u, MLA2_C1_HEADS = 10u, MLA2_C1_LATENT = 512u;
+    const u32 MLA2_C1_COLS = 2u, MLA2_C1_SEL_STRIDE = 24u, MLA2_C1_SEL_ACTIVE = 21u;
+    const u32 MLA2_C2_SLOTS = 2u, MLA2_C2_MAX_TOK = 24u, MLA2_C2_HEADS = 4u, MLA2_C2_LATENT = 64u;
+    const u32 MLA2_C2_COLS = 2u, MLA2_C2_SEL_STRIDE = 16u, MLA2_C2_SEL_ACTIVE = 12u;
+    const u32 IN_DIM = 256u, OUT_DIM = 19u, FUSED_GU_OUT_DIM = 32u;
     const u32 MULTI_OUTS[6] = {5u, 9u, 4u, 11u, 7u, 6u};
     const u32 MULTI_ENDS[6] = {5u, 14u, 18u, 29u, 36u, 42u};
     const u32 MULTI_K = 4u;
@@ -6814,6 +7341,16 @@ int main(int argc, char** argv) {
     std::vector<float> qa_raw(DSA_COLS * Q_RANK), qa_norm(Q_RANK), kv_raw(DSA_COLS * LATENT), kv_norm(LATENT);
     std::vector<float> idx_k_raw(DSA_COLS * IDX_D), idx_k_norm(IDX_D), idx_k_bias(IDX_D);
     std::vector<float> topk_scores(DSA_COLS * TOPK_STRIDE), topk_scores_nan(DSA_COLS * TOPK_STRIDE);
+    std::vector<u32> mla2_c1_slot_ids(MLA2_C1_COLS), mla2_c1_query_pos(MLA2_C1_COLS), mla2_c1_sel_cnt(MLA2_C1_COLS);
+    std::vector<u32> mla2_c1_sel_toks(MLA2_C1_COLS * MLA2_C1_SEL_STRIDE);
+    float mla2_c1_kq_scale = 0.0f;
+    std::vector<float> mla2_c1_q(MLA2_C1_COLS * MLA2_C1_HEADS * MLA2_C1_LATENT);
+    std::vector<u16> mla2_c1_cache(MLA2_C1_SLOTS * MLA2_C1_MAX_TOK * MLA2_C1_LATENT);
+    std::vector<u32> mla2_c2_slot_ids(MLA2_C2_COLS), mla2_c2_query_pos(MLA2_C2_COLS), mla2_c2_sel_cnt(MLA2_C2_COLS);
+    std::vector<u32> mla2_c2_sel_toks(MLA2_C2_COLS * MLA2_C2_SEL_STRIDE);
+    float mla2_c2_kq_scale = 0.0f;
+    std::vector<float> mla2_c2_q(MLA2_C2_COLS * MLA2_C2_HEADS * MLA2_C2_LATENT);
+    std::vector<u16> mla2_c2_cache(MLA2_C2_SLOTS * MLA2_C2_MAX_TOK * MLA2_C2_LATENT);
     std::vector<u64> iq2_grid(512);
     std::vector<u32> iq3_grid(256);
     std::vector<u8> y_all(BUCKET_PAIRS * y_row_bytes);
@@ -6838,11 +7375,31 @@ int main(int argc, char** argv) {
     if (!read_exact(fin, idx_k_bias.data(), idx_k_bias.size() * 4)) return 26;
     if (!read_exact(fin, topk_scores.data(), topk_scores.size() * 4)) return 27;
     if (!read_exact(fin, topk_scores_nan.data(), topk_scores_nan.size() * 4)) return 28;
+    if (!read_exact(fin, mla2_c1_slot_ids.data(), mla2_c1_slot_ids.size() * 4)) return 34;
+    if (!read_exact(fin, mla2_c1_query_pos.data(), mla2_c1_query_pos.size() * 4)) return 35;
+    if (!read_exact(fin, mla2_c1_sel_cnt.data(), mla2_c1_sel_cnt.size() * 4)) return 36;
+    if (!read_exact(fin, mla2_c1_sel_toks.data(), mla2_c1_sel_toks.size() * 4)) return 37;
+    if (!read_exact(fin, &mla2_c1_kq_scale, 4)) return 38;
+    if (!read_exact(fin, mla2_c1_q.data(), mla2_c1_q.size() * 4)) return 39;
+    if (!read_exact(fin, mla2_c1_cache.data(), mla2_c1_cache.size() * 2)) return 40;
+    if (!read_exact(fin, mla2_c2_slot_ids.data(), mla2_c2_slot_ids.size() * 4)) return 41;
+    if (!read_exact(fin, mla2_c2_query_pos.data(), mla2_c2_query_pos.size() * 4)) return 42;
+    if (!read_exact(fin, mla2_c2_sel_cnt.data(), mla2_c2_sel_cnt.size() * 4)) return 43;
+    if (!read_exact(fin, mla2_c2_sel_toks.data(), mla2_c2_sel_toks.size() * 4)) return 44;
+    if (!read_exact(fin, &mla2_c2_kq_scale, 4)) return 45;
+    if (!read_exact(fin, mla2_c2_q.data(), mla2_c2_q.size() * 4)) return 46;
+    if (!read_exact(fin, mla2_c2_cache.data(), mla2_c2_cache.size() * 2)) return 47;
     if (!read_exact(fin, iq2_grid.data(), iq2_grid.size() * 8)) return 29;
     if (!read_exact(fin, iq3_grid.data(), iq3_grid.size() * 4)) return 30;
     if (!read_exact(fin, y_all.data(), y_all.size())) return 31;
     if (!read_exact(fin, gu_slots.data(), gu_slots.size() * 4)) return 32;
     if (!read_exact(fin, bucket_slots.data(), bucket_slots.size() * 4)) return 33;
+    std::vector<float> hcc_y(HCC_COLS * HCC_HID), hcc_res(HCC_COLS * 4u * HCC_HID);
+    std::vector<float> hcc_post(HCC_COLS * 4u), hcc_comb(HCC_COLS * 16u);
+    if (!read_exact(fin, hcc_y.data(), hcc_y.size() * 4)) return 48;
+    if (!read_exact(fin, hcc_res.data(), hcc_res.size() * 4)) return 49;
+    if (!read_exact(fin, hcc_post.data(), hcc_post.size() * 4)) return 50;
+    if (!read_exact(fin, hcc_comb.data(), hcc_comb.size() * 4)) return 51;
 
     // A. glm_small fused Q8_1 kernels
     std::vector<float> rms_w_out(SM_COLS * SM_N, 0.0f);
@@ -6876,6 +7433,18 @@ int main(int argc, char** argv) {
     write_f32_bits(fout, hc_norm);
     write_u8(fout, hc_y);
     write_u8(fout, sw_y);
+    {
+        std::vector<float> hcc_out(HCC_COLS * 4u * HCC_HID, -55.0f);
+        std::vector<u8> hcc_q(HCC_COLS * (4u * HCC_HID / 32u) * 36u, 0u);
+        launch(HCC_COLS, 1u, 1u, 32u, 16u, [&]() {
+            fwe_glm_hc_combine_rms_norm_q8_1(
+                hcc_y.data(), hcc_res.data(), hcc_post.data(), hcc_comb.data(),
+                hcc_out.data(), hcc_q.data(), HCC_HID, HCC_COLS, RMS_EPS
+            );
+        });
+        write_f32_bits(fout, hcc_out);
+        write_u8(fout, hcc_q);
+    }
 
     // B. glm_mla_indexer new kernels
     std::vector<float> q_resid(DSA_COLS * Q_RANK, 0.0f), lat_cur(DSA_COLS * LATENT, 0.0f), idx_k(DSA_COLS * IDX_D, 0.0f);
@@ -6929,6 +7498,131 @@ int main(int argc, char** argv) {
     write_u32(fout, tk_status);
     write_u32(fout, tk_zero_status);
 
+    // B2. 2-stage parallel MLA attention (`fwe_glm_mla_scores_f32` -> `fwe_glm_mla_combine_q8_1`)
+    {
+        std::vector<float> c1_scores(MLA2_C1_COLS * MLA2_C1_HEADS * MLA2_C1_SEL_STRIDE, -99.0f);
+        std::vector<float> c1_out_q1(MLA2_C1_COLS * MLA2_C1_HEADS * MLA2_C1_LATENT, -77.0f);
+        std::vector<float> c1_out_q0(MLA2_C1_COLS * MLA2_C1_HEADS * MLA2_C1_LATENT, -77.0f);
+        const size_t c1_y_len = (size_t)MLA2_C1_COLS * MLA2_C1_HEADS * (MLA2_C1_LATENT / 32u) * 36u;
+        std::vector<u8> c1_y_q1(c1_y_len, 0xa5u);
+        std::vector<u8> c1_y_q0(c1_y_len, 0xa5u);
+        std::vector<u32> c1_status(MLA2_C1_COLS, 0u);
+        launch((MLA2_C1_SEL_ACTIVE + 7u) / 8u, (MLA2_C1_HEADS + 7u) / 8u, MLA2_C1_COLS, 32u, 8u, [&]() {
+            fwe_glm_mla_scores_f32(
+                mla2_c1_q.data(), mla2_c1_cache.data(), mla2_c1_slot_ids.data(),
+                mla2_c1_query_pos.data(), mla2_c1_sel_toks.data(), mla2_c1_sel_cnt.data(),
+                c1_scores.data(), c1_status.data(), MLA2_C1_HEADS, MLA2_C1_LATENT, MLA2_C1_MAX_TOK,
+                MLA2_C1_SEL_STRIDE, MLA2_C1_SEL_ACTIVE, mla2_c1_kq_scale, MLA2_C1_COLS
+            );
+        });
+        launch(MLA2_C1_HEADS, MLA2_C1_COLS, 1u, 32u, MLA2_C1_LATENT / 32u, [&]() {
+            fwe_glm_mla_combine_q8_1(
+                c1_scores.data(), mla2_c1_cache.data(), mla2_c1_slot_ids.data(),
+                mla2_c1_sel_toks.data(), mla2_c1_sel_cnt.data(), c1_out_q1.data(), c1_y_q1.data(),
+                MLA2_C1_HEADS, MLA2_C1_LATENT, MLA2_C1_MAX_TOK,
+                MLA2_C1_SEL_STRIDE, MLA2_C1_SEL_ACTIVE, MLA2_C1_COLS, 1u
+            );
+        });
+        launch(MLA2_C1_HEADS, MLA2_C1_COLS, 1u, 32u, MLA2_C1_LATENT / 32u, [&]() {
+            fwe_glm_mla_combine_q8_1(
+                c1_scores.data(), mla2_c1_cache.data(), mla2_c1_slot_ids.data(),
+                mla2_c1_sel_toks.data(), mla2_c1_sel_cnt.data(), c1_out_q0.data(), c1_y_q0.data(),
+                MLA2_C1_HEADS, MLA2_C1_LATENT, MLA2_C1_MAX_TOK,
+                MLA2_C1_SEL_STRIDE, MLA2_C1_SEL_ACTIVE, MLA2_C1_COLS, 0u
+            );
+        });
+        write_f32_bits(fout, c1_out_q1);
+        write_u8(fout, c1_y_q1);
+        write_f32_bits(fout, c1_out_q0);
+        write_u8(fout, c1_y_q0);
+
+        std::vector<float> c2_scores(MLA2_C2_COLS * MLA2_C2_HEADS * MLA2_C2_SEL_STRIDE, -99.0f);
+        std::vector<float> c2_out_q1(MLA2_C2_COLS * MLA2_C2_HEADS * MLA2_C2_LATENT, -77.0f);
+        std::vector<float> c2_out_q0(MLA2_C2_COLS * MLA2_C2_HEADS * MLA2_C2_LATENT, -77.0f);
+        const size_t c2_y_len = (size_t)MLA2_C2_COLS * MLA2_C2_HEADS * (MLA2_C2_LATENT / 32u) * 36u;
+        std::vector<u8> c2_y_q1(c2_y_len, 0xa5u);
+        std::vector<u8> c2_y_q0(c2_y_len, 0xa5u);
+        std::vector<u32> c2_status(MLA2_C2_COLS, 0u);
+        launch((MLA2_C2_SEL_ACTIVE + 7u) / 8u, (MLA2_C2_HEADS + 7u) / 8u, MLA2_C2_COLS, 32u, 8u, [&]() {
+            fwe_glm_mla_scores_f32(
+                mla2_c2_q.data(), mla2_c2_cache.data(), mla2_c2_slot_ids.data(),
+                mla2_c2_query_pos.data(), mla2_c2_sel_toks.data(), mla2_c2_sel_cnt.data(),
+                c2_scores.data(), c2_status.data(), MLA2_C2_HEADS, MLA2_C2_LATENT, MLA2_C2_MAX_TOK,
+                MLA2_C2_SEL_STRIDE, MLA2_C2_SEL_ACTIVE, mla2_c2_kq_scale, MLA2_C2_COLS
+            );
+        });
+        launch(MLA2_C2_HEADS, MLA2_C2_COLS, 1u, 32u, MLA2_C2_LATENT / 32u, [&]() {
+            fwe_glm_mla_combine_q8_1(
+                c2_scores.data(), mla2_c2_cache.data(), mla2_c2_slot_ids.data(),
+                mla2_c2_sel_toks.data(), mla2_c2_sel_cnt.data(), c2_out_q1.data(), c2_y_q1.data(),
+                MLA2_C2_HEADS, MLA2_C2_LATENT, MLA2_C2_MAX_TOK,
+                MLA2_C2_SEL_STRIDE, MLA2_C2_SEL_ACTIVE, MLA2_C2_COLS, 1u
+            );
+        });
+        launch(MLA2_C2_HEADS, MLA2_C2_COLS, 1u, 32u, MLA2_C2_LATENT / 32u, [&]() {
+            fwe_glm_mla_combine_q8_1(
+                c2_scores.data(), mla2_c2_cache.data(), mla2_c2_slot_ids.data(),
+                mla2_c2_sel_toks.data(), mla2_c2_sel_cnt.data(), c2_out_q0.data(), c2_y_q0.data(),
+                MLA2_C2_HEADS, MLA2_C2_LATENT, MLA2_C2_MAX_TOK,
+                MLA2_C2_SEL_STRIDE, MLA2_C2_SEL_ACTIVE, MLA2_C2_COLS, 0u
+            );
+        });
+        write_f32_bits(fout, c2_out_q1);
+        write_u8(fout, c2_y_q1);
+        write_f32_bits(fout, c2_out_q0);
+        write_u8(fout, c2_y_q0);
+
+        // Launch-bound check: a grid sized for 16 tokens raises the sticky status on column 0.
+        write_u32(fout, c1_status);
+        std::vector<float> ov_scores(MLA2_C1_COLS * MLA2_C1_HEADS * MLA2_C1_SEL_STRIDE, -99.0f);
+        std::vector<u32> ov_status(MLA2_C1_COLS, 0u);
+        launch(2u, (MLA2_C1_HEADS + 7u) / 8u, MLA2_C1_COLS, 32u, 8u, [&]() {
+            fwe_glm_mla_scores_f32(
+                mla2_c1_q.data(), mla2_c1_cache.data(), mla2_c1_slot_ids.data(),
+                mla2_c1_query_pos.data(), mla2_c1_sel_toks.data(), mla2_c1_sel_cnt.data(),
+                ov_scores.data(), ov_status.data(), MLA2_C1_HEADS, MLA2_C1_LATENT, MLA2_C1_MAX_TOK,
+                MLA2_C1_SEL_STRIDE, 16u, mla2_c1_kq_scale, MLA2_C1_COLS
+            );
+        });
+        write_u32(fout, ov_status);
+
+        // 8-head LDS-shared attend (wide-launch path) on both fixtures, Q8_1 on and off.
+        std::vector<float> k1_out_q1(c1_out_q1.size(), -77.0f), k1_out_q0(c1_out_q1.size(), -77.0f);
+        std::vector<u8> k1_y_q1(c1_y_len, 0xa5u), k1_y_q0(c1_y_len, 0xa5u);
+        for (u32 wq = 0u; wq < 2u; ++wq) {
+            launch((MLA2_C1_HEADS + 7u) / 8u, MLA2_C1_COLS, 1u, 32u, 8u, [&]() {
+                fwe_glm_mla_attend_cta_q8_1(
+                    mla2_c1_q.data(), mla2_c1_cache.data(), mla2_c1_slot_ids.data(),
+                    mla2_c1_query_pos.data(), mla2_c1_sel_toks.data(), mla2_c1_sel_cnt.data(),
+                    wq ? k1_out_q1.data() : k1_out_q0.data(), wq ? k1_y_q1.data() : k1_y_q0.data(),
+                    MLA2_C1_HEADS, MLA2_C1_LATENT, MLA2_C1_MAX_TOK, MLA2_C1_SEL_STRIDE,
+                    mla2_c1_kq_scale, MLA2_C1_COLS, wq
+                );
+            });
+        }
+        write_f32_bits(fout, k1_out_q1);
+        write_u8(fout, k1_y_q1);
+        write_f32_bits(fout, k1_out_q0);
+        write_u8(fout, k1_y_q0);
+        std::vector<float> k2_out_q1(c2_out_q1.size(), -77.0f), k2_out_q0(c2_out_q1.size(), -77.0f);
+        std::vector<u8> k2_y_q1(c2_y_len, 0xa5u), k2_y_q0(c2_y_len, 0xa5u);
+        for (u32 wq = 0u; wq < 2u; ++wq) {
+            launch((MLA2_C2_HEADS + 7u) / 8u, MLA2_C2_COLS, 1u, 32u, 8u, [&]() {
+                fwe_glm_mla_attend_cta_q8_1(
+                    mla2_c2_q.data(), mla2_c2_cache.data(), mla2_c2_slot_ids.data(),
+                    mla2_c2_query_pos.data(), mla2_c2_sel_toks.data(), mla2_c2_sel_cnt.data(),
+                    wq ? k2_out_q1.data() : k2_out_q0.data(), wq ? k2_y_q1.data() : k2_y_q0.data(),
+                    MLA2_C2_HEADS, MLA2_C2_LATENT, MLA2_C2_MAX_TOK, MLA2_C2_SEL_STRIDE,
+                    mla2_c2_kq_scale, MLA2_C2_COLS, wq
+                );
+            });
+        }
+        write_f32_bits(fout, k2_out_q1);
+        write_u8(fout, k2_y_q1);
+        write_f32_bits(fout, k2_out_q0);
+        write_u8(fout, k2_y_q0);
+    }
+
     // Build MoE tile buckets once
     std::vector<u32> b_pairs(BUCKET_PAIRS, 0u), t_exp(BUCKET_MAX_TILES, 0u),
                      t_start(BUCKET_MAX_TILES, 0u), t_cnt(BUCKET_MAX_TILES, 0u);
@@ -6973,6 +7667,44 @@ int main(int argc, char** argv) {
             }
         });
         for (int m = 0; m < 6; ++m) write_f32_bits(fout, mo[m]);
+
+        // 1b. fwe_glm_multi_gemv_*_k1 / fwe_glm_gemv_*_k1 on column 0 of `y_all`.
+        const u32 k1_rows = (fi >= 6u) ? 16u : 8u;
+        std::vector<float> mk[6];
+        for (int m = 0; m < 6; ++m) mk[m].assign(MULTI_OUTS[m], -77.0f);
+        launch((MULTI_ENDS[5] + k1_rows - 1u) / k1_rows, 1u, 1u, 32u, 4u, [&]() {
+            switch (fi) {
+                case 0: fwe_glm_multi_gemv_q8_0_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], y_all.data(), 6u, IN_DIM); break;
+                case 1: fwe_glm_multi_gemv_q4_k_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], y_all.data(), 6u, IN_DIM); break;
+                case 2: fwe_glm_multi_gemv_q5_k_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], y_all.data(), 6u, IN_DIM); break;
+                case 3: fwe_glm_multi_gemv_q6_k_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], y_all.data(), 6u, IN_DIM); break;
+                case 4: fwe_glm_multi_gemv_q2_k_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], y_all.data(), 6u, IN_DIM); break;
+                case 5: fwe_glm_multi_gemv_q3_k_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], y_all.data(), 6u, IN_DIM); break;
+                case 6: fwe_glm_multi_gemv_iq2_xs_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], iq2_grid.data(), y_all.data(), 6u, IN_DIM); break;
+                case 7: fwe_glm_multi_gemv_iq3_xxs_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], iq3_grid.data(), y_all.data(), 6u, IN_DIM); break;
+                case 8: fwe_glm_multi_gemv_iq4_xs_k1(mw[0], mk[0].data(), MULTI_ENDS[0], mw[1], mk[1].data(), MULTI_ENDS[1], mw[2], mk[2].data(), MULTI_ENDS[2], mw[3], mk[3].data(), MULTI_ENDS[3], mw[4], mk[4].data(), MULTI_ENDS[4], mw[5], mk[5].data(), MULTI_ENDS[5], y_all.data(), 6u, IN_DIM); break;
+                default: break;
+            }
+        });
+        for (int m = 0; m < 6; ++m) write_f32_bits(fout, mk[m]);
+        for (int m = 2; m <= 3; ++m) {
+            std::vector<float> gk(MULTI_OUTS[m], -77.0f);
+            launch((MULTI_OUTS[m] + k1_rows - 1u) / k1_rows, 1u, 1u, 32u, 4u, [&]() {
+                switch (fi) {
+                    case 0: fwe_glm_gemv_q8_0_k1(mw[m], y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    case 1: fwe_glm_gemv_q4_k_k1(mw[m], y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    case 2: fwe_glm_gemv_q5_k_k1(mw[m], y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    case 3: fwe_glm_gemv_q6_k_k1(mw[m], y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    case 4: fwe_glm_gemv_q2_k_k1(mw[m], y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    case 5: fwe_glm_gemv_q3_k_k1(mw[m], y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    case 6: fwe_glm_gemv_iq2_xs_k1(mw[m], iq2_grid.data(), y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    case 7: fwe_glm_gemv_iq3_xxs_k1(mw[m], iq3_grid.data(), y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    case 8: fwe_glm_gemv_iq4_xs_k1(mw[m], y_all.data(), gk.data(), IN_DIM, MULTI_OUTS[m]); break;
+                    default: break;
+                }
+            });
+            write_f32_bits(fout, gk);
+        }
 
         // 2. fwe_glm_moe_gemv_gate_up_*
         std::vector<float> gu_g(MOE_PAIRS * OUT_DIM, -77.0f), gu_u(MOE_PAIRS * OUT_DIM, -77.0f);
@@ -7048,11 +7780,32 @@ int main(int argc, char** argv) {
             });
             write_f32_bits(fout, mt_out);
         }
+
+        // 6. 16-warp fwe_glm_moe_gate_up_swiglu_q8_1_* (`block = (32, 16, 1)`)
+        u64 fused_stride = 0, fbank_len = 0;
+        if (!read_exact(fin, &fused_stride, 8)) return 64;
+        if (!read_exact(fin, &fbank_len, 8)) return 65;
+        std::vector<u8> fbank((size_t)fbank_len), fbank_up((size_t)fbank_len);
+        if (!read_exact(fin, fbank.data(), fbank.size())) return 66;
+        if (!read_exact(fin, fbank_up.data(), fbank_up.size())) return 67;
+        std::vector<u8> fsw_out((size_t)MOE_PAIRS * (FUSED_GU_OUT_DIM / 32u) * 36u, 0x5au);
+        launch(FUSED_GU_OUT_DIM / 32u, MOE_PAIRS, 1u, 32u, 16u, [&]() {
+            switch (fi) {
+                case 0: fwe_glm_moe_gate_up_swiglu_q8_1_q8_0(fbank.data(), fbank_up.data(), gu_slots.data(), y_all.data(), fsw_out.data(), fused_stride, fused_stride, IN_DIM, FUSED_GU_OUT_DIM, MOE_N_COLS, MOE_TOP_K, SWIGLU_LIMIT); break;
+                case 1: fwe_glm_moe_gate_up_swiglu_q8_1_q4_k(fbank.data(), fbank_up.data(), gu_slots.data(), y_all.data(), fsw_out.data(), fused_stride, fused_stride, IN_DIM, FUSED_GU_OUT_DIM, MOE_N_COLS, MOE_TOP_K, SWIGLU_LIMIT); break;
+                case 2: fwe_glm_moe_gate_up_swiglu_q8_1_q5_k(fbank.data(), fbank_up.data(), gu_slots.data(), y_all.data(), fsw_out.data(), fused_stride, fused_stride, IN_DIM, FUSED_GU_OUT_DIM, MOE_N_COLS, MOE_TOP_K, SWIGLU_LIMIT); break;
+                case 3: fwe_glm_moe_gate_up_swiglu_q8_1_q6_k(fbank.data(), fbank_up.data(), gu_slots.data(), y_all.data(), fsw_out.data(), fused_stride, fused_stride, IN_DIM, FUSED_GU_OUT_DIM, MOE_N_COLS, MOE_TOP_K, SWIGLU_LIMIT); break;
+                case 4: fwe_glm_moe_gate_up_swiglu_q8_1_q2_k(fbank.data(), fbank_up.data(), gu_slots.data(), y_all.data(), fsw_out.data(), fused_stride, fused_stride, IN_DIM, FUSED_GU_OUT_DIM, MOE_N_COLS, MOE_TOP_K, SWIGLU_LIMIT); break;
+                case 5: fwe_glm_moe_gate_up_swiglu_q8_1_q3_k(fbank.data(), fbank_up.data(), gu_slots.data(), y_all.data(), fsw_out.data(), fused_stride, fused_stride, IN_DIM, FUSED_GU_OUT_DIM, MOE_N_COLS, MOE_TOP_K, SWIGLU_LIMIT); break;
+                case 6: fwe_glm_moe_gate_up_swiglu_q8_1_iq2_xs(fbank.data(), fbank_up.data(), iq2_grid.data(), gu_slots.data(), y_all.data(), fsw_out.data(), fused_stride, fused_stride, IN_DIM, FUSED_GU_OUT_DIM, MOE_N_COLS, MOE_TOP_K, SWIGLU_LIMIT); break;
+                case 7: fwe_glm_moe_gate_up_swiglu_q8_1_iq3_xxs(fbank.data(), fbank_up.data(), iq3_grid.data(), gu_slots.data(), y_all.data(), fsw_out.data(), fused_stride, fused_stride, IN_DIM, FUSED_GU_OUT_DIM, MOE_N_COLS, MOE_TOP_K, SWIGLU_LIMIT); break;
+                case 8: fwe_glm_moe_gate_up_swiglu_q8_1_iq4_xs(fbank.data(), fbank_up.data(), gu_slots.data(), y_all.data(), fsw_out.data(), fused_stride, fused_stride, IN_DIM, FUSED_GU_OUT_DIM, MOE_N_COLS, MOE_TOP_K, SWIGLU_LIMIT); break;
+                default: break;
+            }
+        });
+        write_u8(fout, fsw_out);
     }
 
-    g_stop.store(true, std::memory_order_relaxed);
-    g_start.arrive_and_wait();
-    for (auto& th : pool) th.join();
     std::fclose(fin);
     std::fclose(fout);
     return 0;
@@ -7081,7 +7834,7 @@ int main(int argc, char** argv) {
                 bin: dir.join(&tag),
             };
             let full_source = format!(
-                "{cta256_stub}\n{vendor_extra}\n#line 1 \"{prelude_name}\"\n{prelude_src}\n#line 1 \"glm_small.cu\"\n{}\n#line 1 \"glm_mla_indexer.cu\"\n{}\n#line 1 \"glm_mmvq.cu\"\n{}\n#line 1 \"glm_moe_tile.cu\"\n{}\n{driver_main}",
+                "{cta512_stub}\n{vendor_extra}\n#line 1 \"{prelude_name}\"\n{prelude_src}\n#line 1 \"glm_small.cu\"\n{}\n#line 1 \"glm_mla_indexer.cu\"\n{}\n#line 1 \"glm_mmvq.cu\"\n{}\n#line 1 \"glm_moe_tile.cu\"\n{}\n{driver_main}",
                 GLM_SMALL_UNIT
                     .source()
                     .replace("extern __shared__", "extern"),
@@ -7099,7 +7852,6 @@ int main(int argc, char** argv) {
                     "-std=c++20",
                     "-O2",
                     "-ffp-contract=off",
-                    "-pthread",
                     "-Wall",
                     "-Wextra",
                     "-Wno-unknown-pragmas",

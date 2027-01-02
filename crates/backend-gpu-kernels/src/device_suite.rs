@@ -18,9 +18,8 @@ use fwe_core::glm5_indexer::IndexerSpec;
 use fwe_core::glm5_mla::MlaSpec;
 use fwe_core::ieee_glm5_ops::{
     ieee_gemv_f32_scaled, ieee_hc_coefficients, ieee_hc_collapse, ieee_hc_combine, ieee_hc_embed,
-    ieee_hc_mean, ieee_l2_norm, ieee_layer_norm, ieee_moe_accumulate, ieee_rms_norm_unweighted,
-    ieee_rms_norm_weighted, ieee_route_top_k, ieee_sigmoid_slice, ieee_silu_slice, ieee_softmax,
-    ieee_swiglu_clamp,
+    ieee_hc_mean, ieee_moe_accumulate, ieee_rms_norm_unweighted, ieee_rms_norm_weighted,
+    ieee_route_top_k, ieee_swiglu_clamp,
 };
 use fwe_core::ieee_int8_tile::{
     MoeActivationMode, MoeWeightLayout, mat_mul_q8_1_ieee_int8_tile, moe_gemv_q8_1_ieee_lane32,
@@ -329,10 +328,10 @@ fn next_f32(rng: &mut SplitMix64, scale: f32) -> f32 {
     (unit * 2.0_f32 - 1.0_f32) * scale
 }
 
-/// Verifies every `GLM_SMALL_UNIT` entry point (RMSNorm weighted/unweighted, L2Norm, LayerNorm
-/// affine/plain, sigmoid, SiLU, softmax, SwiGLU clamp, 4-stream Sinkhorn-20 mHC, 288-expert
-/// top-8 router with a 4-way score tie, MoE accumulation with/without shared expert, and scaled
-/// F32 GEMV) bit-for-bit against [`fwe_core::ieee_glm5_ops`].
+/// Verifies every `GLM_SMALL_UNIT` entry point (RMSNorm weighted/unweighted, SwiGLU clamp,
+/// 4-stream Sinkhorn-20 mHC, 288-expert top-8 router with a 4-way score tie, MoE accumulation
+/// with the shared expert, scaled F32 GEMV and the fused Q8_1 kernels) bit-for-bit against
+/// [`fwe_core::ieee_glm5_ops`].
 #[allow(clippy::too_many_lines)]
 pub fn verify_glm_small_device_kernels<B, C>(
     backend: &mut B,
@@ -359,24 +358,6 @@ where
     let f_rms_w = backend
         .function(module, c"fwe_glm_rms_norm_weighted_f32")
         .map_err(|e| e.to_string())?;
-    let f_l2 = backend
-        .function(module, c"fwe_glm_l2_norm_f32")
-        .map_err(|e| e.to_string())?;
-    let f_ln_plain = backend
-        .function(module, c"fwe_glm_layer_norm_f32")
-        .map_err(|e| e.to_string())?;
-    let f_ln_aff = backend
-        .function(module, c"fwe_glm_layer_norm_affine_f32")
-        .map_err(|e| e.to_string())?;
-    let f_sig = backend
-        .function(module, c"fwe_glm_sigmoid_f32")
-        .map_err(|e| e.to_string())?;
-    let f_silu = backend
-        .function(module, c"fwe_glm_silu_f32")
-        .map_err(|e| e.to_string())?;
-    let f_softmax = backend
-        .function(module, c"fwe_glm_softmax_f32")
-        .map_err(|e| e.to_string())?;
     let f_swiglu = backend
         .function(module, c"fwe_glm_swiglu_clamp_f32")
         .map_err(|e| e.to_string())?;
@@ -397,9 +378,6 @@ where
         .map_err(|e| e.to_string())?;
     let f_router = backend
         .function(module, c"fwe_glm_router_top_k_f32")
-        .map_err(|e| e.to_string())?;
-    let f_moe = backend
-        .function(module, c"fwe_glm_moe_accumulate_f32")
         .map_err(|e| e.to_string())?;
     let f_moe_shared = backend
         .function(module, c"fwe_glm_moe_accumulate_with_shared_f32")
@@ -431,7 +409,6 @@ where
 
     let cols = 4usize;
     let n_vec = 128usize;
-    let n_short = 37usize;
     let hidden = 64usize;
     let n_experts = 288usize;
     let top_k = 8usize;
@@ -452,10 +429,6 @@ where
         x_vec[2 * n_vec + i] = f32::from_bits(0x0000_0010 + (i as u32));
     }
     let w_vec: Vec<f32> = (0..n_vec).map(|_| next_f32(&mut rng, 2.0)).collect();
-    let b_vec: Vec<f32> = (0..n_vec).map(|_| next_f32(&mut rng, 1.0)).collect();
-    let x_short: Vec<f32> = (0..cols * n_short)
-        .map(|_| next_f32(&mut rng, 4.0))
-        .collect();
 
     let mut gate_vec: Vec<f32> = (0..cols * n_vec)
         .map(|_| next_f32(&mut rng, 20.0))
@@ -520,8 +493,6 @@ where
     let run_res = (|| -> Result<(), String> {
         let (_, p_x_vec) = alloc_f32(backend, host_kind, &mut pool, &x_vec)?;
         let (_, p_w_vec) = alloc_f32(backend, host_kind, &mut pool, &w_vec)?;
-        let (_, p_b_vec) = alloc_f32(backend, host_kind, &mut pool, &b_vec)?;
-        let (_, p_x_short) = alloc_f32(backend, host_kind, &mut pool, &x_short)?;
         let (_, p_gate) = alloc_f32(backend, host_kind, &mut pool, &gate_vec)?;
         let (_, p_up) = alloc_f32(backend, host_kind, &mut pool, &up_vec)?;
         let (_, p_emb) = alloc_f32(backend, host_kind, &mut pool, &emb)?;
@@ -538,13 +509,6 @@ where
 
         let (b_rms_u, p_rms_u) = alloc_zeroed(backend, host_kind, &mut pool, cols * n_vec * 4)?;
         let (b_rms_w, p_rms_w) = alloc_zeroed(backend, host_kind, &mut pool, cols * n_vec * 4)?;
-        let (b_l2, p_l2) = alloc_zeroed(backend, host_kind, &mut pool, cols * n_vec * 4)?;
-        let (b_ln_plain, p_ln_plain) =
-            alloc_zeroed(backend, host_kind, &mut pool, cols * n_short * 4)?;
-        let (b_ln_aff, p_ln_aff) = alloc_zeroed(backend, host_kind, &mut pool, cols * n_vec * 4)?;
-        let (b_sig, p_sig) = alloc_zeroed(backend, host_kind, &mut pool, cols * n_vec * 4)?;
-        let (b_silu, p_silu) = alloc_zeroed(backend, host_kind, &mut pool, cols * n_vec * 4)?;
-        let (b_sm, p_sm) = alloc_zeroed(backend, host_kind, &mut pool, cols * n_vec * 4)?;
         let (b_swiglu, p_swiglu) = alloc_zeroed(backend, host_kind, &mut pool, cols * n_vec * 4)?;
         let (b_hc_emb, p_hc_emb) = alloc_zeroed(
             backend,
@@ -578,10 +542,13 @@ where
         let (b_r_exp_raw, p_r_exp_raw) =
             alloc_zeroed(backend, host_kind, &mut pool, cols * top_k * 4)?;
         let (b_r_w_raw, p_r_w_raw) = alloc_zeroed(backend, host_kind, &mut pool, cols * top_k * 4)?;
-        let (b_moe_only, p_moe_only) =
-            alloc_zeroed(backend, host_kind, &mut pool, cols * hidden * 4)?;
         let (b_moe_sh, p_moe_sh) = alloc_zeroed(backend, host_kind, &mut pool, cols * hidden * 4)?;
         let (b_gemv_router, p_gemv_router) =
+            alloc_zeroed(backend, host_kind, &mut pool, cols * n_experts * 4)?;
+        // The runtime also launches the scaled GEMV with 1 and 2 warps per block.
+        let (b_gemv_router_w1, p_gemv_router_w1) =
+            alloc_zeroed(backend, host_kind, &mut pool, cols * n_experts * 4)?;
+        let (b_gemv_router_w2, p_gemv_router_w2) =
             alloc_zeroed(backend, host_kind, &mut pool, cols * n_experts * 4)?;
         let (b_gemv_idx, p_gemv_idx) = alloc_zeroed(backend, host_kind, &mut pool, cols * 32 * 4)?;
 
@@ -622,101 +589,6 @@ where
                     KernelArg::U32(n_vec as u32),
                     KernelArg::U32(cols as u32),
                     KernelArg::F32(rms_eps),
-                ],
-                StreamHandle::DEFAULT,
-            )
-            .map_err(|e| e.to_string())?;
-        backend
-            .launch(
-                f_l2,
-                row_grid,
-                row_blk,
-                0,
-                &[
-                    KernelArg::DevPtr(p_x_vec),
-                    KernelArg::DevPtr(p_l2),
-                    KernelArg::U32(n_vec as u32),
-                    KernelArg::U32(cols as u32),
-                    KernelArg::F32(hc_eps),
-                ],
-                StreamHandle::DEFAULT,
-            )
-            .map_err(|e| e.to_string())?;
-        backend
-            .launch(
-                f_ln_plain,
-                row_grid,
-                row_blk,
-                0,
-                &[
-                    KernelArg::DevPtr(p_x_short),
-                    KernelArg::DevPtr(p_ln_plain),
-                    KernelArg::U32(n_short as u32),
-                    KernelArg::U32(cols as u32),
-                    KernelArg::F32(hc_eps),
-                ],
-                StreamHandle::DEFAULT,
-            )
-            .map_err(|e| e.to_string())?;
-        backend
-            .launch(
-                f_ln_aff,
-                row_grid,
-                row_blk,
-                0,
-                &[
-                    KernelArg::DevPtr(p_x_vec),
-                    KernelArg::DevPtr(p_w_vec),
-                    KernelArg::DevPtr(p_b_vec),
-                    KernelArg::DevPtr(p_ln_aff),
-                    KernelArg::U32(n_vec as u32),
-                    KernelArg::U32(cols as u32),
-                    KernelArg::F32(hc_eps),
-                ],
-                StreamHandle::DEFAULT,
-            )
-            .map_err(|e| e.to_string())?;
-        backend
-            .launch(
-                f_sig,
-                vec_grid,
-                blk1d,
-                0,
-                &[
-                    KernelArg::DevPtr(p_x_vec),
-                    KernelArg::DevPtr(p_sig),
-                    KernelArg::U32(n_vec as u32),
-                    KernelArg::U32(cols as u32),
-                ],
-                StreamHandle::DEFAULT,
-            )
-            .map_err(|e| e.to_string())?;
-        backend
-            .launch(
-                f_silu,
-                vec_grid,
-                blk1d,
-                0,
-                &[
-                    KernelArg::DevPtr(p_x_vec),
-                    KernelArg::DevPtr(p_silu),
-                    KernelArg::U32(n_vec as u32),
-                    KernelArg::U32(cols as u32),
-                ],
-                StreamHandle::DEFAULT,
-            )
-            .map_err(|e| e.to_string())?;
-        backend
-            .launch(
-                f_softmax,
-                row_grid,
-                row_blk,
-                0,
-                &[
-                    KernelArg::DevPtr(p_x_vec),
-                    KernelArg::DevPtr(p_sm),
-                    KernelArg::U32(n_vec as u32),
-                    KernelArg::U32(cols as u32),
                 ],
                 StreamHandle::DEFAULT,
             )
@@ -864,23 +736,6 @@ where
             .map_err(|e| e.to_string())?;
         backend
             .launch(
-                f_moe,
-                hid_grid,
-                blk1d,
-                0,
-                &[
-                    KernelArg::DevPtr(p_moe_exps),
-                    KernelArg::DevPtr(p_r_w_norm),
-                    KernelArg::DevPtr(p_moe_only),
-                    KernelArg::U32(hidden as u32),
-                    KernelArg::U32(top_k as u32),
-                    KernelArg::U32(cols as u32),
-                ],
-                StreamHandle::DEFAULT,
-            )
-            .map_err(|e| e.to_string())?;
-        backend
-            .launch(
                 f_moe_shared,
                 hid_grid,
                 blk1d,
@@ -915,6 +770,26 @@ where
                 StreamHandle::DEFAULT,
             )
             .map_err(|e| e.to_string())?;
+        for (w, out) in [(1u32, p_gemv_router_w1), (2u32, p_gemv_router_w2)] {
+            backend
+                .launch(
+                    f_gemv_f32,
+                    [(n_experts as u32).div_ceil(w), cols as u32, 1],
+                    [32, w, 1],
+                    0,
+                    &[
+                        KernelArg::DevPtr(p_f32_w),
+                        KernelArg::DevPtr(p_emb),
+                        KernelArg::DevPtr(out),
+                        KernelArg::U32(hidden as u32),
+                        KernelArg::U32(n_experts as u32),
+                        KernelArg::U32(cols as u32),
+                        KernelArg::F32(1.0_f32),
+                    ],
+                    StreamHandle::DEFAULT,
+                )
+                .map_err(|e| e.to_string())?;
+        }
         backend
             .launch(
                 f_gemv_f32,
@@ -940,12 +815,6 @@ where
 
         let mut ref_rms_u = vec![0.0_f32; cols * n_vec];
         let mut ref_rms_w = vec![0.0_f32; cols * n_vec];
-        let mut ref_l2 = vec![0.0_f32; cols * n_vec];
-        let mut ref_ln_plain = vec![0.0_f32; cols * n_short];
-        let mut ref_ln_aff = vec![0.0_f32; cols * n_vec];
-        let mut ref_sig = vec![0.0_f32; cols * n_vec];
-        let mut ref_silu = vec![0.0_f32; cols * n_vec];
-        let mut ref_sm = vec![0.0_f32; cols * n_vec];
         let mut ref_swiglu = vec![0.0_f32; cols * n_vec];
         let mut ref_hc_emb = vec![0.0_f32; cols * HC_STREAMS * hidden];
         let mut ref_hc_pre = vec![0.0_f32; cols * HC_STREAMS];
@@ -958,12 +827,10 @@ where
         let mut ref_r_w_norm = vec![0.0_f32; cols * top_k];
         let mut ref_r_exp_raw = vec![0u32; cols * top_k];
         let mut ref_r_w_raw = vec![0.0_f32; cols * top_k];
-        let mut ref_moe_only = vec![0.0_f32; cols * hidden];
         let mut ref_moe_sh = vec![0.0_f32; cols * hidden];
 
         for c in 0..cols {
             let xv = &x_vec[c * n_vec..(c + 1) * n_vec];
-            let xs = &x_short[c * n_short..(c + 1) * n_short];
             ieee_rms_norm_unweighted(xv, rms_eps, &mut ref_rms_u[c * n_vec..(c + 1) * n_vec])
                 .map_err(|e| e.to_string())?;
             ieee_rms_norm_weighted(
@@ -973,29 +840,6 @@ where
                 &mut ref_rms_w[c * n_vec..(c + 1) * n_vec],
             )
             .map_err(|e| e.to_string())?;
-            ieee_l2_norm(xv, hc_eps, &mut ref_l2[c * n_vec..(c + 1) * n_vec])
-                .map_err(|e| e.to_string())?;
-            ieee_layer_norm(
-                xs,
-                None,
-                None,
-                hc_eps,
-                &mut ref_ln_plain[c * n_short..(c + 1) * n_short],
-            )
-            .map_err(|e| e.to_string())?;
-            ieee_layer_norm(
-                xv,
-                Some(&w_vec),
-                Some(&b_vec),
-                hc_eps,
-                &mut ref_ln_aff[c * n_vec..(c + 1) * n_vec],
-            )
-            .map_err(|e| e.to_string())?;
-            ieee_sigmoid_slice(xv, &mut ref_sig[c * n_vec..(c + 1) * n_vec])
-                .map_err(|e| e.to_string())?;
-            ieee_silu_slice(xv, &mut ref_silu[c * n_vec..(c + 1) * n_vec])
-                .map_err(|e| e.to_string())?;
-            ieee_softmax(xv, &mut ref_sm[c * n_vec..(c + 1) * n_vec]).map_err(|e| e.to_string())?;
             ieee_swiglu_clamp(
                 &gate_vec[c * n_vec..(c + 1) * n_vec],
                 &up_vec[c * n_vec..(c + 1) * n_vec],
@@ -1068,14 +912,6 @@ where
             ieee_moe_accumulate(
                 &moe_exps[c * top_k * hidden..(c + 1) * top_k * hidden],
                 &ref_r_w_norm[c * top_k..(c + 1) * top_k],
-                None,
-                hidden,
-                &mut ref_moe_only[c * hidden..(c + 1) * hidden],
-            )
-            .map_err(|e| e.to_string())?;
-            ieee_moe_accumulate(
-                &moe_exps[c * top_k * hidden..(c + 1) * top_k * hidden],
-                &ref_r_w_norm[c * top_k..(c + 1) * top_k],
                 Some(&moe_shared[c * hidden..(c + 1) * hidden]),
                 hidden,
                 &mut ref_moe_sh[c * hidden..(c + 1) * hidden],
@@ -1116,28 +952,6 @@ where
             &read_f32(backend, b_rms_w, ref_rms_w.len())?,
             &ref_rms_w,
         )?;
-        assert_f32_bits_eq("l2_norm", &read_f32(backend, b_l2, ref_l2.len())?, &ref_l2)?;
-        assert_f32_bits_eq(
-            "layer_norm_plain",
-            &read_f32(backend, b_ln_plain, ref_ln_plain.len())?,
-            &ref_ln_plain,
-        )?;
-        assert_f32_bits_eq(
-            "layer_norm_affine",
-            &read_f32(backend, b_ln_aff, ref_ln_aff.len())?,
-            &ref_ln_aff,
-        )?;
-        assert_f32_bits_eq(
-            "sigmoid",
-            &read_f32(backend, b_sig, ref_sig.len())?,
-            &ref_sig,
-        )?;
-        assert_f32_bits_eq(
-            "silu",
-            &read_f32(backend, b_silu, ref_silu.len())?,
-            &ref_silu,
-        )?;
-        assert_f32_bits_eq("softmax", &read_f32(backend, b_sm, ref_sm.len())?, &ref_sm)?;
         assert_f32_bits_eq(
             "swiglu_clamp",
             &read_f32(backend, b_swiglu, ref_swiglu.len())?,
@@ -1199,11 +1013,6 @@ where
             &ref_r_w_raw,
         )?;
         assert_f32_bits_eq(
-            "moe_accumulate",
-            &read_f32(backend, b_moe_only, ref_moe_only.len())?,
-            &ref_moe_only,
-        )?;
-        assert_f32_bits_eq(
             "moe_accumulate_shared",
             &read_f32(backend, b_moe_sh, ref_moe_sh.len())?,
             &ref_moe_sh,
@@ -1211,6 +1020,16 @@ where
         assert_f32_bits_eq(
             "gemv_f32_router",
             &read_f32(backend, b_gemv_router, ref_gemv_router.len())?,
+            &ref_gemv_router,
+        )?;
+        assert_f32_bits_eq(
+            "gemv_f32_scaled_router_1_warp",
+            &read_f32(backend, b_gemv_router_w1, ref_gemv_router.len())?,
+            &ref_gemv_router,
+        )?;
+        assert_f32_bits_eq(
+            "gemv_f32_scaled_router_2_warps",
+            &read_f32(backend, b_gemv_router_w2, ref_gemv_router.len())?,
             &ref_gemv_router,
         )?;
         assert_f32_bits_eq(
@@ -1537,7 +1356,7 @@ where
             .launch(
                 f_hc_comb_rms_q8_1,
                 [cols as u32, 1, 1],
-                [32, 8, 1],
+                [32, 16, 1],
                 0,
                 &[
                     KernelArg::DevPtr(p_hc_y),
@@ -1683,6 +1502,100 @@ where
             &read_u8(backend, b_hc_comb_y, ref_hc_comb_y.len())?,
             &ref_hc_comb_y,
         )?;
+
+        // 3b. `fwe_glm_hc_combine_rms_norm_q8_1` at production `hidden = 4096` (all 8 register
+        //     slots, two LDS tiles) and `hidden = 2080` (partial slot 4, warps 1..15 idle there,
+        //     a ragged second tile).
+        for &big_hidden in &[4096usize, 2080] {
+            let big_cols = 2usize;
+            let big_hc = HC_STREAMS * big_hidden;
+            let big_y: Vec<f32> = (0..big_cols * big_hidden)
+                .map(|_| next_f32(&mut rng, 3.0))
+                .collect();
+            let big_res: Vec<f32> = (0..big_cols * big_hc)
+                .map(|_| next_f32(&mut rng, 2.0))
+                .collect();
+            let big_post: Vec<f32> = (0..big_cols * HC_STREAMS)
+                .map(|_| next_f32(&mut rng, 1.5))
+                .collect();
+            let big_comb: Vec<f32> = (0..big_cols * HC_STREAMS * HC_STREAMS)
+                .map(|_| next_f32(&mut rng, 1.0))
+                .collect();
+            let (_, p_by) = alloc_f32(backend, host_kind, &mut pool, &big_y)?;
+            let (_, p_br) = alloc_f32(backend, host_kind, &mut pool, &big_res)?;
+            let (_, p_bp) = alloc_f32(backend, host_kind, &mut pool, &big_post)?;
+            let (_, p_bc) = alloc_f32(backend, host_kind, &mut pool, &big_comb)?;
+            let big_row_bytes = q8_1_row_bytes(big_hc).map_err(|e| e.to_string())?;
+            let (b_bo, p_bo) = alloc_zeroed(backend, host_kind, &mut pool, big_cols * big_hc * 4)?;
+            let (b_bq, p_bq) =
+                alloc_zeroed(backend, host_kind, &mut pool, big_cols * big_row_bytes)?;
+            backend
+                .launch(
+                    f_hc_comb_rms_q8_1,
+                    [big_cols as u32, 1, 1],
+                    [32, 16, 1],
+                    0,
+                    &[
+                        KernelArg::DevPtr(p_by),
+                        KernelArg::DevPtr(p_br),
+                        KernelArg::DevPtr(p_bp),
+                        KernelArg::DevPtr(p_bc),
+                        KernelArg::DevPtr(p_bo),
+                        KernelArg::DevPtr(p_bq),
+                        KernelArg::U32(big_hidden as u32),
+                        KernelArg::U32(big_cols as u32),
+                        KernelArg::F32(rms_eps),
+                    ],
+                    StreamHandle::DEFAULT,
+                )
+                .map_err(|e| e.to_string())?;
+            backend.synchronize(StreamHandle::DEFAULT).map_err(|e| {
+                format!("synchronize hc_combine_rms_norm_q8_1 (hidden {big_hidden}) failed: {e}")
+            })?;
+            let mut want_streams = vec![0.0_f32; big_cols * big_hc];
+            let mut want_q = vec![0u8; big_cols * big_row_bytes];
+            let mut normed = vec![0.0_f32; big_hc];
+            for c in 0..big_cols {
+                let post: [f32; HC_STREAMS] = big_post[c * HC_STREAMS..(c + 1) * HC_STREAMS]
+                    .try_into()
+                    .map_err(|_| "post slice".to_owned())?;
+                let mut comb = [[0.0_f32; HC_STREAMS]; HC_STREAMS];
+                for (s_i, row) in comb.iter_mut().enumerate() {
+                    for (d_i, v) in row.iter_mut().enumerate() {
+                        *v = big_comb[c * HC_STREAMS * HC_STREAMS + s_i * HC_STREAMS + d_i];
+                    }
+                }
+                ieee_hc_combine(
+                    &big_y[c * big_hidden..(c + 1) * big_hidden],
+                    &big_res[c * big_hc..(c + 1) * big_hc],
+                    &post,
+                    &comb,
+                    &mut want_streams[c * big_hc..(c + 1) * big_hc],
+                )
+                .map_err(|e| e.to_string())?;
+                ieee_rms_norm_unweighted(
+                    &want_streams[c * big_hc..(c + 1) * big_hc],
+                    rms_eps,
+                    &mut normed,
+                )
+                .map_err(|e| e.to_string())?;
+                quantize_q8_1_row(
+                    &normed,
+                    &mut want_q[c * big_row_bytes..(c + 1) * big_row_bytes],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            assert_f32_bits_eq(
+                &format!("hc_combine_rms_norm_q8_1_streams_h{big_hidden}"),
+                &read_f32(backend, b_bo, want_streams.len())?,
+                &want_streams,
+            )?;
+            assert_u8_eq(
+                &format!("hc_combine_rms_norm_q8_1_bytes_h{big_hidden}"),
+                &read_u8(backend, b_bq, want_q.len())?,
+                &want_q,
+            )?;
+        }
         assert_u8_eq(
             "quantize_two_q8_1_y0",
             &read_u8(backend, b_qtwo_y0, ref_qtwo_y0.len())?,
@@ -1702,8 +1615,9 @@ where
 }
 
 /// Verifies `GLM_KDA_UNIT` (`fwe_glm_kda_step_batch` across `k = 4` shuffled slots
-/// `[2, 0, 3, 1]` with `head_dim = 128`, solo `k = 1` batch invariance, and
-/// `fwe_glm_kda_prefill_seq` across `T = 5` tokens) bit-for-bit against [`fwe_core::ieee_kda`].
+/// `[2, 0, 3, 1]` with `head_dim = 128`, solo `k = 1` batch invariance, the fused Q8_1 step, and
+/// the 3-stage single-slot prefill across `T = 5` tokens) bit-for-bit against
+/// [`fwe_core::ieee_kda`].
 #[allow(clippy::too_many_lines)]
 pub fn verify_glm_kda_device_kernels<B, C>(
     backend: &mut B,
@@ -1729,11 +1643,14 @@ where
     let f_step_q8_1 = backend
         .function(module, c"fwe_glm_kda_step_batch_q8_1")
         .map_err(|e| e.to_string())?;
-    let f_prefill = backend
-        .function(module, c"fwe_glm_kda_prefill_seq")
+    let f_prefill_prep = backend
+        .function(module, c"fwe_glm_kda_prefill_prep")
         .map_err(|e| e.to_string())?;
-    let f_prefill_q8_1 = backend
-        .function(module, c"fwe_glm_kda_prefill_seq_q8_1")
+    let f_prefill_rec = backend
+        .function(module, c"fwe_glm_kda_prefill_recurrence")
+        .map_err(|e| e.to_string())?;
+    let f_prefill_out_q8_1 = backend
+        .function(module, c"fwe_glm_kda_prefill_out_q8_1")
         .map_err(|e| e.to_string())?;
 
     let heads = 4usize;
@@ -1975,90 +1892,7 @@ where
             &got_state[3 * s_len..4 * s_len],
         )?;
 
-        // Part C: `fwe_glm_kda_prefill_seq` with `T = 5` tokens on `slot_id = 1`.
-        let (b_pre_conv, p_pre_conv) = alloc_zeroed(backend, host_kind, &mut pool, conv_total * 4)?;
-        let (b_pre_state, p_pre_state) =
-            alloc_zeroed(backend, host_kind, &mut pool, state_total * 4)?;
-        let (_, p_pq) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.0)?;
-        let (_, p_pk) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.1)?;
-        let (_, p_pv) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.2)?;
-        let (_, p_pf) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.3)?;
-        let (_, p_pb) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.4)?;
-        let (_, p_pg) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.5)?;
-        let (b_pout, p_pout) =
-            alloc_zeroed(backend, host_kind, &mut pool, prefill_tokens * inner * 4)?;
-
-        let prefill_grid = [heads as u32, 1, 1];
-        let prefill_blk = [32, 8, 1];
-        backend
-            .launch(
-                f_prefill,
-                prefill_grid,
-                prefill_blk,
-                0,
-                &[
-                    KernelArg::DevPtr(p_pre_conv),
-                    KernelArg::DevPtr(p_pre_state),
-                    KernelArg::U32(1),
-                    KernelArg::DevPtr(p_pq),
-                    KernelArg::DevPtr(p_pk),
-                    KernelArg::DevPtr(p_pv),
-                    KernelArg::DevPtr(p_pf),
-                    KernelArg::DevPtr(p_pb),
-                    KernelArg::DevPtr(p_pg),
-                    KernelArg::DevPtr(p_q_cw),
-                    KernelArg::DevPtr(p_k_cw),
-                    KernelArg::DevPtr(p_v_cw),
-                    KernelArg::DevPtr(p_dt),
-                    KernelArg::DevPtr(p_a),
-                    KernelArg::DevPtr(p_nw),
-                    KernelArg::DevPtr(p_pout),
-                    KernelArg::U32(heads as u32),
-                    KernelArg::U32(head_dim as u32),
-                    KernelArg::U32(prefill_tokens as u32),
-                    KernelArg::F32(gate_bound),
-                    KernelArg::F32(rms_eps),
-                ],
-                StreamHandle::DEFAULT,
-            )
-            .map_err(|e| e.to_string())?;
-        backend
-            .synchronize(StreamHandle::DEFAULT)
-            .map_err(|e| e.to_string())?;
-
-        let mut ref_pre_arena =
-            IeeeKdaArena::new_boxed(spec, num_slots).map_err(|e| e.to_string())?;
-        let mut ref_pre_out = vec![0.0_f32; prefill_tokens * inner];
-        let pre_inputs = IeeeKdaProjectedInputs {
-            q_proj: &prefill_in.0,
-            k_proj: &prefill_in.1,
-            v_proj: &prefill_in.2,
-            f_proj: &prefill_in.3,
-            beta_proj: &prefill_in.4,
-            out_gate_proj: &prefill_in.5,
-        };
-        ref_pre_arena
-            .prefill_projected_slot(1, &params, &pre_inputs, prefill_tokens, &mut ref_pre_out)
-            .map_err(|e| e.to_string())?;
-
-        assert_f32_bits_eq(
-            "kda_prefill_seq_out",
-            &read_f32(backend, b_pout, ref_pre_out.len())?,
-            &ref_pre_out,
-        )?;
-        assert_f32_bits_eq(
-            "kda_prefill_seq_conv",
-            &read_f32(backend, b_pre_conv, conv_total)?,
-            ref_pre_arena.conv_arena(),
-        )?;
-        assert_f32_bits_eq(
-            "kda_prefill_seq_state",
-            &read_f32(backend, b_pre_state, state_total)?,
-            ref_pre_arena.state_arena(),
-        )?;
-
-        // Part D: Fused Q8_1 KDA kernels (`fwe_glm_kda_step_batch_q8_1` &
-        // `fwe_glm_kda_prefill_seq_q8_1`).
+        // Part C: Fused Q8_1 decode step (`fwe_glm_kda_step_batch_q8_1`).
         let y_inner_row_bytes = q8_1_row_bytes(inner).map_err(|e| e.to_string())?;
         let (b_sq8_conv, p_sq8_conv) = alloc_zeroed(backend, host_kind, &mut pool, conv_total * 4)?;
         let (b_sq8_state, p_sq8_state) =
@@ -2154,46 +1988,174 @@ where
             ref_sq8_arena.state_arena(),
         )?;
 
-        let (b_pq8_conv, p_pq8_conv) = alloc_zeroed(backend, host_kind, &mut pool, conv_total * 4)?;
-        let (b_pq8_state, p_pq8_state) =
-            alloc_zeroed(backend, host_kind, &mut pool, state_total * 4)?;
-        let (b_pq8_out, p_pq8_out) =
+        // Part D: 3-stage single-slot KDA prefill (`fwe_glm_kda_prefill_prep` ->
+        // `fwe_glm_kda_prefill_recurrence` -> `fwe_glm_kda_prefill_out_q8_1`, `T = 5` tokens,
+        // non-zero initial `conv_arena` & `state_arena`, both `write_q8_1 = 1` and `0`).
+        let (_, p_pq) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.0)?;
+        let (_, p_pk) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.1)?;
+        let (_, p_pv) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.2)?;
+        let (_, p_pf) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.3)?;
+        let (_, p_pb) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.4)?;
+        let (_, p_pg) = alloc_f32(backend, host_kind, &mut pool, &prefill_in.5)?;
+        let pre_inputs = IeeeKdaProjectedInputs {
+            q_proj: &prefill_in.0,
+            k_proj: &prefill_in.1,
+            v_proj: &prefill_in.2,
+            f_proj: &prefill_in.3,
+            beta_proj: &prefill_in.4,
+            out_gate_proj: &prefill_in.5,
+        };
+        let init_conv: Vec<f32> = (0..conv_total).map(|_| next_f32(&mut rng, 1.1)).collect();
+        let init_state: Vec<f32> = (0..state_total).map(|_| next_f32(&mut rng, 0.7)).collect();
+        let mut ref_p3_arena =
+            IeeeKdaArena::new_boxed(spec, num_slots).map_err(|e| e.to_string())?;
+        for s in 0..num_slots {
+            ref_p3_arena
+                .restore_slot_snapshot(
+                    s,
+                    &init_conv[s * c_len..(s + 1) * c_len],
+                    &init_state[s * s_len..(s + 1) * s_len],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        let mut ref_p3_out = vec![0.0_f32; prefill_tokens * inner];
+        ref_p3_arena
+            .prefill_projected_slot(1, &params, &pre_inputs, prefill_tokens, &mut ref_p3_out)
+            .map_err(|e| e.to_string())?;
+        let mut ref_p3_y = vec![0u8; prefill_tokens * y_inner_row_bytes];
+        for t in 0..prefill_tokens {
+            quantize_q8_1_row(
+                &ref_p3_out[t * inner..(t + 1) * inner],
+                &mut ref_p3_y[t * y_inner_row_bytes..(t + 1) * y_inner_row_bytes],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        let (b_p3_conv, p_p3_conv) = alloc_f32(backend, host_kind, &mut pool, &init_conv)?;
+        let (b_p3_state, p_p3_state) = alloc_f32(backend, host_kind, &mut pool, &init_state)?;
+        let (_, p_q_prep) =
             alloc_zeroed(backend, host_kind, &mut pool, prefill_tokens * inner * 4)?;
-        let (b_pq8_y, p_pq8_y) = alloc_zeroed(
+        let (_, p_k_prep) =
+            alloc_zeroed(backend, host_kind, &mut pool, prefill_tokens * inner * 4)?;
+        let (_, p_v_prep) =
+            alloc_zeroed(backend, host_kind, &mut pool, prefill_tokens * inner * 4)?;
+        let (_, p_decay_prep) =
+            alloc_zeroed(backend, host_kind, &mut pool, prefill_tokens * inner * 4)?;
+        let (_, p_beta_prep) =
+            alloc_zeroed(backend, host_kind, &mut pool, prefill_tokens * heads * 4)?;
+        let (_, p_o_scratch) =
+            alloc_zeroed(backend, host_kind, &mut pool, prefill_tokens * inner * 4)?;
+        let (b_p3_out_q1, p_p3_out_q1) =
+            alloc_zeroed(backend, host_kind, &mut pool, prefill_tokens * inner * 4)?;
+        let (b_p3_out_q0, p_p3_out_q0) =
+            alloc_zeroed(backend, host_kind, &mut pool, prefill_tokens * inner * 4)?;
+        let (b_p3_y_q1, p_p3_y_q1) = alloc_zeroed(
             backend,
             host_kind,
             &mut pool,
             prefill_tokens * y_inner_row_bytes,
         )?;
+        let y_sentinel = vec![0x5au8; prefill_tokens * y_inner_row_bytes];
+        let (b_p3_y_q0, p_p3_y_q0) = alloc_bytes(backend, host_kind, &mut pool, &y_sentinel)?;
+
+        let prep_grid = [((prefill_tokens * heads) as u32).div_ceil(4), 1, 1];
+        let rec_grid = [heads as u32, (head_dim as u32).div_ceil(16), 1];
         backend
             .launch(
-                f_prefill_q8_1,
-                prefill_grid,
-                prefill_blk,
+                f_prefill_prep,
+                prep_grid,
+                [32, 4, 1],
                 0,
                 &[
-                    KernelArg::DevPtr(p_pq8_conv),
-                    KernelArg::DevPtr(p_pq8_state),
+                    KernelArg::DevPtr(p_p3_conv),
                     KernelArg::U32(1),
                     KernelArg::DevPtr(p_pq),
                     KernelArg::DevPtr(p_pk),
                     KernelArg::DevPtr(p_pv),
                     KernelArg::DevPtr(p_pf),
                     KernelArg::DevPtr(p_pb),
-                    KernelArg::DevPtr(p_pg),
                     KernelArg::DevPtr(p_q_cw),
                     KernelArg::DevPtr(p_k_cw),
                     KernelArg::DevPtr(p_v_cw),
                     KernelArg::DevPtr(p_dt),
                     KernelArg::DevPtr(p_a),
-                    KernelArg::DevPtr(p_nw),
-                    KernelArg::DevPtr(p_pq8_out),
-                    KernelArg::DevPtr(p_pq8_y),
+                    KernelArg::DevPtr(p_q_prep),
+                    KernelArg::DevPtr(p_k_prep),
+                    KernelArg::DevPtr(p_v_prep),
+                    KernelArg::DevPtr(p_decay_prep),
+                    KernelArg::DevPtr(p_beta_prep),
                     KernelArg::U32(heads as u32),
                     KernelArg::U32(head_dim as u32),
                     KernelArg::U32(prefill_tokens as u32),
                     KernelArg::F32(gate_bound),
+                ],
+                StreamHandle::DEFAULT,
+            )
+            .map_err(|e| e.to_string())?;
+        backend
+            .launch(
+                f_prefill_rec,
+                rec_grid,
+                [32, 4, 1],
+                0,
+                &[
+                    KernelArg::DevPtr(p_p3_conv),
+                    KernelArg::DevPtr(p_p3_state),
+                    KernelArg::U32(1),
+                    KernelArg::DevPtr(p_pq),
+                    KernelArg::DevPtr(p_pk),
+                    KernelArg::DevPtr(p_pv),
+                    KernelArg::DevPtr(p_q_prep),
+                    KernelArg::DevPtr(p_k_prep),
+                    KernelArg::DevPtr(p_v_prep),
+                    KernelArg::DevPtr(p_decay_prep),
+                    KernelArg::DevPtr(p_beta_prep),
+                    KernelArg::DevPtr(p_o_scratch),
+                    KernelArg::U32(heads as u32),
+                    KernelArg::U32(head_dim as u32),
+                    KernelArg::U32(prefill_tokens as u32),
+                ],
+                StreamHandle::DEFAULT,
+            )
+            .map_err(|e| e.to_string())?;
+        backend
+            .launch(
+                f_prefill_out_q8_1,
+                prep_grid,
+                [32, 4, 1],
+                0,
+                &[
+                    KernelArg::DevPtr(p_o_scratch),
+                    KernelArg::DevPtr(p_pg),
+                    KernelArg::DevPtr(p_nw),
+                    KernelArg::DevPtr(p_p3_out_q1),
+                    KernelArg::DevPtr(p_p3_y_q1),
+                    KernelArg::U32(heads as u32),
+                    KernelArg::U32(head_dim as u32),
+                    KernelArg::U32(prefill_tokens as u32),
                     KernelArg::F32(rms_eps),
+                    KernelArg::U32(1),
+                ],
+                StreamHandle::DEFAULT,
+            )
+            .map_err(|e| e.to_string())?;
+        backend
+            .launch(
+                f_prefill_out_q8_1,
+                prep_grid,
+                [32, 4, 1],
+                0,
+                &[
+                    KernelArg::DevPtr(p_o_scratch),
+                    KernelArg::DevPtr(p_pg),
+                    KernelArg::DevPtr(p_nw),
+                    KernelArg::DevPtr(p_p3_out_q0),
+                    KernelArg::DevPtr(p_p3_y_q0),
+                    KernelArg::U32(heads as u32),
+                    KernelArg::U32(head_dim as u32),
+                    KernelArg::U32(prefill_tokens as u32),
+                    KernelArg::F32(rms_eps),
+                    KernelArg::U32(0),
                 ],
                 StreamHandle::DEFAULT,
             )
@@ -2201,33 +2163,36 @@ where
         backend
             .synchronize(StreamHandle::DEFAULT)
             .map_err(|e| e.to_string())?;
-        let mut ref_pq8_y = vec![0u8; prefill_tokens * y_inner_row_bytes];
-        for t in 0..prefill_tokens {
-            quantize_q8_1_row(
-                &ref_pre_out[t * inner..(t + 1) * inner],
-                &mut ref_pq8_y[t * y_inner_row_bytes..(t + 1) * y_inner_row_bytes],
-            )
-            .map_err(|e| e.to_string())?;
-        }
+
         assert_f32_bits_eq(
-            "kda_prefill_seq_q8_1_out",
-            &read_f32(backend, b_pq8_out, ref_pre_out.len())?,
-            &ref_pre_out,
+            "kda_prefill_3stage_out_q1",
+            &read_f32(backend, b_p3_out_q1, ref_p3_out.len())?,
+            &ref_p3_out,
+        )?;
+        assert_f32_bits_eq(
+            "kda_prefill_3stage_out_q0",
+            &read_f32(backend, b_p3_out_q0, ref_p3_out.len())?,
+            &ref_p3_out,
         )?;
         assert_u8_eq(
-            "kda_prefill_seq_q8_1_y",
-            &read_u8(backend, b_pq8_y, ref_pq8_y.len())?,
-            &ref_pq8_y,
+            "kda_prefill_3stage_y_q1",
+            &read_u8(backend, b_p3_y_q1, ref_p3_y.len())?,
+            &ref_p3_y,
+        )?;
+        assert_u8_eq(
+            "kda_prefill_3stage_y_q0_untouched",
+            &read_u8(backend, b_p3_y_q0, y_sentinel.len())?,
+            &y_sentinel,
         )?;
         assert_f32_bits_eq(
-            "kda_prefill_seq_q8_1_conv",
-            &read_f32(backend, b_pq8_conv, conv_total)?,
-            ref_pre_arena.conv_arena(),
+            "kda_prefill_3stage_conv",
+            &read_f32(backend, b_p3_conv, conv_total)?,
+            ref_p3_arena.conv_arena(),
         )?;
         assert_f32_bits_eq(
-            "kda_prefill_seq_q8_1_state",
-            &read_f32(backend, b_pq8_state, state_total)?,
-            ref_pre_arena.state_arena(),
+            "kda_prefill_3stage_state",
+            &read_f32(backend, b_p3_state, state_total)?,
+            ref_p3_arena.state_arena(),
         )?;
         Ok(())
     })();
@@ -2291,11 +2256,17 @@ where
     let f_attend = backend
         .function(module, c"fwe_glm_mla_attend")
         .map_err(|e| e.to_string())?;
-    let f_attend_cta_q8_1 = backend
-        .function(module, c"fwe_glm_mla_attend_cta_q8_1")
-        .map_err(|e| e.to_string())?;
     let f_dsa_norms = backend
         .function(module, c"fwe_glm_dsa_norms_q8_1")
+        .map_err(|e| e.to_string())?;
+    let f_mla_scores = backend
+        .function(module, c"fwe_glm_mla_scores_f32")
+        .map_err(|e| e.to_string())?;
+    let f_mla_combine = backend
+        .function(module, c"fwe_glm_mla_combine_q8_1")
+        .map_err(|e| e.to_string())?;
+    let f_mla_cta = backend
+        .function(module, c"fwe_glm_mla_attend_cta_q8_1")
         .map_err(|e| e.to_string())?;
 
     let n_slots = 3usize;
@@ -2966,11 +2937,10 @@ where
             )?;
         }
 
-        // 5. Verify new `glm_mla_indexer.cu` kernels:
+        // 5. Verify the fused `glm_mla_indexer.cu` kernels:
         //    - `fwe_glm_indexer_cache_push_and_fold_seq` (slot 2's 35 tokens split across
         //      `start_pos = 0, n = 19` + `start_pos = 19, n = 16` to test mid-pool start_pos)
         //    - `fwe_glm_indexer_score_pools_x4`
-        //    - `fwe_glm_mla_attend_cta_q8_1` (`write_q8_1 = 1` and `write_q8_1 = 0`)
         let slot2_prefix_off = (slot_lens[0] - 1) + (slot_lens[1] - 1);
         let slot2_len = slot_lens[2]; // 35
         let mut slot2_keys = Vec::with_capacity(slot2_len * idx_dim);
@@ -3072,76 +3042,6 @@ where
             .map_err(|e| e.to_string())?;
 
         let y_lat_row_bytes = q8_1_row_bytes(latent).map_err(|e| e.to_string())?;
-        let (b_cta_out, p_cta_out) = alloc_zeroed(
-            backend,
-            host_kind,
-            &mut pool,
-            n_slots * mla_heads * latent * 4,
-        )?;
-        let (b_cta_y, p_cta_y) = alloc_zeroed(
-            backend,
-            host_kind,
-            &mut pool,
-            n_slots * mla_heads * y_lat_row_bytes,
-        )?;
-        let (b_cta_out_noq, p_cta_out_noq) = alloc_zeroed(
-            backend,
-            host_kind,
-            &mut pool,
-            n_slots * mla_heads * latent * 4,
-        )?;
-        backend
-            .launch(
-                f_attend_cta_q8_1,
-                [(mla_heads as u32).div_ceil(8), n_slots as u32, 1],
-                [32, 8, 1],
-                0,
-                &[
-                    KernelArg::DevPtr(p_mla_q),
-                    KernelArg::DevPtr(p_latent_cache),
-                    KernelArg::DevPtr(p_final_slots),
-                    KernelArg::DevPtr(p_final_pos),
-                    KernelArg::DevPtr(p_sel_toks),
-                    KernelArg::DevPtr(p_sel_cnt),
-                    KernelArg::DevPtr(p_cta_out),
-                    KernelArg::DevPtr(p_cta_y),
-                    KernelArg::U32(mla_heads as u32),
-                    KernelArg::U32(latent as u32),
-                    KernelArg::U32(slot_max_tokens as u32),
-                    KernelArg::U32(max_sel_stride as u32),
-                    KernelArg::F32(kq_scale),
-                    KernelArg::U32(n_slots as u32),
-                    KernelArg::U32(1),
-                ],
-                StreamHandle::DEFAULT,
-            )
-            .map_err(|e| e.to_string())?;
-        backend
-            .launch(
-                f_attend_cta_q8_1,
-                [(mla_heads as u32).div_ceil(8), n_slots as u32, 1],
-                [32, 8, 1],
-                0,
-                &[
-                    KernelArg::DevPtr(p_mla_q),
-                    KernelArg::DevPtr(p_latent_cache),
-                    KernelArg::DevPtr(p_final_slots),
-                    KernelArg::DevPtr(p_final_pos),
-                    KernelArg::DevPtr(p_sel_toks),
-                    KernelArg::DevPtr(p_sel_cnt),
-                    KernelArg::DevPtr(p_cta_out_noq),
-                    KernelArg::DevPtr(p_cta_y),
-                    KernelArg::U32(mla_heads as u32),
-                    KernelArg::U32(latent as u32),
-                    KernelArg::U32(slot_max_tokens as u32),
-                    KernelArg::U32(max_sel_stride as u32),
-                    KernelArg::F32(kq_scale),
-                    KernelArg::U32(n_slots as u32),
-                    KernelArg::U32(0),
-                ],
-                StreamHandle::DEFAULT,
-            )
-            .map_err(|e| e.to_string())?;
         backend
             .synchronize(StreamHandle::DEFAULT)
             .map_err(|e| e.to_string())?;
@@ -3172,28 +3072,224 @@ where
             )?;
         }
 
-        let mut ref_cta_y = vec![0u8; n_slots * mla_heads * y_lat_row_bytes];
+        let mut ref_mla_y = vec![0u8; n_slots * mla_heads * y_lat_row_bytes];
         for r in 0..(n_slots * mla_heads) {
             quantize_q8_1_row(
                 &ref_mla_out[r * latent..(r + 1) * latent],
-                &mut ref_cta_y[r * y_lat_row_bytes..(r + 1) * y_lat_row_bytes],
+                &mut ref_mla_y[r * y_lat_row_bytes..(r + 1) * y_lat_row_bytes],
             )
             .map_err(|e| e.to_string())?;
         }
+
+        // 6. Verify 2-stage MLA attention (`fwe_glm_mla_scores_f32` ->
+        //    `fwe_glm_mla_combine_q8_1` with `write_q8_1 = 1` and `write_q8_1 = 0`).
+        let max_sel_active = final_positions_u32
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .min(max_sel_stride as u32)
+            .max(1);
+        let (_, p_mla2_scores) = alloc_zeroed(
+            backend,
+            host_kind,
+            &mut pool,
+            n_slots * mla_heads * max_sel_stride * 4,
+        )?;
+        let (b_mla2_out_q1, p_mla2_out_q1) = alloc_zeroed(
+            backend,
+            host_kind,
+            &mut pool,
+            n_slots * mla_heads * latent * 4,
+        )?;
+        let (b_mla2_y_q1, p_mla2_y_q1) = alloc_zeroed(
+            backend,
+            host_kind,
+            &mut pool,
+            n_slots * mla_heads * y_lat_row_bytes,
+        )?;
+        let (b_mla2_out_q0, p_mla2_out_q0) = alloc_zeroed(
+            backend,
+            host_kind,
+            &mut pool,
+            n_slots * mla_heads * latent * 4,
+        )?;
+        let mla2_y_sentinel = vec![0xa5u8; n_slots * mla_heads * y_lat_row_bytes];
+        let (b_mla2_y_q0, p_mla2_y_q0) =
+            alloc_bytes(backend, host_kind, &mut pool, &mla2_y_sentinel)?;
+        let (b_mla2_status, p_mla2_status) =
+            alloc_zeroed(backend, host_kind, &mut pool, n_slots * 4)?;
+
+        backend
+            .launch(
+                f_mla_scores,
+                [
+                    max_sel_active.div_ceil(8),
+                    (mla_heads as u32).div_ceil(8),
+                    n_slots as u32,
+                ],
+                [32, 8, 1],
+                0,
+                &[
+                    KernelArg::DevPtr(p_mla_q),
+                    KernelArg::DevPtr(p_latent_cache),
+                    KernelArg::DevPtr(p_final_slots),
+                    KernelArg::DevPtr(p_final_pos),
+                    KernelArg::DevPtr(p_sel_toks),
+                    KernelArg::DevPtr(p_sel_cnt),
+                    KernelArg::DevPtr(p_mla2_scores),
+                    KernelArg::DevPtr(p_mla2_status),
+                    KernelArg::U32(mla_heads as u32),
+                    KernelArg::U32(latent as u32),
+                    KernelArg::U32(slot_max_tokens as u32),
+                    KernelArg::U32(max_sel_stride as u32),
+                    KernelArg::U32(max_sel_active),
+                    KernelArg::F32(kq_scale),
+                    KernelArg::U32(n_slots as u32),
+                ],
+                StreamHandle::DEFAULT,
+            )
+            .map_err(|e| e.to_string())?;
+        backend
+            .launch(
+                f_mla_combine,
+                [mla_heads as u32, n_slots as u32, 1],
+                [32, (latent / 32) as u32, 1],
+                0,
+                &[
+                    KernelArg::DevPtr(p_mla2_scores),
+                    KernelArg::DevPtr(p_latent_cache),
+                    KernelArg::DevPtr(p_final_slots),
+                    KernelArg::DevPtr(p_sel_toks),
+                    KernelArg::DevPtr(p_sel_cnt),
+                    KernelArg::DevPtr(p_mla2_out_q1),
+                    KernelArg::DevPtr(p_mla2_y_q1),
+                    KernelArg::U32(mla_heads as u32),
+                    KernelArg::U32(latent as u32),
+                    KernelArg::U32(slot_max_tokens as u32),
+                    KernelArg::U32(max_sel_stride as u32),
+                    KernelArg::U32(max_sel_active),
+                    KernelArg::U32(n_slots as u32),
+                    KernelArg::U32(1),
+                ],
+                StreamHandle::DEFAULT,
+            )
+            .map_err(|e| e.to_string())?;
+        backend
+            .launch(
+                f_mla_combine,
+                [mla_heads as u32, n_slots as u32, 1],
+                [32, (latent / 32) as u32, 1],
+                0,
+                &[
+                    KernelArg::DevPtr(p_mla2_scores),
+                    KernelArg::DevPtr(p_latent_cache),
+                    KernelArg::DevPtr(p_final_slots),
+                    KernelArg::DevPtr(p_sel_toks),
+                    KernelArg::DevPtr(p_sel_cnt),
+                    KernelArg::DevPtr(p_mla2_out_q0),
+                    KernelArg::DevPtr(p_mla2_y_q0),
+                    KernelArg::U32(mla_heads as u32),
+                    KernelArg::U32(latent as u32),
+                    KernelArg::U32(slot_max_tokens as u32),
+                    KernelArg::U32(max_sel_stride as u32),
+                    KernelArg::U32(max_sel_active),
+                    KernelArg::U32(n_slots as u32),
+                    KernelArg::U32(0),
+                ],
+                StreamHandle::DEFAULT,
+            )
+            .map_err(|e| e.to_string())?;
+        backend
+            .synchronize(StreamHandle::DEFAULT)
+            .map_err(|e| e.to_string())?;
+
         assert_f32_bits_eq(
-            "mla_attend_cta_q8_1_out",
+            "mla_2stage_out_q1",
+            &read_f32(backend, b_mla2_out_q1, ref_mla_out.len())?,
+            &ref_mla_out,
+        )?;
+        assert_u8_eq(
+            "mla_2stage_y_q1",
+            &read_u8(backend, b_mla2_y_q1, ref_mla_y.len())?,
+            &ref_mla_y,
+        )?;
+        assert_f32_bits_eq(
+            "mla_2stage_out_q0",
+            &read_f32(backend, b_mla2_out_q0, ref_mla_out.len())?,
+            &ref_mla_out,
+        )?;
+        assert_u8_eq(
+            "mla_2stage_y_q0_untouched",
+            &read_u8(backend, b_mla2_y_q0, mla2_y_sentinel.len())?,
+            &mla2_y_sentinel,
+        )?;
+        assert_u8_eq(
+            "mla_2stage_status_in_bounds",
+            &read_u8(backend, b_mla2_status, n_slots * 4)?,
+            &vec![0u8; n_slots * 4],
+        )?;
+
+        // 7. 8-head LDS-shared `fwe_glm_mla_attend_cta_q8_1` on the same selection.
+        let (b_cta_out, p_cta_out) = alloc_zeroed(
+            backend,
+            host_kind,
+            &mut pool,
+            n_slots * mla_heads * latent * 4,
+        )?;
+        let (b_cta_y, p_cta_y) = alloc_zeroed(
+            backend,
+            host_kind,
+            &mut pool,
+            n_slots * mla_heads * y_lat_row_bytes,
+        )?;
+        launch_mla_cta(
+            backend,
+            f_mla_cta,
+            &MlaCtaArgs {
+                q: p_mla_q,
+                cache: p_latent_cache,
+                slots: p_final_slots,
+                positions: p_final_pos,
+                sel_toks: p_sel_toks,
+                sel_cnt: p_sel_cnt,
+                out: p_cta_out,
+                y: p_cta_y,
+                heads: mla_heads,
+                latent,
+                slot_max_tokens,
+                sel_stride: max_sel_stride,
+                kq_scale,
+                cols: n_slots,
+                write_q8_1: true,
+            },
+        )?;
+        backend
+            .synchronize(StreamHandle::DEFAULT)
+            .map_err(|e| e.to_string())?;
+        assert_f32_bits_eq(
+            "mla_cta_out",
             &read_f32(backend, b_cta_out, ref_mla_out.len())?,
             &ref_mla_out,
         )?;
         assert_u8_eq(
-            "mla_attend_cta_q8_1_y",
-            &read_u8(backend, b_cta_y, ref_cta_y.len())?,
-            &ref_cta_y,
+            "mla_cta_y",
+            &read_u8(backend, b_cta_y, ref_mla_y.len())?,
+            &ref_mla_y,
         )?;
-        assert_f32_bits_eq(
-            "mla_attend_cta_q8_1_noq_out",
-            &read_f32(backend, b_cta_out_noq, ref_mla_out.len())?,
-            &ref_mla_out,
+
+        // 8. Production `latent = 512`: 16-entry `q_reg`, full 16 KiB score tile, all 16 combine
+        //    warps, 10 heads (a full and a partial 8-head CTA), selections up to 61 tokens with
+        //    causal and out-of-slot entries. 2-stage and 8-head paths against `ieee_mla_attend`,
+        //    then a 2-stage scores launch sized too small must raise the overflow status.
+        verify_mla_latent512(
+            backend,
+            host_kind,
+            &mut pool,
+            f_mla_scores,
+            f_mla_combine,
+            f_mla_cta,
         )?;
         Ok(())
     })();
@@ -3201,6 +3297,254 @@ where
     let free_res = free_pool(backend, pool);
     run_res?;
     free_res
+}
+
+struct MlaCtaArgs {
+    q: DevicePtr,
+    cache: DevicePtr,
+    slots: DevicePtr,
+    positions: DevicePtr,
+    sel_toks: DevicePtr,
+    sel_cnt: DevicePtr,
+    out: DevicePtr,
+    y: DevicePtr,
+    heads: usize,
+    latent: usize,
+    slot_max_tokens: usize,
+    sel_stride: usize,
+    kq_scale: f32,
+    cols: usize,
+    write_q8_1: bool,
+}
+
+fn launch_mla_cta<B: Launch>(backend: &mut B, f: FnHandle, a: &MlaCtaArgs) -> Result<(), String> {
+    backend
+        .launch(
+            f,
+            [(a.heads as u32).div_ceil(8), a.cols as u32, 1],
+            [32, 8, 1],
+            0,
+            &[
+                KernelArg::DevPtr(a.q),
+                KernelArg::DevPtr(a.cache),
+                KernelArg::DevPtr(a.slots),
+                KernelArg::DevPtr(a.positions),
+                KernelArg::DevPtr(a.sel_toks),
+                KernelArg::DevPtr(a.sel_cnt),
+                KernelArg::DevPtr(a.out),
+                KernelArg::DevPtr(a.y),
+                KernelArg::U32(a.heads as u32),
+                KernelArg::U32(a.latent as u32),
+                KernelArg::U32(a.slot_max_tokens as u32),
+                KernelArg::U32(a.sel_stride as u32),
+                KernelArg::F32(a.kq_scale),
+                KernelArg::U32(a.cols as u32),
+                KernelArg::U32(u32::from(a.write_q8_1)),
+            ],
+            StreamHandle::DEFAULT,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_lines)]
+fn verify_mla_latent512<B: DeviceAllocator + Launch>(
+    backend: &mut B,
+    host_kind: HostKind,
+    pool: &mut Vec<HostBuffer>,
+    f_scores: FnHandle,
+    f_combine: FnHandle,
+    f_cta: FnHandle,
+) -> Result<(), String> {
+    const HEADS: usize = 10;
+    const LATENT: usize = 512;
+    const SLOTS: usize = 2;
+    const MAX_TOK: usize = 72;
+    const COLS: usize = 3;
+    const SEL_STRIDE: usize = 64;
+    let kq_scale = ieee_rsqrt_f32(576.0);
+    let mut rng = SplitMix64::new(0x4d4c_4135_3132_2027);
+    let slot_ids = [1u32, 0, 1];
+    let positions = [60u32, 33, 17];
+    let mut sel_toks = vec![0u32; COLS * SEL_STRIDE];
+    let mut sel_cnt = [0u32; COLS];
+    // Column 0: every token 0..=60 (61 entries, 8 score tiles). Column 1: every other token up to
+    // 40 (past the position 33 -> causal skips). Column 2: tokens 0..=16 plus 70 (past the slot's
+    // query position) and 71.
+    for (c, list) in [
+        (0..=60u32).collect::<Vec<_>>(),
+        (0..=40u32).step_by(2).collect::<Vec<_>>(),
+        (0..=16u32).chain([70, 71]).collect::<Vec<_>>(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sel_toks[c * SEL_STRIDE..c * SEL_STRIDE + list.len()].copy_from_slice(&list);
+        sel_cnt[c] = list.len() as u32;
+    }
+    let q: Vec<f32> = (0..COLS * HEADS * LATENT)
+        .map(|_| next_f32(&mut rng, 0.6))
+        .collect();
+    let cache: Vec<u16> = (0..SLOTS * MAX_TOK * LATENT)
+        .map(|_| f32_to_f16(next_f32(&mut rng, 0.75)))
+        .collect();
+    let slots: Vec<DsaColumnSlot> = (0..COLS)
+        .map(|c| DsaColumnSlot::new(slot_ids[c] as usize, positions[c] as usize))
+        .collect();
+    let mut want = vec![0.0_f32; COLS * HEADS * LATENT];
+    ieee_mla_attend(
+        &q, &cache, &slots, &sel_toks, &sel_cnt, HEADS, LATENT, MAX_TOK, SEL_STRIDE, kq_scale,
+        &mut want,
+    )
+    .map_err(|e| e.to_string())?;
+    let y_row = q8_1_row_bytes(LATENT).map_err(|e| e.to_string())?;
+    let mut want_y = vec![0u8; COLS * HEADS * y_row];
+    for r in 0..COLS * HEADS {
+        quantize_q8_1_row(
+            &want[r * LATENT..(r + 1) * LATENT],
+            &mut want_y[r * y_row..(r + 1) * y_row],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
+    let cache_bytes: Vec<u8> = cache.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let (_, p_q) = alloc_f32(backend, host_kind, pool, &q)?;
+    let (_, p_cache) = alloc_bytes(backend, host_kind, pool, &cache_bytes)?;
+    let (_, p_slots) = alloc_u32(backend, host_kind, pool, &slot_ids)?;
+    let (_, p_pos) = alloc_u32(backend, host_kind, pool, &positions)?;
+    let (_, p_sel) = alloc_u32(backend, host_kind, pool, &sel_toks)?;
+    let (_, p_cnt) = alloc_u32(backend, host_kind, pool, &sel_cnt)?;
+    let (_, p_scores) = alloc_zeroed(backend, host_kind, pool, COLS * HEADS * SEL_STRIDE * 4)?;
+    let (b_status, p_status) = alloc_zeroed(backend, host_kind, pool, COLS * 4)?;
+    let (b_out2, p_out2) = alloc_zeroed(backend, host_kind, pool, COLS * HEADS * LATENT * 4)?;
+    let (b_y2, p_y2) = alloc_zeroed(backend, host_kind, pool, COLS * HEADS * y_row)?;
+    let (b_out8, p_out8) = alloc_zeroed(backend, host_kind, pool, COLS * HEADS * LATENT * 4)?;
+    let (b_y8, p_y8) = alloc_zeroed(backend, host_kind, pool, COLS * HEADS * y_row)?;
+
+    let launch_scores =
+        |backend: &mut B, max_sel_active: u32, status: DevicePtr| -> Result<(), String> {
+            backend
+                .launch(
+                    f_scores,
+                    [
+                        max_sel_active.div_ceil(8),
+                        (HEADS as u32).div_ceil(8),
+                        COLS as u32,
+                    ],
+                    [32, 8, 1],
+                    0,
+                    &[
+                        KernelArg::DevPtr(p_q),
+                        KernelArg::DevPtr(p_cache),
+                        KernelArg::DevPtr(p_slots),
+                        KernelArg::DevPtr(p_pos),
+                        KernelArg::DevPtr(p_sel),
+                        KernelArg::DevPtr(p_cnt),
+                        KernelArg::DevPtr(p_scores),
+                        KernelArg::DevPtr(status),
+                        KernelArg::U32(HEADS as u32),
+                        KernelArg::U32(LATENT as u32),
+                        KernelArg::U32(MAX_TOK as u32),
+                        KernelArg::U32(SEL_STRIDE as u32),
+                        KernelArg::U32(max_sel_active),
+                        KernelArg::F32(kq_scale),
+                        KernelArg::U32(COLS as u32),
+                    ],
+                    StreamHandle::DEFAULT,
+                )
+                .map_err(|e| e.to_string())
+        };
+    let max_sel_active = positions.iter().copied().max().unwrap_or(0) + 1;
+    launch_scores(backend, max_sel_active, p_status)?;
+    backend
+        .launch(
+            f_combine,
+            [HEADS as u32, COLS as u32, 1],
+            [32, (LATENT / 32) as u32, 1],
+            0,
+            &[
+                KernelArg::DevPtr(p_scores),
+                KernelArg::DevPtr(p_cache),
+                KernelArg::DevPtr(p_slots),
+                KernelArg::DevPtr(p_sel),
+                KernelArg::DevPtr(p_cnt),
+                KernelArg::DevPtr(p_out2),
+                KernelArg::DevPtr(p_y2),
+                KernelArg::U32(HEADS as u32),
+                KernelArg::U32(LATENT as u32),
+                KernelArg::U32(MAX_TOK as u32),
+                KernelArg::U32(SEL_STRIDE as u32),
+                KernelArg::U32(max_sel_active),
+                KernelArg::U32(COLS as u32),
+                KernelArg::U32(1),
+            ],
+            StreamHandle::DEFAULT,
+        )
+        .map_err(|e| e.to_string())?;
+    launch_mla_cta(
+        backend,
+        f_cta,
+        &MlaCtaArgs {
+            q: p_q,
+            cache: p_cache,
+            slots: p_slots,
+            positions: p_pos,
+            sel_toks: p_sel,
+            sel_cnt: p_cnt,
+            out: p_out8,
+            y: p_y8,
+            heads: HEADS,
+            latent: LATENT,
+            slot_max_tokens: MAX_TOK,
+            sel_stride: SEL_STRIDE,
+            kq_scale,
+            cols: COLS,
+            write_q8_1: true,
+        },
+    )?;
+    backend
+        .synchronize(StreamHandle::DEFAULT)
+        .map_err(|e| e.to_string())?;
+    assert_f32_bits_eq(
+        "mla512_2stage_out",
+        &read_f32(backend, b_out2, want.len())?,
+        &want,
+    )?;
+    assert_u8_eq(
+        "mla512_2stage_y",
+        &read_u8(backend, b_y2, want_y.len())?,
+        &want_y,
+    )?;
+    assert_f32_bits_eq(
+        "mla512_cta_out",
+        &read_f32(backend, b_out8, want.len())?,
+        &want,
+    )?;
+    assert_u8_eq(
+        "mla512_cta_y",
+        &read_u8(backend, b_y8, want_y.len())?,
+        &want_y,
+    )?;
+    assert_u8_eq(
+        "mla512_status_in_bounds",
+        &read_u8(backend, b_status, COLS * 4)?,
+        &[0u8; COLS * 4],
+    )?;
+
+    // Column 0 selects 61 tokens and column 1 selects 21: a 24-token grid overflows only col 0.
+    let (b_ov, p_ov) = alloc_zeroed(backend, host_kind, pool, COLS * 4)?;
+    launch_scores(backend, 24, p_ov)?;
+    backend
+        .synchronize(StreamHandle::DEFAULT)
+        .map_err(|e| e.to_string())?;
+    let want_ov: Vec<u8> = [0xffff_fffe_u32, 0, 0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    assert_u8_eq(
+        "mla512_status_overflow",
+        &read_u8(backend, b_ov, COLS * 4)?,
+        &want_ov,
+    )
 }
 
 /// Verifies `GLM_MOE_TILE_UNIT` across all 9 [`IeeeDotWeight`] formats for both
@@ -4219,7 +4563,7 @@ where
                     .launch(
                         f_gu_swiglu,
                         [(FUSED_OUT_DIM / 32) as u32, MOE_PAIRS as u32, 1],
-                        [32, 8, 1],
+                        [32, 16, 1],
                         0,
                         &gusw_args,
                         StreamHandle::DEFAULT,

@@ -139,7 +139,7 @@ pub fn cmd_verify_hip_rtc(args: &[String]) -> Result<(), Box<dyn std::error::Err
     let archs = parse_args(args)?;
     let (major, minor) = hiprtc_version()?;
     let bundle = HipKernelBundle;
-    let compiler = HiprtcCompiler::new();
+    let compiler = HiprtcCompiler::new().without_disk_cache();
     let supported = compiler.targets()?.join(",");
     println!("hipRTC {major}.{minor}, supported wave32 targets: {supported}");
 

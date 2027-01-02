@@ -116,6 +116,7 @@ dependencies = [
 name = "fwe-backend-hip"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "fwe-backend-gpu-kernels",
  "fwe-core",
  "fwe-formats",
