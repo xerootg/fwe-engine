@@ -8,6 +8,7 @@ pub mod disk_cache_os;
 pub mod expert_store;
 pub mod gguf;
 pub mod gguf_writer;
+pub mod image_io;
 pub mod io;
 pub mod model_bundle;
 pub mod packer;

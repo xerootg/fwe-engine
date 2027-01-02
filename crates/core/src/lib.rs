@@ -20,6 +20,7 @@ pub mod glm5;
 pub mod glm5_ffn;
 pub mod glm5_indexer;
 pub mod glm5_mla;
+pub mod glm5_vision;
 pub mod ieee_glm5_ops;
 pub mod ieee_int8_tile;
 pub mod ieee_kda;

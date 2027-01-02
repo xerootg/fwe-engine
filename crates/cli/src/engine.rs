@@ -2401,6 +2401,42 @@ impl ModelLoader for Glm5Loader {
     }
 }
 
+/// Inspector for multimodal projector checkpoints (`general.architecture == "clip"`).
+///
+/// An mmproj file carries a vision encoder, not a text model, so it never loads as an engine;
+/// `inspect-gguf` validates its `glm5v` metadata and tensor directory, and the serving side
+/// pairs it with a text checkpoint.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Glm5vMmprojLoader;
+
+impl ModelLoader for Glm5vMmprojLoader {
+    fn architecture(&self) -> &'static str {
+        "clip"
+    }
+
+    fn load(
+        &self,
+        _checkpoint: ModelCheckpoint,
+        _args: &ModelLoadArgs<'_>,
+    ) -> Result<LoadedParts, Box<dyn std::error::Error>> {
+        Err(
+            "an mmproj checkpoint carries a vision encoder, not a text model; fwe can inspect \
+             it but does not run vision input yet, so load the text model GGUF instead"
+                .into(),
+        )
+    }
+
+    fn inspect_gguf(
+        &self,
+        model_name: &str,
+        gguf: &ShardedGgufFile,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let spec = gguf.extract_glm5v_mmproj_spec()?;
+        crate::print_glm5v_mmproj(model_name, &spec);
+        Ok(())
+    }
+}
+
 /// Loader for Qwen3-Next (`general.architecture == "qwen3next"`) single-file or sharded GGUFs.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Qwen3NextLoader;
@@ -2480,6 +2516,7 @@ impl ModelLoaderRegistry {
         registry.register(Box::new(Qwen4Loader))?;
         registry.register(Box::new(Glm5Loader))?;
         registry.register(Box::new(Qwen3NextLoader))?;
+        registry.register(Box::new(Glm5vMmprojLoader))?;
         Ok(registry)
     }
 
@@ -2671,6 +2708,8 @@ pub(crate) fn load_engine(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::io::Write as _;
+
     use fwe_formats::gguf::{GgufError, GgufFile};
     use fwe_formats::gguf_writer::{GgufKv, write_gguf};
     use fwe_formats::model_bundle::pack_qwen35_model_bundle;
@@ -3908,7 +3947,7 @@ pub(crate) mod tests {
             assert_eq!(
                 load_err,
                 format!(
-                    "unsupported GGUF architecture `{bad_arch}` (known architectures: qwen35, qwen4exp, glm5-next, qwen3next)"
+                    "unsupported GGUF architecture `{bad_arch}` (known architectures: qwen35, qwen4exp, glm5-next, qwen3next, clip)"
                 )
             );
 
@@ -4074,7 +4113,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             nope_err,
-            "unsupported GGUF architecture `nope` (known architectures: qwen35, qwen4exp, glm5-next, qwen3next, custom_arch)"
+            "unsupported GGUF architecture `nope` (known architectures: qwen35, qwen4exp, glm5-next, qwen3next, clip, custom_arch)"
         );
 
         let custom_path = dir.path().join("custom_arch.gguf");
@@ -4108,6 +4147,47 @@ pub(crate) mod tests {
             Err(err) => err.to_string(),
         };
         assert_eq!(dispatched_err, "synthetic loader invoked");
+        Ok(())
+    }
+
+    #[test]
+    fn mmproj_checkpoints_inspect_but_never_load() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mmproj_path = dir.path().join("mmproj.gguf");
+        std::fs::File::create(&mmproj_path)?
+            .write_all(&fwe_glm5_fixture::mmproj::tiny_glm5v_mmproj_gguf()?)?;
+
+        let registry = ModelLoaderRegistry::builtin()?;
+        let sharded = ShardedGgufFile::open(&mmproj_path)?;
+        assert_eq!(sharded.architecture()?, "clip");
+        registry.inspect_gguf("tiny-glm5v-mmproj", &sharded)?;
+
+        let load_err = match registry.load_path(
+            &mmproj_path,
+            EngineLoadOptions {
+                threads: 1,
+                max_seq_len: 16,
+                kv_precision: None,
+                gpu_vram_bytes: 0,
+                gpu_backend: None,
+                glm_prefill_policy: Glm5GpuPrefillPolicy::default(),
+                initial_slots: 1,
+                fpga_cfg: None,
+                use_speculative: false,
+                accel_qsa: true,
+                mmap_release_after_use: false,
+                expert_store: None,
+                allocator: None,
+            },
+        ) {
+            Ok(_) => return Err("mmproj checkpoint unexpectedly loaded as an engine".into()),
+            Err(err) => err.to_string(),
+        };
+        assert_eq!(
+            load_err,
+            "an mmproj checkpoint carries a vision encoder, not a text model; fwe can inspect \
+             it but does not run vision input yet, so load the text model GGUF instead"
+        );
         Ok(())
     }
 }
