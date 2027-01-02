@@ -351,6 +351,7 @@ pub struct UramBarStats {
     pub jobs: u64,
     pub ddr4_expert_hits: u64,
     pub uram_p2p_experts: u64,
+    pub remote_uram_p2p_experts: u64,
     pub engine_cycles: u64,
     pub host_ns: u64,
     pub remote_batches: u64,
@@ -363,6 +364,7 @@ pub struct UramBarStats {
 #[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
 #[derive(Debug)]
 struct EncodedStagePlan {
+    columns: usize,
     stage_len: usize,
     res_readback_end: usize,
     expected_weight_bytes: u64,
@@ -370,16 +372,18 @@ struct EncodedStagePlan {
     res_offsets: Vec<usize>,
 }
 
-/// Validates and encodes a `K = 1` descriptor + `Q8_K` activation batch for `expected_card` into
-/// `stage_buf[..stage_cap]`, targeting engine `stage_axi_base` (`0x8019_8000`) and `res_axi_base`
-/// (`0x801C_0000`) within `res_cap` bytes.
+/// Validates and encodes a `K`-column (`1..=max_columns`) descriptor + `Q8_K` activation batch
+/// for `expected_card` into `stage_buf[..stage_cap]`, targeting engine `stage_axi_base`
+/// (`0x8019_8000`) and `res_axi_base` (`0x801C_0000`) within `res_cap` bytes.
 #[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
 #[allow(clippy::too_many_arguments)]
-fn encode_k1_stage_buffer(
+fn encode_stage_buffer(
     expected_card: FpgaCardId,
     slices: &[EngineWeightSlice],
     act_blocks: &[Q8KBlock],
     nb: usize,
+    columns: usize,
+    max_columns: usize,
     per_job_act: bool,
     queue_depth: usize,
     seq_base: u16,
@@ -390,6 +394,11 @@ fn encode_k1_stage_buffer(
     results_len: usize,
     stage_buf: &mut [u8],
 ) -> Result<EncodedStagePlan, UramBarError> {
+    if columns == 0 || columns > max_columns || columns > usize::from(u8::MAX) {
+        return Err(UramBarError::InvalidBatchGeometry(
+            "column count outside supported FPGA K-column range",
+        ));
+    }
     if slices.len() > queue_depth {
         return Err(UramBarError::InvalidBatchGeometry(
             "slice count exceeds FPGA queue_depth",
@@ -400,28 +409,32 @@ fn encode_k1_stage_buffer(
             nb,
         }));
     }
+    let blocks_per_set = columns.saturating_mul(nb);
     let expected_act_blocks = if per_job_act {
-        slices.len().saturating_mul(nb)
+        slices.len().saturating_mul(blocks_per_set)
     } else {
-        nb
+        blocks_per_set
     };
     if act_blocks.len() < expected_act_blocks {
         return Err(UramBarError::InvalidBatchGeometry(
             "act_blocks shorter than required super-blocks",
         ));
     }
-    let total_out_floats: usize = slices.iter().map(|s| s.rows).sum();
+    let total_out_floats: usize = slices.iter().map(|s| s.rows.saturating_mul(columns)).sum();
     if results_len != total_out_floats {
         return Err(UramBarError::InvalidBatchGeometry(
-            "results_out length does not equal sum of slice rows",
+            "results_out length does not equal sum of slice rows * columns",
         ));
     }
 
     let desc_bytes = slices.len() * QUEUE_DESC_BYTES;
-    let blob_len = activation_blob_len(nb).map_err(UramBarError::Format)?;
+    let single_blob_len = activation_blob_len(nb).map_err(UramBarError::Format)?;
+    let set_blob_len = single_blob_len
+        .checked_mul(columns)
+        .ok_or(UramBarError::Format(FormatError::SizeOverflow))?;
     let n_blobs = if per_job_act { slices.len() } else { 1 };
     let act_start = desc_bytes.next_multiple_of(FPGA_AXI_BEAT_BYTES);
-    let stage_len = (act_start + n_blobs * blob_len).next_multiple_of(FPGA_AXI_BEAT_BYTES);
+    let stage_len = (act_start + n_blobs * set_blob_len).next_multiple_of(FPGA_AXI_BEAT_BYTES);
     let eff_stage_cap = stage_cap.min(stage_buf.len());
     if stage_len > eff_stage_cap {
         return Err(UramBarError::StageOverflow {
@@ -431,13 +444,13 @@ fn encode_k1_stage_buffer(
     }
 
     stage_buf[desc_bytes..act_start].fill(0);
-    let used_end = act_start + n_blobs * blob_len;
+    let used_end = act_start + n_blobs * set_blob_len;
     stage_buf[used_end..stage_len].fill(0);
 
     for b in 0..n_blobs {
-        let src = &act_blocks[b * nb..(b + 1) * nb];
-        let dst_off = act_start + b * blob_len;
-        pack_q8_k_activation_region(src, nb, &mut stage_buf[dst_off..dst_off + blob_len])
+        let src = &act_blocks[b * blocks_per_set..(b + 1) * blocks_per_set];
+        let dst_off = act_start + b * set_blob_len;
+        pack_q8_k_activation_region(src, nb, &mut stage_buf[dst_off..dst_off + set_blob_len])
             .map_err(UramBarError::Format)?;
     }
 
@@ -469,7 +482,7 @@ fn encode_k1_stage_buffer(
         }
         expected_weight_bytes += u64::from(slice.byte_len);
 
-        let res_bytes = (slice.rows * 4).next_multiple_of(FPGA_AXI_BEAT_BYTES);
+        let res_bytes = (slice.rows * columns * 4).next_multiple_of(FPGA_AXI_BEAT_BYTES);
         let res_off = res_cursor;
         res_readback_end = res_off + res_bytes;
         res_cursor = (res_cursor + res_bytes).next_multiple_of(RES_ALIGN);
@@ -482,7 +495,7 @@ fn encode_k1_stage_buffer(
         res_offsets.push(res_off);
 
         let (act_off, load, sel) = if per_job_act {
-            (act_start + i * blob_len, true, (i & 1) == 1)
+            (act_start + i * set_blob_len, true, (i & 1) == 1)
         } else {
             (act_start, i == 0, false)
         };
@@ -493,7 +506,7 @@ fn encode_k1_stage_buffer(
             res_base: res_axi_base + res_off as u32,
             nb: nb as u8,
             act_nb: nb as u8,
-            k: 1,
+            k: columns as u8,
             sel,
             load,
             groups: (slice.rows / FPGA_ROWS_PER_GROUP) as u16,
@@ -503,12 +516,49 @@ fn encode_k1_stage_buffer(
     }
 
     Ok(EncodedStagePlan {
+        columns,
         stage_len,
         res_readback_end,
         expected_weight_bytes,
         total_out_floats,
         res_offsets,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn encode_k1_stage_buffer(
+    expected_card: FpgaCardId,
+    slices: &[EngineWeightSlice],
+    act_blocks: &[Q8KBlock],
+    nb: usize,
+    per_job_act: bool,
+    queue_depth: usize,
+    seq_base: u16,
+    stage_axi_base: u32,
+    stage_cap: usize,
+    res_axi_base: u32,
+    res_cap: usize,
+    results_len: usize,
+    stage_buf: &mut [u8],
+) -> Result<EncodedStagePlan, UramBarError> {
+    encode_stage_buffer(
+        expected_card,
+        slices,
+        act_blocks,
+        nb,
+        1,
+        1,
+        per_job_act,
+        queue_depth,
+        seq_base,
+        stage_axi_base,
+        stage_cap,
+        res_axi_base,
+        res_cap,
+        results_len,
+        stage_buf,
+    )
 }
 
 #[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
@@ -1246,6 +1296,11 @@ mod linux {
             self.stats.uram_p2p_experts = self.stats.uram_p2p_experts.saturating_add(streamed);
         }
 
+        pub fn increment_remote_uram_p2p_experts(&mut self, streamed: u64) {
+            self.stats.remote_uram_p2p_experts =
+                self.stats.remote_uram_p2p_experts.saturating_add(streamed);
+        }
+
         /// Issues a non-posted volatile `MRd` read of the 32-bit word at `word_offset` inside
         /// `BAR4` (`0..URAM_TOTAL_BYTES`) to flush any upstream PCIe root-port posted `MWr`
         /// buffers after a Peer-to-Peer NVMe transfer reports CQ completion.
@@ -1438,15 +1493,63 @@ mod linux {
             if byte_len == 0 {
                 return Ok(());
             }
-            if !byte_len.is_multiple_of(FPGA_AXI_BEAT_BYTES) || byte_len > URAM_STREAM_WEIGHT_BYTES
-            {
-                return Err(UramBarError::InvalidBatchGeometry(
-                    "remote URAM forward length must be 32-byte aligned within URAM_STREAM_WEIGHT_BYTES",
-                ));
-            }
             self.ensure_idle()?;
             self.ensure_remote_idle()?;
-            self.remote_axi_write(URAM_AXI_BASE, URAM_AXI_BASE, byte_len as u32)
+            self.start_forward_bar4_uram_span_to_remote(0, 0, byte_len)?;
+            self.finish_forward_bar4_uram_to_remote()
+        }
+
+        /// Launches an asynchronous `100G` hardware DMA (`REM_OP_AXI_WRITE`) forwarding
+        /// `[local_uram_offset .. local_uram_offset + byte_len)` from Card #0's UltraRAM Port B
+        /// (`0x8000_0000`) into Card #1's UltraRAM (`0x8000_0000 + remote_uram_offset`), returning
+        /// immediately so the host can concurrently stream the next matrix into a disjoint `BAR4`
+        /// Port A range from NVMe Peer-to-Peer.
+        pub fn start_forward_bar4_uram_span_to_remote(
+            &mut self,
+            local_uram_offset: usize,
+            remote_uram_offset: usize,
+            byte_len: usize,
+        ) -> Result<(), UramBarError> {
+            if self.remote_peer.is_none() {
+                return Err(UramBarError::RemotePeerUnavailable);
+            }
+            if byte_len == 0
+                || !local_uram_offset.is_multiple_of(FPGA_AXI_BEAT_BYTES)
+                || !remote_uram_offset.is_multiple_of(FPGA_AXI_BEAT_BYTES)
+                || !byte_len.is_multiple_of(FPGA_AXI_BEAT_BYTES)
+                || local_uram_offset
+                    .checked_add(byte_len)
+                    .is_none_or(|end| end > URAM_STREAM_WEIGHT_BYTES)
+                || remote_uram_offset
+                    .checked_add(byte_len)
+                    .is_none_or(|end| end > URAM_STREAM_WEIGHT_BYTES)
+            {
+                return Err(UramBarError::InvalidBatchGeometry(
+                    "remote URAM span must be non-empty, 32-byte aligned, and within URAM_STREAM_WEIGHT_BYTES",
+                ));
+            }
+            self.ensure_remote_bridge_idle(bridge_op::AXI_WRITE)?;
+            self.write_qsfp_reg(
+                qsfp_reg::REM_LOC_ADDR,
+                URAM_AXI_BASE + local_uram_offset as u32,
+            );
+            self.write_qsfp_reg(
+                qsfp_reg::REM_REM_ADDR,
+                URAM_AXI_BASE + remote_uram_offset as u32,
+            );
+            self.write_qsfp_reg(qsfp_reg::REM_BYTE_LEN, byte_len as u32);
+            self.bridge_poisoned_in_flight = true;
+            self.write_qsfp_reg(qsfp_reg::REM_CTRL, REM_CTRL_START | REM_OP_AXI_WRITE);
+            Ok(())
+        }
+
+        /// Waits for an in-flight `start_forward_bar4_uram_span_to_remote` transfer to complete.
+        pub fn finish_forward_bar4_uram_to_remote(&mut self) -> Result<(), UramBarError> {
+            if !self.bridge_poisoned_in_flight {
+                return Ok(());
+            }
+            self.wait_remote_bridge_cmd(bridge_op::AXI_WRITE, DEFAULT_BATCH_TIMEOUT)?;
+            Ok(())
         }
 
         fn ensure_idle(&mut self) -> Result<(), UramBarError> {
@@ -1870,8 +1973,27 @@ mod linux {
             per_job_act: bool,
             results_out: &mut [f32],
         ) -> Result<(), UramBarError> {
+            self.execute_slices(slices, act_blocks, nb, 1, per_job_act, results_out)
+        }
+
+        /// Executes a batch of `columns` (`1..=job_columns`) matrix-vector slices on local Card #0,
+        /// writing row-major `rows * columns` floats (`row * columns + col`) per slice.
+        pub fn execute_slices(
+            &mut self,
+            slices: &[EngineWeightSlice],
+            act_blocks: &[Q8KBlock],
+            nb: usize,
+            columns: usize,
+            per_job_act: bool,
+            results_out: &mut [f32],
+        ) -> Result<(), UramBarError> {
             let t0 = Instant::now();
             if slices.is_empty() {
+                if !results_out.is_empty() {
+                    return Err(UramBarError::InvalidBatchGeometry(
+                        "results_out non-empty when slices is empty",
+                    ));
+                }
                 return Ok(());
             }
             self.ensure_idle()?;
@@ -1879,11 +2001,13 @@ mod linux {
             let stage_axi_base = URAM_AXI_BASE + URAM_STAGE_BAR4_OFFSET as u32;
             let res_axi_base = URAM_AXI_BASE + URAM_RES_BAR4_OFFSET as u32;
             let seq_base = self.seq_next;
-            let plan = encode_k1_stage_buffer(
+            let plan = encode_stage_buffer(
                 FpgaCardId::Local,
                 slices,
                 act_blocks,
                 nb,
+                columns,
+                self.job_columns,
                 per_job_act,
                 self.queue_depth,
                 seq_base,
@@ -1930,6 +2054,37 @@ mod linux {
             local_results_out: &mut [f32],
             remote_results_out: &mut [f32],
         ) -> Result<(), UramBarError> {
+            self.execute_dual_slices(
+                local_slices,
+                local_act_blocks,
+                1,
+                remote_slices,
+                remote_act_blocks,
+                1,
+                nb,
+                per_job_act,
+                local_results_out,
+                remote_results_out,
+            )
+        }
+
+        /// Executes `local_columns`-wide slices on Card #0 (`1..=job_columns`) concurrently with
+        /// `remote_columns`-wide slices on `100G`-attached Card #1 (`1..=remote_job_columns`),
+        /// writing row-major `rows * columns` floats (`row * columns + col`) per slice.
+        #[allow(clippy::too_many_arguments)]
+        pub fn execute_dual_slices(
+            &mut self,
+            local_slices: &[EngineWeightSlice],
+            local_act_blocks: &[Q8KBlock],
+            local_columns: usize,
+            remote_slices: &[EngineWeightSlice],
+            remote_act_blocks: &[Q8KBlock],
+            remote_columns: usize,
+            nb: usize,
+            per_job_act: bool,
+            local_results_out: &mut [f32],
+            remote_results_out: &mut [f32],
+        ) -> Result<(), UramBarError> {
             if local_slices.is_empty() && !local_results_out.is_empty() {
                 return Err(UramBarError::InvalidBatchGeometry(
                     "local_results_out non-empty when local_slices is empty",
@@ -1941,10 +2096,11 @@ mod linux {
                         "remote_results_out non-empty when remote_slices is empty",
                     ));
                 }
-                return self.execute_k1_slices(
+                return self.execute_slices(
                     local_slices,
                     local_act_blocks,
                     nb,
+                    local_columns,
                     per_job_act,
                     local_results_out,
                 );
@@ -1956,12 +2112,12 @@ mod linux {
             // mirror halves that overlap a single-card batch's full staging/result arenas.
             self.ensure_idle()?;
             self.ensure_remote_idle()?;
-            let (rem_q_depth, rem_seq_base) = {
+            let (rem_q_depth, rem_k_max, rem_seq_base) = {
                 let peer = self
                     .remote_peer
                     .as_ref()
                     .ok_or(UramBarError::RemotePeerUnavailable)?;
-                (peer.queue_depth, peer.seq_next)
+                (peer.queue_depth, peer.job_columns, peer.seq_next)
             };
 
             let engine_stage_axi = URAM_AXI_BASE + URAM_STAGE_BAR4_OFFSET as u32;
@@ -1971,11 +2127,13 @@ mod linux {
 
             let loc_seq_base = self.seq_next;
             let loc_plan = if !local_slices.is_empty() {
-                let p = encode_k1_stage_buffer(
+                let p = encode_stage_buffer(
                     FpgaCardId::Local,
                     local_slices,
                     local_act_blocks,
                     nb,
+                    local_columns,
+                    self.job_columns,
                     per_job_act,
                     self.queue_depth,
                     loc_seq_base,
@@ -1997,11 +2155,13 @@ mod linux {
                 None
             };
 
-            let rem_plan = encode_k1_stage_buffer(
+            let rem_plan = encode_stage_buffer(
                 FpgaCardId::RemotePeer,
                 remote_slices,
                 remote_act_blocks,
                 nb,
+                remote_columns,
+                rem_k_max,
                 per_job_act,
                 rem_q_depth,
                 rem_seq_base,
@@ -2210,11 +2370,12 @@ mod linux {
             let res_buf = self.res_scratch.as_slice();
             let mut out_cursor = 0usize;
             for (slice, &res_off) in slices.iter().zip(&plan.res_offsets) {
-                let raw_words = &res_buf[res_off..res_off + slice.rows * 4];
+                let n_floats = slice.rows * plan.columns;
+                let raw_words = &res_buf[res_off..res_off + n_floats * 4];
                 for (r, chunk) in raw_words.as_chunks::<4>().0.iter().enumerate() {
                     results_out[out_cursor + r] = f32::from_le_bytes(*chunk);
                 }
-                out_cursor += slice.rows;
+                out_cursor += n_floats;
             }
 
             Ok(u64::from(self.read_reg(reg::CYC_TOTAL)))
@@ -2334,11 +2495,12 @@ mod linux {
             let res_buf = self.remote_res_scratch.as_slice();
             let mut out_cursor = 0usize;
             for (slice, &res_off) in slices.iter().zip(&plan.res_offsets) {
-                let raw_words = &res_buf[res_off..res_off + slice.rows * 4];
+                let n_floats = slice.rows * plan.columns;
+                let raw_words = &res_buf[res_off..res_off + n_floats * 4];
                 for (r, chunk) in raw_words.as_chunks::<4>().0.iter().enumerate() {
                     results_out[out_cursor + r] = f32::from_le_bytes(*chunk);
                 }
-                out_cursor += slice.rows;
+                out_cursor += n_floats;
             }
 
             Ok(u64::from(self.remote_read_engine_reg(reg::CYC_TOTAL)?))
@@ -2871,6 +3033,55 @@ mod linux {
             assert_eq!(card.borrow().writes.len(), writes);
             Ok(())
         }
+
+        #[test]
+        fn async_uram_span_forward_validates_bounds_and_drains_poisoned_bridge() -> TestResult {
+            let (card, mut engine) = bring_up(ScriptedCard::linked_pair())?;
+
+            // Zero-length, misaligned, or out-of-window spans are rejected before any BAR0 write.
+            let writes_before = card.borrow().writes.len();
+            assert!(matches!(
+                engine.start_forward_bar4_uram_span_to_remote(0, 0, 0),
+                Err(UramBarError::InvalidBatchGeometry(_))
+            ));
+            assert!(matches!(
+                engine.start_forward_bar4_uram_span_to_remote(16, 0, 64),
+                Err(UramBarError::InvalidBatchGeometry(_))
+            ));
+            assert!(matches!(
+                engine.start_forward_bar4_uram_span_to_remote(0, 16, 64),
+                Err(UramBarError::InvalidBatchGeometry(_))
+            ));
+            assert!(matches!(
+                engine.start_forward_bar4_uram_span_to_remote(0, 0, 48),
+                Err(UramBarError::InvalidBatchGeometry(_))
+            ));
+            assert!(matches!(
+                engine.start_forward_bar4_uram_span_to_remote(0, 0, URAM_STREAM_WEIGHT_BYTES + 32),
+                Err(UramBarError::InvalidBatchGeometry(_))
+            ));
+            assert_eq!(card.borrow().writes.len(), writes_before);
+
+            // Valid span kick sets `bridge_poisoned_in_flight`, and `finish_forward_bar4_uram_to_remote`
+            // clears it cleanly once `REM_STATUS_DONE` is observed.
+            engine.start_forward_bar4_uram_span_to_remote(0x8_8000, 0x8_8000, 0x8_8000)?;
+            engine.finish_forward_bar4_uram_to_remote()?;
+            // Second `finish` when idle is a no-op.
+            let writes_after = card.borrow().writes.len();
+            engine.finish_forward_bar4_uram_to_remote()?;
+            assert_eq!(card.borrow().writes.len(), writes_after);
+
+            // If an async span forward is left stuck in-flight, `write_bar4_fenced` refuses buffer
+            // reuse until `abort_and_drain_remote_bridge` drains the bridge, and `Drop` aborts if
+            // still stuck.
+            card.borrow_mut().busy_after_start = Busy::Stuck;
+            engine.start_forward_bar4_uram_span_to_remote(0, 0, 64)?;
+            assert!(refuses_bar4_reuse(&mut engine, 0));
+            let aborts = card.borrow().aborts();
+            drop(engine);
+            assert_eq!(card.borrow().aborts(), aborts + 1);
+            Ok(())
+        }
     }
 }
 
@@ -2996,11 +3207,28 @@ impl UramBarEngine {
         match self.0 {}
     }
 
+    pub fn increment_remote_uram_p2p_experts(&mut self, _streamed: u64) {
+        match self.0 {}
+    }
+
     pub fn fence_bar4_p2p_landing(&self, _word_offset: usize) -> Result<u32, UramBarError> {
         match self.0 {}
     }
 
     pub fn forward_bar4_uram_to_remote(&mut self, _byte_len: usize) -> Result<(), UramBarError> {
+        match self.0 {}
+    }
+
+    pub fn start_forward_bar4_uram_span_to_remote(
+        &mut self,
+        _local_uram_offset: usize,
+        _remote_uram_offset: usize,
+        _byte_len: usize,
+    ) -> Result<(), UramBarError> {
+        match self.0 {}
+    }
+
+    pub fn finish_forward_bar4_uram_to_remote(&mut self) -> Result<(), UramBarError> {
         match self.0 {}
     }
 
@@ -3083,6 +3311,18 @@ impl UramBarEngine {
         match self.0 {}
     }
 
+    pub fn execute_slices(
+        &mut self,
+        _slices: &[EngineWeightSlice],
+        _act_blocks: &[Q8KBlock],
+        _nb: usize,
+        _columns: usize,
+        _per_job_act: bool,
+        _results_out: &mut [f32],
+    ) -> Result<(), UramBarError> {
+        match self.0 {}
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn execute_dual_k1_slices(
         &mut self,
@@ -3090,6 +3330,23 @@ impl UramBarEngine {
         _local_act_blocks: &[Q8KBlock],
         _remote_slices: &[EngineWeightSlice],
         _remote_act_blocks: &[Q8KBlock],
+        _nb: usize,
+        _per_job_act: bool,
+        _local_results_out: &mut [f32],
+        _remote_results_out: &mut [f32],
+    ) -> Result<(), UramBarError> {
+        match self.0 {}
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_dual_slices(
+        &mut self,
+        _local_slices: &[EngineWeightSlice],
+        _local_act_blocks: &[Q8KBlock],
+        _local_columns: usize,
+        _remote_slices: &[EngineWeightSlice],
+        _remote_act_blocks: &[Q8KBlock],
+        _remote_columns: usize,
         _nb: usize,
         _per_job_act: bool,
         _local_results_out: &mut [f32],
@@ -3221,6 +3478,94 @@ mod tests {
             cross_err,
             Err(UramBarError::InvalidBatchGeometry(_))
         ));
+
+        // Multi-column (`K = 1..=4`) encoding fits inside the 80 KiB dual-card stage halves and
+        // 128 KiB dual-card result halves for both 2-slice `gate+up` (`512` rows each) and
+        // 1-slice `down` (`2048` rows), and rejects `columns == 0` or `columns > max_columns`.
+        let loc_down = EngineWeightSlice::in_uram(0x11_0000, 2048, 2)?;
+        let acts_4col_gu = vec![zero_q8; 4 * 8];
+        let acts_4col_dn = vec![zero_q8; 4 * 2];
+        for k_cols in 1..=4 {
+            let gu_plan = encode_stage_buffer(
+                FpgaCardId::Local,
+                &[loc_gate, loc_up],
+                &acts_4col_gu[..k_cols * 8],
+                8,
+                k_cols,
+                4,
+                false,
+                512,
+                30,
+                stage_axi,
+                URAM_DUAL_STAGE_HALF_BYTES,
+                res_axi,
+                URAM_DUAL_RES_HALF_BYTES,
+                2 * 512 * k_cols,
+                &mut loc_stage,
+            )?;
+            assert_eq!(gu_plan.columns, k_cols);
+            assert_eq!(gu_plan.total_out_floats, 1024 * k_cols);
+
+            let dn_plan = encode_stage_buffer(
+                FpgaCardId::Local,
+                &[loc_down],
+                &acts_4col_dn[..k_cols * 2],
+                2,
+                k_cols,
+                4,
+                false,
+                512,
+                40,
+                stage_axi,
+                URAM_DUAL_STAGE_HALF_BYTES,
+                res_axi,
+                URAM_DUAL_RES_HALF_BYTES,
+                2048 * k_cols,
+                &mut loc_stage,
+            )?;
+            assert_eq!(dn_plan.columns, k_cols);
+            assert_eq!(dn_plan.total_out_floats, 2048 * k_cols);
+        }
+        assert!(
+            encode_stage_buffer(
+                FpgaCardId::Local,
+                &[loc_gate],
+                &acts_4col_gu,
+                8,
+                0,
+                4,
+                false,
+                512,
+                30,
+                stage_axi,
+                URAM_DUAL_STAGE_HALF_BYTES,
+                res_axi,
+                URAM_DUAL_RES_HALF_BYTES,
+                0,
+                &mut loc_stage,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_stage_buffer(
+                FpgaCardId::Local,
+                &[loc_gate],
+                &[zero_q8; 5 * 8],
+                8,
+                5,
+                4,
+                false,
+                512,
+                30,
+                stage_axi,
+                URAM_DUAL_STAGE_HALF_BYTES,
+                res_axi,
+                URAM_DUAL_RES_HALF_BYTES,
+                512 * 5,
+                &mut loc_stage,
+            )
+            .is_err()
+        );
         Ok(())
     }
 

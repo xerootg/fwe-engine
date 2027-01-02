@@ -930,7 +930,7 @@ fn execute_descriptor(
 }
 
 #[cfg(target_os = "linux")]
-fn pin_current_thread_to_cpu(cpu: usize) -> Result<(), FpgaError> {
+pub fn pin_current_thread_to_cpu(cpu: usize) -> Result<(), FpgaError> {
     type CpuMaskWord = core::ffi::c_ulong;
     const WORD_BITS: usize = CpuMaskWord::BITS as usize;
     const CPU_SETSIZE: usize = 1024;
@@ -966,7 +966,7 @@ fn pin_current_thread_to_cpu(cpu: usize) -> Result<(), FpgaError> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn pin_current_thread_to_cpu(cpu: usize) -> Result<(), FpgaError> {
+pub fn pin_current_thread_to_cpu(cpu: usize) -> Result<(), FpgaError> {
     Err(FpgaError::InvalidCpuAffinity {
         cpu,
         source: std::io::Error::new(

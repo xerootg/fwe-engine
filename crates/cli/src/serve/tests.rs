@@ -15105,9 +15105,15 @@ fn disk_prompt_cache_compatibility_key_fallback_chain_and_coherence_invariants()
         .with_max_k(8)?
         .with_prefill_tiles(false)
         .placement_fingerprint();
+    let fp_e = crate::gguf_model::FpgaSplitConfig::simulated(0.5)?
+        .with_max_k(8)?
+        .with_prefill_tiles(true)
+        .with_sram_only(true)
+        .placement_fingerprint();
     assert_ne!(fp_a, fp_b);
     assert_ne!(fp_a, fp_c);
     assert_ne!(fp_a, fp_d);
+    assert_ne!(fp_a, fp_e);
 
     let (_dir, shard) = crate::qwen4_model::tests::make_synthetic_two_shard_qwen4(false)?;
 

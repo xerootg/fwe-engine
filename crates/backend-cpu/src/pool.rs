@@ -16,7 +16,7 @@ use fwe_core::config::AttentionSpec;
 use fwe_core::cptc::{cptc_row_bytes, dot_cptc_row_k_columns};
 use fwe_core::ggml_quant::QuantType;
 use fwe_core::ops::silu;
-use fwe_core::quant::{Iq4XsBlock, Q8KBlock, QK_K};
+use fwe_core::quant::{IQ4_XS_BLOCK_BYTES, Iq4XsBlock, Q8KBlock, QK_K};
 use fwe_core::tensor::MAX_BATCH_COLUMNS;
 
 use crate::MoeExpertMatrix;
@@ -53,14 +53,46 @@ enum MoeMatrixPtr {
     Iq4Xs {
         ptr: *const Iq4XsBlock,
         len: usize,
+        rows_per_expert: usize,
+        sb_per_row: usize,
+    },
+    Iq4XsRecords {
+        records_ptr: *const &'static [u8],
+        num_experts: usize,
+        byte_offset: usize,
         sb_per_row: usize,
     },
     Mixed {
         qtype: QuantType,
         ptr: *const u8,
         len: usize,
+        rows_per_expert: usize,
         row_bytes: usize,
     },
+    MixedRecords {
+        qtype: QuantType,
+        records_ptr: *const &'static [u8],
+        num_experts: usize,
+        byte_offset: usize,
+        row_bytes: usize,
+    },
+}
+
+impl MoeMatrixPtr {
+    #[inline]
+    const fn is_iq4_xs(&self) -> bool {
+        matches!(self, Self::Iq4Xs { .. } | Self::Iq4XsRecords { .. })
+    }
+
+    #[inline]
+    const fn iq4_xs_sb_per_row(&self) -> Option<usize> {
+        match *self {
+            Self::Iq4Xs { sb_per_row, .. } | Self::Iq4XsRecords { sb_per_row, .. } => {
+                Some(sb_per_row)
+            }
+            Self::Mixed { .. } | Self::MixedRecords { .. } => None,
+        }
+    }
 }
 
 /// Payload describing either AVX2 IQ4_XS x Q8_K, mixed GGML quant, CPTC, GQA, fused MoE, or
@@ -119,10 +151,8 @@ enum TaskPayload {
     },
     MoeGateUpSwiglu {
         gate: MoeMatrixPtr,
-        gate_expert_rows: usize,
         gate_row_offset: usize,
         up: MoeMatrixPtr,
-        up_expert_rows: usize,
         up_row_offset: usize,
         in_dim: usize,
         ff: usize,
@@ -136,7 +166,6 @@ enum TaskPayload {
     MoeDownWeightedSum {
         down: MoeMatrixPtr,
         ff: usize,
-        out_dim: usize,
         expert_indices_ptr: *const usize,
         expert_weights_ptr: *const f32,
         top_k: usize,
@@ -149,10 +178,8 @@ enum TaskPayload {
     },
     MoeBatchGateUpSwiglu {
         gate: MoeMatrixPtr,
-        gate_expert_rows: usize,
         gate_row_offset: usize,
         up: MoeMatrixPtr,
-        up_expert_rows: usize,
         up_row_offset: usize,
         in_dim: usize,
         ff: usize,
@@ -182,6 +209,22 @@ enum TaskPayload {
         slot_ids_ptr: *const u32,
         total_slots: usize,
         expert_weights_ptr: *const f32,
+        hidden_f32_ptr: *const f32,
+        hidden_f32_len: usize,
+        hidden_q8k_ptr: *const Q8KBlock,
+        hidden_q8k_len: usize,
+        use_avx2: bool,
+    },
+    MoeBatchSubsetDownSlots {
+        down: MoeMatrixPtr,
+        ff: usize,
+        out_dim: usize,
+        unique_experts_ptr: *const usize,
+        n_uniq: usize,
+        group_offsets_ptr: *const usize,
+        group_slots_ptr: *const usize,
+        slot_ids_ptr: *const u32,
+        active_slots: usize,
         hidden_f32_ptr: *const f32,
         hidden_f32_len: usize,
         hidden_q8k_ptr: *const Q8KBlock,
@@ -956,8 +999,7 @@ impl RowWorkerPool {
         }
         let gate = validate_moe_matrix(gate_mat, in_dim, gate_expert_rows, num_experts)?;
         let up = validate_moe_matrix(up_mat, in_dim, up_expert_rows, num_experts)?;
-        let needs_q8k =
-            matches!(gate, MoeMatrixPtr::Iq4Xs { .. }) || matches!(up, MoeMatrixPtr::Iq4Xs { .. });
+        let needs_q8k = gate.is_iq4_xs() || up.is_iq4_xs();
         let (x_q8k_ptr, x_q8k_len) = if needs_q8k {
             let req_sb = in_dim / QK_K;
             let q = x_q8k.ok_or(BackendError::InvalidCapability(
@@ -982,10 +1024,8 @@ impl RowWorkerPool {
         let task = DispatchTask {
             payload: TaskPayload::MoeGateUpSwiglu {
                 gate,
-                gate_expert_rows,
                 gate_row_offset,
                 up,
-                up_expert_rows,
                 up_row_offset,
                 in_dim,
                 ff,
@@ -1073,8 +1113,8 @@ impl RowWorkerPool {
             });
         }
         let down = validate_moe_matrix(down_mat, ff, out_dim, num_experts)?;
-        let (hidden_q8k_ptr, hidden_q8k_len, sb_per_slot) = match down {
-            MoeMatrixPtr::Iq4Xs { sb_per_row, .. } => {
+        let (hidden_q8k_ptr, hidden_q8k_len, sb_per_slot) = match down.iq4_xs_sb_per_row() {
+            Some(sb_per_row) => {
                 let req_sb =
                     top_k
                         .checked_mul(sb_per_row)
@@ -1092,7 +1132,7 @@ impl RowWorkerPool {
                 }
                 (q.as_ptr(), req_sb, sb_per_row)
             }
-            MoeMatrixPtr::Mixed { .. } => (core::ptr::null(), 0, 0),
+            None => (core::ptr::null(), 0, 0),
         };
 
         let active_threads = self.num_threads.min(out_dim / MIN_ROWS_PER_WORKER).max(1);
@@ -1101,7 +1141,6 @@ impl RowWorkerPool {
             payload: TaskPayload::MoeDownWeightedSum {
                 down,
                 ff,
-                out_dim,
                 expert_indices_ptr: expert_indices.as_ptr(),
                 expert_weights_ptr: expert_weights.as_ptr(),
                 top_k,
@@ -1224,8 +1263,7 @@ impl RowWorkerPool {
         }
         let gate = validate_moe_matrix(gate_mat, in_dim, gate_expert_rows, num_experts)?;
         let up = validate_moe_matrix(up_mat, in_dim, up_expert_rows, num_experts)?;
-        let needs_q8k =
-            matches!(gate, MoeMatrixPtr::Iq4Xs { .. }) || matches!(up, MoeMatrixPtr::Iq4Xs { .. });
+        let needs_q8k = gate.is_iq4_xs() || up.is_iq4_xs();
         let (x_q8k_ptr, x_q8k_len) = if needs_q8k {
             let sb = in_dim / QK_K;
             let req = k
@@ -1257,10 +1295,8 @@ impl RowWorkerPool {
         let task = DispatchTask {
             payload: TaskPayload::MoeBatchGateUpSwiglu {
                 gate,
-                gate_expert_rows,
                 gate_row_offset,
                 up,
-                up_expert_rows,
                 up_row_offset,
                 in_dim,
                 ff,
@@ -1382,8 +1418,8 @@ impl RowWorkerPool {
         }
         let down = validate_moe_matrix(down_mat, ff, out_dim, num_experts)?;
         let (hidden_q8k_ptr, hidden_q8k_len) =
-            match down {
-                MoeMatrixPtr::Iq4Xs { sb_per_row, .. } => {
+            match down.iq4_xs_sb_per_row() {
+                Some(sb_per_row) => {
                     let req = total_slots.checked_mul(sb_per_row).ok_or(
                         BackendError::InvalidCapability("MoE batch hidden Q8_K overflow"),
                     )?;
@@ -1398,7 +1434,7 @@ impl RowWorkerPool {
                     }
                     (q.as_ptr(), req)
                 }
-                MoeMatrixPtr::Mixed { .. } => (core::ptr::null(), 0),
+                None => (core::ptr::null(), 0),
             };
 
         let active_threads = self.num_threads.min(out_dim / MIN_ROWS_PER_WORKER).max(1);
@@ -1435,6 +1471,306 @@ impl RowWorkerPool {
             } else {
                 Err(BackendError::InvalidCapability(
                     "batched MoE down execution or finiteness check failed",
+                ))
+            };
+        }
+        self.dispatch_task(task)
+    }
+
+    /// Executes K-column expert-grouped MoE `gate + up + SwiGLU` over a subset of routed slots
+    /// (`group_slots.len() <= k * top_k`), writing `hidden_out[slot * ff + r]` only for the slots
+    /// in `group_slots`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_moe_subset_gate_up_swiglu(
+        &mut self,
+        gate_mat: MoeExpertMatrix<'_>,
+        gate_expert_rows: usize,
+        gate_row_offset: usize,
+        up_mat: MoeExpertMatrix<'_>,
+        up_expert_rows: usize,
+        up_row_offset: usize,
+        in_dim: usize,
+        ff: usize,
+        num_experts: usize,
+        k: usize,
+        top_k: usize,
+        unique_experts: &[usize],
+        group_offsets: &[usize],
+        group_slots: &[usize],
+        slot_cols: &[u32],
+        x_f32: &[f32],
+        x_q8k: Option<&[Q8KBlock]>,
+        use_avx2: bool,
+        hidden_out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        if group_slots.is_empty() {
+            return Ok(());
+        }
+        if k == 0 || top_k == 0 || ff == 0 || in_dim == 0 || num_experts == 0 {
+            return Err(BackendError::InvalidCapability(
+                "invalid geometry for subset MoE gate+up dispatch",
+            ));
+        }
+        let total_slots = k
+            .checked_mul(top_k)
+            .ok_or(BackendError::InvalidCapability("MoE subset slot overflow"))?;
+        validate_moe_subset_groups(
+            unique_experts,
+            group_offsets,
+            group_slots,
+            total_slots,
+            num_experts,
+        )?;
+        let active_slots = group_slots.len();
+        if slot_cols.len() < active_slots {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: active_slots,
+                actual: slot_cols.len(),
+            });
+        }
+        if slot_cols[..active_slots]
+            .iter()
+            .zip(group_slots)
+            .any(|(&c, &s)| c as usize != s / top_k)
+        {
+            return Err(BackendError::InvalidCapability(
+                "MoE subset slot_cols map disagrees with the slot CSR",
+            ));
+        }
+        let expected_x = k
+            .checked_mul(in_dim)
+            .ok_or(BackendError::InvalidCapability("MoE subset x overflow"))?;
+        if x_f32.len() != expected_x {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: expected_x,
+                actual: x_f32.len(),
+            });
+        }
+        let expected_hidden =
+            total_slots
+                .checked_mul(ff)
+                .ok_or(BackendError::InvalidCapability(
+                    "MoE subset hidden overflow",
+                ))?;
+        if hidden_out.len() != expected_hidden {
+            return Err(BackendError::OutputSliceLengthMismatch {
+                expected: expected_hidden,
+                actual: hidden_out.len(),
+            });
+        }
+        if gate_row_offset
+            .checked_add(ff)
+            .is_none_or(|e| e > gate_expert_rows)
+            || up_row_offset
+                .checked_add(ff)
+                .is_none_or(|e| e > up_expert_rows)
+        {
+            return Err(BackendError::InvalidCapability(
+                "subset MoE gate+up row offset exceeds expert height",
+            ));
+        }
+        let gate = validate_moe_matrix(gate_mat, in_dim, gate_expert_rows, num_experts)?;
+        let up = validate_moe_matrix(up_mat, in_dim, up_expert_rows, num_experts)?;
+        let needs_q8k = gate.is_iq4_xs() || up.is_iq4_xs();
+        let (x_q8k_ptr, x_q8k_len) = if needs_q8k {
+            let sb = in_dim / QK_K;
+            let req = k
+                .checked_mul(sb)
+                .ok_or(BackendError::InvalidCapability("MoE subset Q8_K overflow"))?;
+            let q = x_q8k.ok_or(BackendError::InvalidCapability(
+                "missing Q8_K activation buffer for IQ4_XS subset MoE gate+up",
+            ))?;
+            if q.len() < req {
+                return Err(BackendError::ActivationSliceLengthMismatch {
+                    expected: req,
+                    actual: q.len(),
+                });
+            }
+            (q.as_ptr(), req)
+        } else {
+            (core::ptr::null(), 0)
+        };
+
+        let n_uniq = unique_experts.len();
+        let total_items = n_uniq
+            .checked_mul(ff)
+            .ok_or(BackendError::InvalidCapability("MoE subset item overflow"))?;
+        let active_threads = self
+            .num_threads
+            .min(total_items / MIN_ROWS_PER_WORKER)
+            .max(1);
+
+        let task = DispatchTask {
+            payload: TaskPayload::MoeBatchGateUpSwiglu {
+                gate,
+                gate_row_offset,
+                up,
+                up_row_offset,
+                in_dim,
+                ff,
+                first_row: 0,
+                unique_experts_ptr: unique_experts.as_ptr(),
+                n_uniq,
+                group_offsets_ptr: group_offsets.as_ptr(),
+                group_slots_ptr: group_slots.as_ptr(),
+                slot_cols_ptr: slot_cols.as_ptr(),
+                total_slots: active_slots,
+                x_f32_ptr: x_f32.as_ptr(),
+                x_f32_len: expected_x,
+                x_q8k_ptr,
+                x_q8k_len,
+                use_avx2,
+            },
+            output_ptr: hidden_out.as_mut_ptr(),
+            total_rows: total_items,
+            k,
+            active_threads,
+        };
+        if active_threads <= 1 || self.threads.is_empty() {
+            // SAFETY: all pointers, disjoint slot CSR partitions, and lengths were validated above.
+            let ok = unsafe { run_worker_slice(&task, 0, total_items) };
+            return if ok {
+                Ok(())
+            } else {
+                Err(BackendError::InvalidCapability(
+                    "subset MoE gate+up SwiGLU execution or finiteness check failed",
+                ))
+            };
+        }
+        self.dispatch_task(task)
+    }
+
+    /// Executes K-column expert-grouped MoE `down` projection over a subset of routed slots
+    /// (`group_slots.len() <= k * top_k`), writing unweighted `slot_down_out[slot * out_dim + row]`
+    /// for each slot in `group_slots`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_moe_subset_down_slots(
+        &mut self,
+        down_mat: MoeExpertMatrix<'_>,
+        ff: usize,
+        out_dim: usize,
+        num_experts: usize,
+        k: usize,
+        top_k: usize,
+        unique_experts: &[usize],
+        group_offsets: &[usize],
+        group_slots: &[usize],
+        slot_ids: &[u32],
+        hidden_f32: &[f32],
+        hidden_q8k: Option<&[Q8KBlock]>,
+        use_avx2: bool,
+        slot_down_out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        if group_slots.is_empty() {
+            return Ok(());
+        }
+        if k == 0 || top_k == 0 || ff == 0 || out_dim == 0 || num_experts == 0 {
+            return Err(BackendError::InvalidCapability(
+                "invalid geometry for subset MoE down dispatch",
+            ));
+        }
+        let total_slots = k
+            .checked_mul(top_k)
+            .ok_or(BackendError::InvalidCapability("MoE subset slot overflow"))?;
+        validate_moe_subset_groups(
+            unique_experts,
+            group_offsets,
+            group_slots,
+            total_slots,
+            num_experts,
+        )?;
+        let active_slots = group_slots.len();
+        if slot_ids.len() < active_slots {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: active_slots,
+                actual: slot_ids.len(),
+            });
+        }
+        if slot_ids[..active_slots]
+            .iter()
+            .zip(group_slots)
+            .any(|(&c, &s)| c as usize != s)
+        {
+            return Err(BackendError::InvalidCapability(
+                "MoE subset slot_ids map disagrees with the slot CSR",
+            ));
+        }
+        let expected_hidden =
+            total_slots
+                .checked_mul(ff)
+                .ok_or(BackendError::InvalidCapability(
+                    "MoE subset hidden overflow",
+                ))?;
+        if hidden_f32.len() != expected_hidden {
+            return Err(BackendError::ActivationSliceLengthMismatch {
+                expected: expected_hidden,
+                actual: hidden_f32.len(),
+            });
+        }
+        let expected_slot_out =
+            total_slots
+                .checked_mul(out_dim)
+                .ok_or(BackendError::InvalidCapability(
+                    "MoE subset slot_down_out overflow",
+                ))?;
+        if slot_down_out.len() != expected_slot_out {
+            return Err(BackendError::OutputSliceLengthMismatch {
+                expected: expected_slot_out,
+                actual: slot_down_out.len(),
+            });
+        }
+        let down = validate_moe_matrix(down_mat, ff, out_dim, num_experts)?;
+        let (hidden_q8k_ptr, hidden_q8k_len) =
+            match down.iq4_xs_sb_per_row() {
+                Some(sb_per_row) => {
+                    let req = total_slots.checked_mul(sb_per_row).ok_or(
+                        BackendError::InvalidCapability("MoE subset hidden Q8_K overflow"),
+                    )?;
+                    let q = hidden_q8k.ok_or(BackendError::InvalidCapability(
+                        "missing Q8_K hidden buffer for IQ4_XS subset MoE down",
+                    ))?;
+                    if q.len() < req {
+                        return Err(BackendError::ActivationSliceLengthMismatch {
+                            expected: req,
+                            actual: q.len(),
+                        });
+                    }
+                    (q.as_ptr(), req)
+                }
+                None => (core::ptr::null(), 0),
+            };
+
+        let active_threads = self.num_threads.min(out_dim / MIN_ROWS_PER_WORKER).max(1);
+        let task = DispatchTask {
+            payload: TaskPayload::MoeBatchSubsetDownSlots {
+                down,
+                ff,
+                out_dim,
+                unique_experts_ptr: unique_experts.as_ptr(),
+                n_uniq: unique_experts.len(),
+                group_offsets_ptr: group_offsets.as_ptr(),
+                group_slots_ptr: group_slots.as_ptr(),
+                slot_ids_ptr: slot_ids.as_ptr(),
+                active_slots,
+                hidden_f32_ptr: hidden_f32.as_ptr(),
+                hidden_f32_len: expected_hidden,
+                hidden_q8k_ptr,
+                hidden_q8k_len,
+                use_avx2,
+            },
+            output_ptr: slot_down_out.as_mut_ptr(),
+            total_rows: out_dim,
+            k,
+            active_threads,
+        };
+        if active_threads <= 1 || self.threads.is_empty() {
+            // SAFETY: all pointers, disjoint slot CSR partitions, and lengths were validated above.
+            let ok = unsafe { run_worker_slice(&task, 0, out_dim) };
+            return if ok {
+                Ok(())
+            } else {
+                Err(BackendError::InvalidCapability(
+                    "subset MoE down execution or finiteness check failed",
                 ))
             };
         }
@@ -1559,6 +1895,9 @@ const fn task_failure_message(payload: &TaskPayload) -> &'static str {
         }
         TaskPayload::MoeBatchDownWeightedSum { .. } => {
             "batched MoE down execution or finiteness check failed"
+        }
+        TaskPayload::MoeBatchSubsetDownSlots { .. } => {
+            "subset MoE down execution or finiteness check failed"
         }
     }
 }
@@ -1973,10 +2312,8 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
         }
         TaskPayload::MoeGateUpSwiglu {
             gate,
-            gate_expert_rows,
             gate_row_offset,
             up,
-            up_expert_rows,
             up_row_offset,
             in_dim,
             ff,
@@ -2002,10 +2339,13 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
                 let slot = item / ff;
                 let r = item % ff;
                 let exp = expert_indices[slot];
-                let gate_row = exp * gate_expert_rows + gate_row_offset + r;
-                let up_row = exp * up_expert_rows + up_row_offset + r;
-                let g = unsafe { eval_moe_row(gate, gate_row, in_dim, x_f32, x_q8k, use_avx2) };
-                let u = unsafe { eval_moe_row(up, up_row, in_dim, x_f32, x_q8k, use_avx2) };
+                let gate_local_row = gate_row_offset + r;
+                let up_local_row = up_row_offset + r;
+                let g = unsafe {
+                    eval_moe_row(gate, exp, gate_local_row, in_dim, x_f32, x_q8k, use_avx2)
+                };
+                let u =
+                    unsafe { eval_moe_row(up, exp, up_local_row, in_dim, x_f32, x_q8k, use_avx2) };
                 match (g, u) {
                     (Some(gv), Some(uv)) => {
                         let v = silu(gv) * uv;
@@ -2028,7 +2368,6 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
         TaskPayload::MoeDownWeightedSum {
             down,
             ff,
-            out_dim,
             expert_indices_ptr,
             expert_weights_ptr,
             top_k,
@@ -2057,7 +2396,6 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
                 for slot in 0..top_k {
                     let exp = expert_indices[slot];
                     let w = expert_weights[slot];
-                    let down_row = exp * out_dim + row;
                     let h_f32 = &hidden_f32[slot * ff..(slot + 1) * ff];
                     let h_q8k = if sb_per_slot > 0 {
                         &hidden_q8k[slot * sb_per_slot..(slot + 1) * sb_per_slot]
@@ -2065,7 +2403,7 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
                         &[]
                     };
                     let Some(d) =
-                        (unsafe { eval_moe_row(down, down_row, ff, h_f32, h_q8k, use_avx2) })
+                        (unsafe { eval_moe_row(down, exp, row, ff, h_f32, h_q8k, use_avx2) })
                     else {
                         row_ok = false;
                         break;
@@ -2089,10 +2427,8 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
         }
         TaskPayload::MoeBatchGateUpSwiglu {
             gate,
-            gate_expert_rows,
             gate_row_offset,
             up,
-            up_expert_rows,
             up_row_offset,
             in_dim,
             ff,
@@ -2130,8 +2466,8 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
                 let g = item / rows;
                 let r = first_row + item % rows;
                 let exp = unique_experts[g];
-                let gate_row = exp * gate_expert_rows + gate_row_offset + r;
-                let up_row = exp * up_expert_rows + up_row_offset + r;
+                let gate_local_row = gate_row_offset + r;
+                let up_local_row = up_row_offset + r;
                 let off = group_offsets[g];
                 let slots = &group_slots[off..group_offsets[g + 1]];
                 // The group's activation columns (token columns, one per slot), addressed
@@ -2146,95 +2482,35 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
                 for c0 in (0..slots.len()).step_by(MAX_BATCH_COLUMNS) {
                     let tile_k = (slots.len() - c0).min(MAX_BATCH_COLUMNS);
                     let map = &cols[c0..c0 + tile_k];
-                    match gate {
-                        MoeMatrixPtr::Iq4Xs {
-                            ptr,
-                            len,
-                            sb_per_row,
-                        } => {
-                            let blocks = unsafe { core::slice::from_raw_parts(ptr, len) };
-                            let row_blocks =
-                                &blocks[gate_row * sb_per_row..(gate_row + 1) * sb_per_row];
-                            eval_rows_k_col_mapped(
-                                row_blocks,
-                                x_q8k,
-                                map,
-                                sb_per_row,
-                                0,
-                                1,
-                                1,
-                                tile_k,
-                                use_avx2,
-                                &mut gate_tile[..tile_k],
-                            );
-                        }
-                        MoeMatrixPtr::Mixed {
-                            qtype,
-                            ptr,
-                            len,
-                            row_bytes,
-                        } => {
-                            let raw = unsafe { core::slice::from_raw_parts(ptr, len) };
-                            let row_slice = &raw[gate_row * row_bytes..(gate_row + 1) * row_bytes];
-                            if dot_mixed_row_k_columns_mapped(
-                                qtype,
-                                row_slice,
-                                in_dim,
-                                map,
-                                use_avx2,
-                                x_f32,
-                                &mut gate_tile[..tile_k],
-                            )
-                            .is_err()
-                            {
-                                item_ok = false;
-                            }
-                        }
+                    if unsafe {
+                        !eval_moe_row_mapped(
+                            gate,
+                            exp,
+                            gate_local_row,
+                            in_dim,
+                            map,
+                            x_f32,
+                            x_q8k,
+                            use_avx2,
+                            &mut gate_tile[..tile_k],
+                        )
+                    } {
+                        item_ok = false;
                     }
-                    match up {
-                        MoeMatrixPtr::Iq4Xs {
-                            ptr,
-                            len,
-                            sb_per_row,
-                        } => {
-                            let blocks = unsafe { core::slice::from_raw_parts(ptr, len) };
-                            let row_blocks =
-                                &blocks[up_row * sb_per_row..(up_row + 1) * sb_per_row];
-                            eval_rows_k_col_mapped(
-                                row_blocks,
-                                x_q8k,
-                                map,
-                                sb_per_row,
-                                0,
-                                1,
-                                1,
-                                tile_k,
-                                use_avx2,
-                                &mut up_tile[..tile_k],
-                            );
-                        }
-                        MoeMatrixPtr::Mixed {
-                            qtype,
-                            ptr,
-                            len,
-                            row_bytes,
-                        } => {
-                            let raw = unsafe { core::slice::from_raw_parts(ptr, len) };
-                            let row_slice = &raw[up_row * row_bytes..(up_row + 1) * row_bytes];
-                            if dot_mixed_row_k_columns_mapped(
-                                qtype,
-                                row_slice,
-                                in_dim,
-                                map,
-                                use_avx2,
-                                x_f32,
-                                &mut up_tile[..tile_k],
-                            )
-                            .is_err()
-                            {
-                                item_ok = false;
-                            }
-                        }
+                    if unsafe {
+                        !eval_moe_row_mapped(
+                            up,
+                            exp,
+                            up_local_row,
+                            in_dim,
+                            map,
+                            x_f32,
+                            x_q8k,
+                            use_avx2,
+                            &mut up_tile[..tile_k],
+                        )
+                    } {
+                        item_ok = false;
                     }
                     for (cs, &slot) in slots[c0..c0 + tile_k].iter().enumerate() {
                         if !item_ok {
@@ -2298,63 +2574,27 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
             for row in row_start..row_end {
                 let mut row_ok = true;
                 for (g, &exp) in unique_experts.iter().enumerate() {
-                    let down_row = exp * out_dim + row;
                     let off = group_offsets[g];
                     let slots = &group_slots[off..group_offsets[g + 1]];
-                    // The group's activation columns (per-slot hidden vectors), addressed
-                    // through the caller's CSR-aligned `slot_ids` map. Each down row decodes
-                    // once per column tile; per-column dots are bit-identical to a `k = 1`
-                    // evaluation of the slot.
                     let cols = &slot_ids[off..off + slots.len()];
                     for c0 in (0..slots.len()).step_by(MAX_BATCH_COLUMNS) {
                         let tile_k = (slots.len() - c0).min(MAX_BATCH_COLUMNS);
                         let map = &cols[c0..c0 + tile_k];
-                        match down {
-                            MoeMatrixPtr::Iq4Xs {
-                                ptr,
-                                len,
-                                sb_per_row,
-                            } => {
-                                let blocks = unsafe { core::slice::from_raw_parts(ptr, len) };
-                                let row_blocks =
-                                    &blocks[down_row * sb_per_row..(down_row + 1) * sb_per_row];
-                                eval_rows_k_col_mapped(
-                                    row_blocks,
-                                    hidden_q8k,
-                                    map,
-                                    sb_per_row,
-                                    0,
-                                    1,
-                                    1,
-                                    tile_k,
-                                    use_avx2,
-                                    &mut dot_tile[..tile_k],
-                                );
-                            }
-                            MoeMatrixPtr::Mixed {
-                                qtype,
-                                ptr,
-                                len,
-                                row_bytes,
-                            } => {
-                                let raw = unsafe { core::slice::from_raw_parts(ptr, len) };
-                                let row_slice =
-                                    &raw[down_row * row_bytes..(down_row + 1) * row_bytes];
-                                if dot_mixed_row_k_columns_mapped(
-                                    qtype,
-                                    row_slice,
-                                    ff,
-                                    map,
-                                    use_avx2,
-                                    hidden_f32,
-                                    &mut dot_tile[..tile_k],
-                                )
-                                .is_err()
-                                {
-                                    row_ok = false;
-                                    break;
-                                }
-                            }
+                        if unsafe {
+                            !eval_moe_row_mapped(
+                                down,
+                                exp,
+                                row,
+                                ff,
+                                map,
+                                hidden_f32,
+                                hidden_q8k,
+                                use_avx2,
+                                &mut dot_tile[..tile_k],
+                            )
+                        } {
+                            row_ok = false;
+                            break;
                         }
                         for (cs, &slot) in slots[c0..c0 + tile_k].iter().enumerate() {
                             if !dot_tile[cs].is_finite() {
@@ -2395,6 +2635,87 @@ unsafe fn run_worker_slice(task: &DispatchTask, row_start: usize, row_end: usize
                     } else {
                         all_ok = false;
                     }
+                }
+            }
+            all_ok
+        }
+        TaskPayload::MoeBatchSubsetDownSlots {
+            down,
+            ff,
+            out_dim,
+            unique_experts_ptr,
+            n_uniq,
+            group_offsets_ptr,
+            group_slots_ptr,
+            slot_ids_ptr,
+            active_slots,
+            hidden_f32_ptr,
+            hidden_f32_len,
+            hidden_q8k_ptr,
+            hidden_q8k_len,
+            use_avx2,
+        } => {
+            // SAFETY: `execute_moe_subset_down_slots` validated all pointers, disjoint slot CSR
+            // partitions (`slot < total_slots`), and lengths; workers own strictly disjoint
+            // `row in row_start..row_end` across every `slot * out_dim + row`.
+            let unique_experts = unsafe { core::slice::from_raw_parts(unique_experts_ptr, n_uniq) };
+            let group_offsets =
+                unsafe { core::slice::from_raw_parts(group_offsets_ptr, n_uniq + 1) };
+            let group_slots = unsafe { core::slice::from_raw_parts(group_slots_ptr, active_slots) };
+            let slot_ids = unsafe { core::slice::from_raw_parts(slot_ids_ptr, active_slots) };
+            let hidden_f32 = unsafe { core::slice::from_raw_parts(hidden_f32_ptr, hidden_f32_len) };
+            let hidden_q8k = if hidden_q8k_len > 0 {
+                unsafe { core::slice::from_raw_parts(hidden_q8k_ptr, hidden_q8k_len) }
+            } else {
+                &[]
+            };
+            let mut dot_tile = [0.0_f32; MAX_BATCH_COLUMNS];
+            let mut all_ok = true;
+            for row in row_start..row_end {
+                let mut row_ok = true;
+                for (g, &exp) in unique_experts.iter().enumerate() {
+                    let off = group_offsets[g];
+                    let slots = &group_slots[off..group_offsets[g + 1]];
+                    let cols = &slot_ids[off..off + slots.len()];
+                    for c0 in (0..slots.len()).step_by(MAX_BATCH_COLUMNS) {
+                        let tile_k = (slots.len() - c0).min(MAX_BATCH_COLUMNS);
+                        let map = &cols[c0..c0 + tile_k];
+                        if unsafe {
+                            !eval_moe_row_mapped(
+                                down,
+                                exp,
+                                row,
+                                ff,
+                                map,
+                                hidden_f32,
+                                hidden_q8k,
+                                use_avx2,
+                                &mut dot_tile[..tile_k],
+                            )
+                        } {
+                            row_ok = false;
+                            break;
+                        }
+                        for (cs, &slot) in slots[c0..c0 + tile_k].iter().enumerate() {
+                            if !dot_tile[cs].is_finite() {
+                                row_ok = false;
+                                break;
+                            }
+                            // SAFETY: `slot` is unique across `group_slots` and `row` is unique to this worker.
+                            unsafe {
+                                *task.output_ptr.add(slot * out_dim + row) = dot_tile[cs];
+                            }
+                        }
+                        if !row_ok {
+                            break;
+                        }
+                    }
+                    if !row_ok {
+                        break;
+                    }
+                }
+                if !row_ok {
+                    all_ok = false;
                 }
             }
             all_ok
@@ -2518,6 +2839,70 @@ fn validate_moe_batch_groups(
     Ok(())
 }
 
+fn validate_moe_subset_groups(
+    unique_experts: &[usize],
+    group_offsets: &[usize],
+    group_slots: &[usize],
+    total_slots: usize,
+    num_experts: usize,
+) -> Result<(), BackendError> {
+    let active_slots = group_slots.len();
+    if total_slots == 0
+        || total_slots > MAX_MOE_BATCH_SLOTS
+        || active_slots == 0
+        || active_slots > total_slots
+    {
+        return Err(BackendError::InvalidCapability(
+            "MoE subset slot count out of supported range",
+        ));
+    }
+    let n_uniq = unique_experts.len();
+    if n_uniq == 0 || n_uniq > active_slots {
+        return Err(BackendError::InvalidCapability(
+            "invalid MoE subset unique expert count",
+        ));
+    }
+    if group_offsets.len() != n_uniq + 1
+        || group_offsets[0] != 0
+        || group_offsets[n_uniq] != active_slots
+    {
+        return Err(BackendError::InvalidCapability(
+            "MoE subset CSR offset/slot slice length mismatch",
+        ));
+    }
+    for &exp in unique_experts {
+        if exp >= num_experts {
+            return Err(BackendError::InvalidCapability(
+                "MoE subset expert index out of bounds",
+            ));
+        }
+    }
+    for w in group_offsets.windows(2) {
+        if w[1] < w[0] {
+            return Err(BackendError::InvalidCapability(
+                "MoE subset CSR offsets must be non-decreasing",
+            ));
+        }
+    }
+    let mut seen = [0u64; MAX_MOE_BATCH_SLOTS / 64];
+    for &slot in group_slots {
+        if slot >= total_slots {
+            return Err(BackendError::InvalidCapability(
+                "MoE subset slot index out of bounds",
+            ));
+        }
+        let word = slot / 64;
+        let bit = 1u64 << (slot % 64);
+        if (seen[word] & bit) != 0 {
+            return Err(BackendError::InvalidCapability(
+                "MoE subset group_slots contains duplicate slot",
+            ));
+        }
+        seen[word] |= bit;
+    }
+    Ok(())
+}
+
 fn validate_moe_matrix(
     mat: MoeExpertMatrix<'_>,
     in_dim: usize,
@@ -2551,6 +2936,61 @@ fn validate_moe_matrix(
             Ok(MoeMatrixPtr::Iq4Xs {
                 ptr: blocks.as_ptr(),
                 len: req,
+                rows_per_expert,
+                sb_per_row,
+            })
+        }
+        MoeExpertMatrix::Iq4XsRecords {
+            records,
+            byte_offset,
+            sb_per_row,
+        } => {
+            if !cfg!(target_endian = "little") {
+                return Err(BackendError::InvalidCapability(
+                    "zero-copy IQ4_XS record views require a little-endian host",
+                ));
+            }
+            if !in_dim.is_multiple_of(QK_K) || sb_per_row == 0 || sb_per_row != in_dim / QK_K {
+                return Err(BackendError::InvalidCapability(
+                    "IQ4_XS MoE record super-block geometry mismatch",
+                ));
+            }
+            if records.len() < num_experts {
+                return Err(BackendError::WeightSliceLengthMismatch {
+                    expected: num_experts,
+                    actual: records.len(),
+                });
+            }
+            let expert_bytes = rows_per_expert
+                .checked_mul(sb_per_row)
+                .and_then(|b| b.checked_mul(IQ4_XS_BLOCK_BYTES))
+                .ok_or(BackendError::InvalidCapability(
+                    "IQ4_XS MoE record byte length overflow",
+                ))?;
+            let end_byte =
+                byte_offset
+                    .checked_add(expert_bytes)
+                    .ok_or(BackendError::InvalidCapability(
+                        "IQ4_XS MoE record byte_offset overflow",
+                    ))?;
+            let req_align = core::mem::align_of::<Iq4XsBlock>();
+            for rec in &records[..num_experts] {
+                if rec.len() < end_byte {
+                    return Err(BackendError::WeightSliceLengthMismatch {
+                        expected: end_byte,
+                        actual: rec.len(),
+                    });
+                }
+                if !(rec.as_ptr().addr().wrapping_add(byte_offset)).is_multiple_of(req_align) {
+                    return Err(BackendError::InvalidCapability(
+                        "IQ4_XS MoE record slice is not 2-byte aligned",
+                    ));
+                }
+            }
+            Ok(MoeMatrixPtr::Iq4XsRecords {
+                records_ptr: records.as_ptr().cast::<&'static [u8]>(),
+                num_experts,
+                byte_offset,
                 sb_per_row,
             })
         }
@@ -2582,21 +3022,157 @@ fn validate_moe_matrix(
                 qtype,
                 ptr: raw.as_ptr(),
                 len: req,
+                rows_per_expert,
+                row_bytes,
+            })
+        }
+        MoeExpertMatrix::MixedRecords {
+            qtype,
+            records,
+            byte_offset,
+            row_bytes,
+        } => {
+            let expected_rb = qtype.row_bytes(in_dim).map_err(|_| {
+                BackendError::InvalidCapability("MoE expert input dim not aligned to quant block")
+            })?;
+            if row_bytes != expected_rb {
+                return Err(BackendError::InvalidCapability(
+                    "MoE mixed record row_bytes mismatch",
+                ));
+            }
+            if records.len() < num_experts {
+                return Err(BackendError::WeightSliceLengthMismatch {
+                    expected: num_experts,
+                    actual: records.len(),
+                });
+            }
+            let expert_bytes =
+                rows_per_expert
+                    .checked_mul(row_bytes)
+                    .ok_or(BackendError::InvalidCapability(
+                        "MoE mixed record byte length overflow",
+                    ))?;
+            let end_byte =
+                byte_offset
+                    .checked_add(expert_bytes)
+                    .ok_or(BackendError::InvalidCapability(
+                        "MoE mixed record byte_offset overflow",
+                    ))?;
+            for rec in &records[..num_experts] {
+                if rec.len() < end_byte {
+                    return Err(BackendError::WeightSliceLengthMismatch {
+                        expected: end_byte,
+                        actual: rec.len(),
+                    });
+                }
+            }
+            Ok(MoeMatrixPtr::MixedRecords {
+                qtype,
+                records_ptr: records.as_ptr().cast::<&'static [u8]>(),
+                num_experts,
+                byte_offset,
                 row_bytes,
             })
         }
     }
 }
 
-/// Evaluates one global row of a validated 3D MoE expert matrix against a single column.
+/// Evaluates one `(expert, local_row)` of a validated 3D MoE expert matrix against mapped columns.
 ///
 /// # Safety
-/// - `mat` pointers must remain valid for `mat.len` elements and `global_row` must be in bounds.
-/// - For `MoeMatrixPtr::Iq4Xs`, `x_q8k.len()` must be at least `sb_per_row`.
+/// - `mat` must have been produced by `validate_moe_matrix` with `expert < num_experts` and
+///   `local_row < rows_per_expert`, and its backing slices must remain alive.
+/// - For IQ4_XS matrices, `x_q8k` must cover `(max(map) + 1) * sb_per_row`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn eval_moe_row_mapped(
+    mat: MoeMatrixPtr,
+    expert: usize,
+    local_row: usize,
+    in_dim: usize,
+    map: &[u32],
+    x_f32: &[f32],
+    x_q8k: &[Q8KBlock],
+    use_avx2: bool,
+    out: &mut [f32],
+) -> bool {
+    let tile_k = map.len();
+    match mat {
+        MoeMatrixPtr::Iq4Xs {
+            ptr,
+            len,
+            rows_per_expert,
+            sb_per_row,
+        } => {
+            let blocks = unsafe { core::slice::from_raw_parts(ptr, len) };
+            let global_row = expert * rows_per_expert + local_row;
+            let row_blocks = &blocks[global_row * sb_per_row..(global_row + 1) * sb_per_row];
+            eval_rows_k_col_mapped(
+                row_blocks, x_q8k, map, sb_per_row, 0, 1, 1, tile_k, use_avx2, out,
+            );
+            true
+        }
+        MoeMatrixPtr::Iq4XsRecords {
+            records_ptr,
+            num_experts,
+            byte_offset,
+            sb_per_row,
+        } => {
+            let records = unsafe { core::slice::from_raw_parts(records_ptr, num_experts) };
+            let rec = records[expert];
+            let start_byte = byte_offset + local_row * sb_per_row * IQ4_XS_BLOCK_BYTES;
+            let row_blocks = unsafe {
+                core::slice::from_raw_parts(
+                    rec.as_ptr().add(start_byte).cast::<Iq4XsBlock>(),
+                    sb_per_row,
+                )
+            };
+            eval_rows_k_col_mapped(
+                row_blocks, x_q8k, map, sb_per_row, 0, 1, 1, tile_k, use_avx2, out,
+            );
+            true
+        }
+        MoeMatrixPtr::Mixed {
+            qtype,
+            ptr,
+            len,
+            rows_per_expert,
+            row_bytes,
+        } => {
+            let raw = unsafe { core::slice::from_raw_parts(ptr, len) };
+            let global_row = expert * rows_per_expert + local_row;
+            let row_slice = &raw[global_row * row_bytes..(global_row + 1) * row_bytes];
+            dot_mixed_row_k_columns_mapped(qtype, row_slice, in_dim, map, use_avx2, x_f32, out)
+                .is_ok()
+        }
+        MoeMatrixPtr::MixedRecords {
+            qtype,
+            records_ptr,
+            num_experts,
+            byte_offset,
+            row_bytes,
+        } => {
+            let records = unsafe { core::slice::from_raw_parts(records_ptr, num_experts) };
+            let rec = records[expert];
+            let start_byte = byte_offset + local_row * row_bytes;
+            let row_slice = &rec[start_byte..start_byte + row_bytes];
+            dot_mixed_row_k_columns_mapped(qtype, row_slice, in_dim, map, use_avx2, x_f32, out)
+                .is_ok()
+        }
+    }
+}
+
+/// Evaluates one `(expert, local_row)` of a validated 3D MoE expert matrix against a single column.
+///
+/// # Safety
+/// - `mat` must have been produced by `validate_moe_matrix` with `expert < num_experts` and
+///   `local_row < rows_per_expert`, and its backing slices must remain alive.
+/// - For IQ4_XS matrices, `x_q8k.len()` must be at least `sb_per_row`.
 #[inline]
 unsafe fn eval_moe_row(
     mat: MoeMatrixPtr,
-    global_row: usize,
+    expert: usize,
+    local_row: usize,
     in_dim: usize,
     x_f32: &[f32],
     x_q8k: &[Q8KBlock],
@@ -2606,11 +3182,34 @@ unsafe fn eval_moe_row(
         MoeMatrixPtr::Iq4Xs {
             ptr,
             len,
+            rows_per_expert,
             sb_per_row,
         } => {
             let blocks = unsafe { core::slice::from_raw_parts(ptr, len) };
+            let global_row = expert * rows_per_expert + local_row;
             let start = global_row * sb_per_row;
             let row_blocks = &blocks[start..start + sb_per_row];
+            let mut out = [0.0_f32; 1];
+            eval_rows_k_col(
+                row_blocks, x_q8k, sb_per_row, 0, 1, 1, 1, use_avx2, &mut out,
+            );
+            out[0].is_finite().then_some(out[0])
+        }
+        MoeMatrixPtr::Iq4XsRecords {
+            records_ptr,
+            num_experts,
+            byte_offset,
+            sb_per_row,
+        } => {
+            let records = unsafe { core::slice::from_raw_parts(records_ptr, num_experts) };
+            let rec = records[expert];
+            let start_byte = byte_offset + local_row * sb_per_row * IQ4_XS_BLOCK_BYTES;
+            let row_blocks = unsafe {
+                core::slice::from_raw_parts(
+                    rec.as_ptr().add(start_byte).cast::<Iq4XsBlock>(),
+                    sb_per_row,
+                )
+            };
             let mut out = [0.0_f32; 1];
             eval_rows_k_col(
                 row_blocks, x_q8k, sb_per_row, 0, 1, 1, 1, use_avx2, &mut out,
@@ -2621,11 +3220,28 @@ unsafe fn eval_moe_row(
             qtype,
             ptr,
             len,
+            rows_per_expert,
             row_bytes,
         } => {
             let raw = unsafe { core::slice::from_raw_parts(ptr, len) };
+            let global_row = expert * rows_per_expert + local_row;
             let start = global_row * row_bytes;
             let row_slice = &raw[start..start + row_bytes];
+            let mut out = [0.0_f32; 1];
+            dot_mixed_row_k_columns(qtype, row_slice, in_dim, 1, use_avx2, x_f32, &mut out).ok()?;
+            out[0].is_finite().then_some(out[0])
+        }
+        MoeMatrixPtr::MixedRecords {
+            qtype,
+            records_ptr,
+            num_experts,
+            byte_offset,
+            row_bytes,
+        } => {
+            let records = unsafe { core::slice::from_raw_parts(records_ptr, num_experts) };
+            let rec = records[expert];
+            let start_byte = byte_offset + local_row * row_bytes;
+            let row_slice = &rec[start_byte..start_byte + row_bytes];
             let mut out = [0.0_f32; 1];
             dot_mixed_row_k_columns(qtype, row_slice, in_dim, 1, use_avx2, x_f32, &mut out).ok()?;
             out[0].is_finite().then_some(out[0])
@@ -4468,6 +5084,349 @@ mod tests {
             assert_eq!(slot.load(Ordering::Relaxed), 1);
         }
         wait_until_all_workers_park(&pool)?;
+        Ok(())
+    }
+
+    #[test]
+    fn zero_copy_record_views_and_subset_moe_match_contiguous_batch_bit_for_bit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let in_dim = 256usize;
+        let ff = 256usize;
+        let out_dim = 256usize;
+        let num_experts = 6usize;
+        let top_k = 3usize;
+        let k = 4usize;
+        let total_slots = k * top_k;
+        let sb_in = in_dim / QK_K;
+        let sb_ff = ff / QK_K;
+
+        let encode_iq4_bytes = |blocks: &[Iq4XsBlock]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(blocks.len() * 136);
+            for blk in blocks {
+                out.extend_from_slice(&blk.to_le_bytes());
+            }
+            out
+        };
+
+        let make_iq4_blocks = |seed: usize, rows: usize, sb: usize| -> Vec<Iq4XsBlock> {
+            let mut out = Vec::with_capacity(rows * sb);
+            for r in 0..rows {
+                for b in 0..sb {
+                    let mut qs = [0u8; 128];
+                    for (i, byte) in qs.iter_mut().enumerate() {
+                        *byte = (((seed + r * 5 + b * 7 + i * 3) & 0x0f) as u8)
+                            | ((((seed + r * 11 + b * 13 + i * 5) & 0x0f) as u8) << 4);
+                    }
+                    out.push(Iq4XsBlock::from_parts(
+                        0x3400,
+                        0x55aa,
+                        [0x12, 0x34, 0x56, 0x78],
+                        qs,
+                    ));
+                }
+            }
+            out
+        };
+
+        let gate_iq4 = make_iq4_blocks(7, num_experts * ff, sb_in);
+        let up_iq4 = make_iq4_blocks(19, num_experts * ff, sb_in);
+        let down_iq4 = make_iq4_blocks(31, num_experts * out_dim, sb_ff);
+
+        // Build 2-byte-aligned K3XS-style `[gate | up | down]` per-expert records inside u16-backed
+        // storage so pointer alignment is guaranteed on every platform.
+        let g_bytes = ff * sb_in * 136;
+        let u_bytes = ff * sb_in * 136;
+        let d_bytes = out_dim * sb_ff * 136;
+        let rec_bytes = g_bytes + u_bytes + d_bytes;
+        let mut aligned_u16_records: Vec<Vec<u16>> = Vec::with_capacity(num_experts);
+        for e in 0..num_experts {
+            let mut raw = Vec::with_capacity(rec_bytes);
+            raw.extend_from_slice(&encode_iq4_bytes(
+                &gate_iq4[e * ff * sb_in..(e + 1) * ff * sb_in],
+            ));
+            raw.extend_from_slice(&encode_iq4_bytes(
+                &up_iq4[e * ff * sb_in..(e + 1) * ff * sb_in],
+            ));
+            raw.extend_from_slice(&encode_iq4_bytes(
+                &down_iq4[e * out_dim * sb_ff..(e + 1) * out_dim * sb_ff],
+            ));
+            let words: Vec<u16> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair))
+                .collect();
+            aligned_u16_records.push(words);
+        }
+        let record_slices: Vec<&[u8]> = aligned_u16_records
+            .iter()
+            .map(|w| unsafe { core::slice::from_raw_parts(w.as_ptr().cast::<u8>(), rec_bytes) })
+            .collect();
+
+        let top_ids = [2usize, 0, 5, 4, 2, 1, 5, 3, 0, 2, 4, 1];
+        let weights = [
+            0.5_f32, 0.3, 0.2, 0.45, 0.35, 0.2, 0.6, 0.25, 0.15, 0.4, 0.35, 0.25,
+        ];
+        let mut x_f32 = vec![0.0_f32; k * in_dim];
+        for (i, v) in x_f32.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.029 - 0.85).cos() * 0.45;
+        }
+        let mut x_q8k = Vec::with_capacity(k * sb_in);
+        for c in 0..k {
+            x_q8k.push(Q8KBlock::quantize(&x_f32[c * in_dim..(c + 1) * in_dim])?);
+        }
+
+        // Build full CSR groups across all `total_slots`.
+        let mut unique_experts: Vec<usize> = Vec::new();
+        for &e in &top_ids {
+            if !unique_experts.contains(&e) {
+                unique_experts.push(e);
+            }
+        }
+        unique_experts.sort_unstable();
+        let mut group_offsets = vec![0usize];
+        let mut group_slots = Vec::new();
+        let mut slot_cols = Vec::new();
+        let mut slot_ids = Vec::new();
+        for &u in &unique_experts {
+            for (slot, &e) in top_ids.iter().enumerate() {
+                if e == u {
+                    group_slots.push(slot);
+                    slot_cols.push((slot / top_k) as u32);
+                    slot_ids.push(slot as u32);
+                }
+            }
+            group_offsets.push(group_slots.len());
+        }
+
+        let mut pool1 = RowWorkerPool::new(1)?;
+        let mut pool4 = RowWorkerPool::new(4)?;
+
+        // Contiguous reference execution.
+        let mut ref_hidden = vec![0.0_f32; total_slots * ff];
+        pool1.execute_moe_batch_gate_up_swiglu(
+            MoeExpertMatrix::Iq4Xs {
+                blocks: &gate_iq4,
+                sb_per_row: sb_in,
+            },
+            ff,
+            0,
+            MoeExpertMatrix::Iq4Xs {
+                blocks: &up_iq4,
+                sb_per_row: sb_in,
+            },
+            ff,
+            0,
+            in_dim,
+            ff,
+            0,
+            num_experts,
+            k,
+            top_k,
+            &unique_experts,
+            &group_offsets,
+            &group_slots,
+            &slot_cols,
+            &x_f32,
+            Some(&x_q8k),
+            true,
+            &mut ref_hidden,
+        )?;
+        let mut ref_hid_q8k = Vec::with_capacity(total_slots * sb_ff);
+        for s in 0..total_slots {
+            ref_hid_q8k.push(Q8KBlock::quantize(&ref_hidden[s * ff..(s + 1) * ff])?);
+        }
+        let mut ref_out = vec![0.0_f32; k * out_dim];
+        pool1.execute_moe_batch_down_weighted_sum(
+            MoeExpertMatrix::Iq4Xs {
+                blocks: &down_iq4,
+                sb_per_row: sb_ff,
+            },
+            ff,
+            out_dim,
+            num_experts,
+            k,
+            top_k,
+            &unique_experts,
+            &group_offsets,
+            &group_slots,
+            &slot_ids,
+            &weights,
+            &ref_hidden,
+            Some(&ref_hid_q8k),
+            true,
+            &mut ref_out,
+        )?;
+
+        // 1. Zero-copy `Iq4XsRecords` full batch on 1-thread and 4-thread pools.
+        let gate_rec_mat = MoeExpertMatrix::Iq4XsRecords {
+            records: &record_slices,
+            byte_offset: 0,
+            sb_per_row: sb_in,
+        };
+        let up_rec_mat = MoeExpertMatrix::Iq4XsRecords {
+            records: &record_slices,
+            byte_offset: g_bytes,
+            sb_per_row: sb_in,
+        };
+        let down_rec_mat = MoeExpertMatrix::Iq4XsRecords {
+            records: &record_slices,
+            byte_offset: g_bytes + u_bytes,
+            sb_per_row: sb_ff,
+        };
+        for pool in [&mut pool1, &mut pool4] {
+            let mut got_hidden = vec![0.0_f32; total_slots * ff];
+            pool.execute_moe_batch_gate_up_swiglu(
+                gate_rec_mat,
+                ff,
+                0,
+                up_rec_mat,
+                ff,
+                0,
+                in_dim,
+                ff,
+                0,
+                num_experts,
+                k,
+                top_k,
+                &unique_experts,
+                &group_offsets,
+                &group_slots,
+                &slot_cols,
+                &x_f32,
+                Some(&x_q8k),
+                true,
+                &mut got_hidden,
+            )?;
+            for (a, b) in ref_hidden.iter().zip(&got_hidden) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            let mut got_out = vec![0.0_f32; k * out_dim];
+            pool.execute_moe_batch_down_weighted_sum(
+                down_rec_mat,
+                ff,
+                out_dim,
+                num_experts,
+                k,
+                top_k,
+                &unique_experts,
+                &group_offsets,
+                &group_slots,
+                &slot_ids,
+                &weights,
+                &got_hidden,
+                Some(&ref_hid_q8k),
+                true,
+                &mut got_out,
+            )?;
+            for (a, b) in ref_out.iter().zip(&got_out) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+
+        // 2. Partition `unique_experts` into two disjoint subsets (simulating 2 FPGA-claimed groups
+        //    + remaining CPU groups) and verify `execute_moe_subset_gate_up_swiglu` +
+        //    `execute_moe_subset_down_slots` + slot-order weighted sum matches `ref_out` bit-for-bit!
+        let split_at = 2usize;
+        let mut sub_hidden = vec![0.0_f32; total_slots * ff];
+        let mut slot_down_out = vec![0.0_f32; total_slots * out_dim];
+        for (u_sub, g_range) in [
+            (&unique_experts[..split_at], 0..split_at),
+            (&unique_experts[split_at..], split_at..unique_experts.len()),
+        ] {
+            let base_off = group_offsets[g_range.start];
+            let end_off = group_offsets[g_range.end];
+            let sub_offsets: Vec<usize> = group_offsets[g_range.start..=g_range.end]
+                .iter()
+                .map(|&o| o - base_off)
+                .collect();
+            let sub_slots = &group_slots[base_off..end_off];
+            let sub_cols = &slot_cols[base_off..end_off];
+            let sub_ids = &slot_ids[base_off..end_off];
+            pool4.execute_moe_subset_gate_up_swiglu(
+                gate_rec_mat,
+                ff,
+                0,
+                up_rec_mat,
+                ff,
+                0,
+                in_dim,
+                ff,
+                num_experts,
+                k,
+                top_k,
+                u_sub,
+                &sub_offsets,
+                sub_slots,
+                sub_cols,
+                &x_f32,
+                Some(&x_q8k),
+                true,
+                &mut sub_hidden,
+            )?;
+            pool4.execute_moe_subset_down_slots(
+                down_rec_mat,
+                ff,
+                out_dim,
+                num_experts,
+                k,
+                top_k,
+                u_sub,
+                &sub_offsets,
+                sub_slots,
+                sub_ids,
+                &ref_hidden,
+                Some(&ref_hid_q8k),
+                true,
+                &mut slot_down_out,
+            )?;
+        }
+        for (a, b) in ref_hidden.iter().zip(&sub_hidden) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for col in 0..k {
+            for r in 0..out_dim {
+                let mut acc = 0.0_f32;
+                for j in 0..top_k {
+                    let slot = col * top_k + j;
+                    acc += weights[slot] * slot_down_out[slot * out_dim + r];
+                }
+                assert_eq!(acc.to_bits(), ref_out[col * out_dim + r].to_bits());
+            }
+        }
+
+        // 3. Odd byte offset (misaligned for 2-byte `Iq4XsBlock`) must be rejected by `Iq4XsRecords`
+        //    and accepted by `MixedRecords`.
+        let odd_iq4 = MoeExpertMatrix::Iq4XsRecords {
+            records: &record_slices,
+            byte_offset: 1,
+            sb_per_row: sb_in,
+        };
+        assert!(
+            pool4
+                .execute_moe_subset_gate_up_swiglu(
+                    odd_iq4,
+                    ff,
+                    0,
+                    up_rec_mat,
+                    ff,
+                    0,
+                    in_dim,
+                    ff,
+                    num_experts,
+                    k,
+                    top_k,
+                    &unique_experts[..1],
+                    &[0, group_offsets[1]],
+                    &group_slots[..group_offsets[1]],
+                    &slot_cols[..group_offsets[1]],
+                    &x_f32,
+                    Some(&x_q8k),
+                    true,
+                    &mut sub_hidden,
+                )
+                .is_err()
+        );
         Ok(())
     }
 }

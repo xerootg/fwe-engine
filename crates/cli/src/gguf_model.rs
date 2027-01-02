@@ -78,6 +78,8 @@ pub struct FpgaSplitConfig {
     pin_cpu: Option<usize>,
     max_k: usize,
     prefill_tiles: bool,
+    /// Stream MoE weights strictly through on-chip `BAR4` UltraRAM (`0` bytes of card DDR4 used).
+    sram_only: bool,
 }
 
 impl FpgaSplitConfig {
@@ -101,6 +103,7 @@ impl FpgaSplitConfig {
             pin_cpu: None,
             max_k: DEFAULT_FPGA_MAX_K,
             prefill_tiles: true,
+            sram_only: false,
         })
     }
 
@@ -126,23 +129,33 @@ impl FpgaSplitConfig {
 
     /// Validates and constructs an optional `FpgaSplitConfig` from shared CLI flag values.
     /// `prefill_tiles` is `--no-fpga-prefill` negated: whether prefill chunks wider than
-    /// `max_k` are tiled onto the card or keep it idle.
+    /// `max_k` are tiled onto the card or keep it idle; `sram_only` is `--fpga-sram-only`.
     pub fn from_cli_args(
         dev_prefix: Option<String>,
         row_share: Option<f64>,
         pin_cpu: Option<usize>,
         max_k: Option<usize>,
         prefill_tiles: bool,
+        sram_only: bool,
     ) -> Result<Option<Self>, GgufModelError> {
         let Some(dev_prefix) = dev_prefix else {
-            if row_share.is_some() || pin_cpu.is_some() || max_k.is_some() || !prefill_tiles {
+            if row_share.is_some()
+                || pin_cpu.is_some()
+                || max_k.is_some()
+                || !prefill_tiles
+                || sram_only
+            {
                 return Err(GgufModelError::FpgaOptionsRequireDevice);
             }
             return Ok(None);
         };
+        if sram_only && row_share.is_some() {
+            return Err(GgufModelError::FpgaSramOnlyConflictsWithShare);
+        }
         let mut cfg = Self::xdma(dev_prefix, row_share)?
             .with_pin_cpu(pin_cpu)
-            .with_prefill_tiles(prefill_tiles);
+            .with_prefill_tiles(prefill_tiles)
+            .with_sram_only(sram_only);
         if let Some(mk) = max_k {
             cfg = cfg.with_max_k(mk)?;
         }
@@ -160,6 +173,7 @@ impl FpgaSplitConfig {
             pin_cpu: None,
             max_k: DEFAULT_FPGA_MAX_K,
             prefill_tiles: true,
+            sram_only: false,
         })
     }
 
@@ -200,6 +214,23 @@ impl FpgaSplitConfig {
         self
     }
 
+    /// Enables or disables DDR4-free on-chip UltraRAM streaming mode (`--fpga-sram-only`).
+    #[must_use]
+    pub const fn with_sram_only(mut self, on: bool) -> Self {
+        self.sram_only = on;
+        self
+    }
+
+    #[must_use]
+    pub const fn sram_only(&self) -> bool {
+        self.sram_only
+    }
+
+    #[must_use]
+    pub const fn pin_cpu(&self) -> Option<usize> {
+        self.pin_cpu
+    }
+
     fn validate_share(row_share: f64) -> Result<(), GgufModelError> {
         if !row_share.is_finite() || row_share <= 0.0 || row_share > 0.9 {
             return Err(GgufModelError::InvalidFpgaShare(row_share));
@@ -214,14 +245,18 @@ impl FpgaSplitConfig {
     }
 
     /// Deterministic arithmetic-placement fingerprint of the FPGA split settings
-    /// (`row_share`, `max_k`, and `prefill_tiles`) for on-disk prompt-cache keys.
+    /// (`row_share`, `max_k`, `prefill_tiles`, and `sram_only`) for on-disk prompt-cache keys.
     #[must_use]
     pub fn placement_fingerprint(&self) -> String {
         let share = match self.row_share {
             Some(s) => format!("{:016x}", s.to_bits()),
             None => "default".to_owned(),
         };
-        format!("{share}:{}:{}", self.max_k, self.prefill_tiles)
+        if self.sram_only {
+            format!("{share}:{}:{}:sram", self.max_k, self.prefill_tiles)
+        } else {
+            format!("{share}:{}:{}", self.max_k, self.prefill_tiles)
+        }
     }
 
     /// Opens the configured device (Kintex UltraScale+ profile) with an async worker sized for
@@ -256,7 +291,6 @@ impl FpgaSplitConfig {
         self.max_k
     }
 
-    #[cfg(test)]
     #[must_use]
     pub const fn prefill_tiles(&self) -> bool {
         self.prefill_tiles
@@ -1523,6 +1557,9 @@ impl GgufCpuModel {
         fpga_cfg: Option<&FpgaSplitConfig>,
     ) -> Result<Self, GgufModelError> {
         let config = source.extract_config()?;
+        if fpga_cfg.is_some_and(FpgaSplitConfig::sram_only) {
+            return Err(GgufModelError::FpgaSramOnlyUnsupported);
+        }
         let mtp_layers = config.mtp().num_hidden_layers();
         if mtp_layers > 1 {
             return Err(GgufModelError::UnsupportedMtpDepth(mtp_layers));
@@ -2990,6 +3027,8 @@ pub enum GgufModelError {
     InvalidFpgaShare(f64),
     InvalidFpgaMaxK(usize),
     FpgaOptionsRequireDevice,
+    FpgaSramOnlyConflictsWithShare,
+    FpgaSramOnlyUnsupported,
     DimensionOverflow,
     UnsupportedMtpDepth(usize),
     MissingTensor(String),
@@ -3024,7 +3063,15 @@ impl fmt::Display for GgufModelError {
             ),
             Self::FpgaOptionsRequireDevice => write!(
                 f,
-                "`--fpga-share`, `--fpga-cpu`, and `--fpga-max-k` require `--fpga-dev <prefix>`"
+                "`--fpga-share`, `--fpga-cpu`, `--fpga-max-k`, `--no-fpga-prefill`, and `--fpga-sram-only` require `--fpga-dev <prefix>`"
+            ),
+            Self::FpgaSramOnlyConflictsWithShare => write!(
+                f,
+                "`--fpga-sram-only` skips card DDR4 entirely and cannot be combined with `--fpga-share`"
+            ),
+            Self::FpgaSramOnlyUnsupported => write!(
+                f,
+                "`--fpga-sram-only` requires `qwen3next` BAR4 UltraRAM streaming (`--nvme-p2p`)"
             ),
             Self::DimensionOverflow => write!(f, "model dimension arithmetic overflow"),
             Self::UnsupportedMtpDepth(count) => {
@@ -4283,15 +4330,43 @@ pub(crate) mod tests {
     #[test]
     fn no_fpga_prefill_flag_requires_a_device() -> Result<(), Box<dyn std::error::Error>> {
         assert!(matches!(
-            FpgaSplitConfig::from_cli_args(None, None, None, None, false),
+            FpgaSplitConfig::from_cli_args(None, None, None, None, false, false),
             Err(GgufModelError::FpgaOptionsRequireDevice)
         ));
-        assert!(FpgaSplitConfig::from_cli_args(None, None, None, None, true)?.is_none());
+        assert!(matches!(
+            FpgaSplitConfig::from_cli_args(None, None, None, None, true, true),
+            Err(GgufModelError::FpgaOptionsRequireDevice)
+        ));
+        assert!(matches!(
+            FpgaSplitConfig::from_cli_args(
+                Some("/dev/xdma0".to_owned()),
+                Some(0.1),
+                None,
+                None,
+                true,
+                true,
+            ),
+            Err(GgufModelError::FpgaSramOnlyConflictsWithShare)
+        ));
+        let sram_cfg = FpgaSplitConfig::from_cli_args(
+            Some("/dev/xdma0".to_owned()),
+            None,
+            Some(16),
+            Some(4),
+            true,
+            true,
+        )?
+        .ok_or("sram config expected")?;
+        assert!(sram_cfg.sram_only());
+        assert_eq!(sram_cfg.pin_cpu(), Some(16));
+        assert_eq!(sram_cfg.max_k(), 4);
+        assert!(FpgaSplitConfig::from_cli_args(None, None, None, None, true, false)?.is_none());
         let cfg = FpgaSplitConfig::from_cli_args(
             Some("/dev/xdma0".to_owned()),
             Some(0.12),
             None,
             Some(2),
+            false,
             false,
         )?
         .ok_or("device given, config expected")?;
