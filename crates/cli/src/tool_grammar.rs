@@ -121,8 +121,9 @@ pub(crate) fn build_tool_call_grammar(
 
 /// Builds the GBNF text for a JSON schema when the chat render already opened a reasoning
 /// block (`started_in_think == true`): the root matches any reasoning text through
-/// `think_close`, optional whitespace, and then the schema body, so a reasoning budget
-/// (including `reasoning_budget_tokens: 0`) that forces `think_close` satisfies the grammar.
+/// `think_close` and then the schema body (`{until} {think_lit} {body_rule}`), so a reasoning
+/// budget (including `reasoning_budget_tokens: 0`) that forces `think_close` satisfies the
+/// grammar.
 pub(crate) fn build_json_schema_grammar_with_think_close(
     schema: &OrderedJson,
     think_close: &str,

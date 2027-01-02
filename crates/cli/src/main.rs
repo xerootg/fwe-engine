@@ -1232,7 +1232,10 @@ const GENERATE_ARGS: &str = "(--prompt <text> | --prompt-ids <id,...>) [--mmproj
 
 /// How `fwe generate` is called, for the errors that refuse its arguments.
 fn generate_usage() -> String {
-    format!("usage: fwe generate <path.gguf> {GENERATE_ARGS}")
+    format!(
+        "usage: fwe generate <path.gguf> {GENERATE_ARGS}\n\
+         note: --image expands explicit <|image|> markers in --prompt, or prepends image markers ahead of --prompt when none appear"
+    )
 }
 
 pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn std::error::Error>> {

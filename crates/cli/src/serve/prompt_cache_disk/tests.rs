@@ -1562,41 +1562,127 @@ fn fwed_v2_persists_validates_and_isolates_image_spans_on_disk()
         "Image A follow-up still reuses all 8 tokens of Image A"
     );
 
-    // Crafted overlapping image spans in an FWED v2 header must be rejected on open.
-    let bad_path = entry_name(dir.path(), 9, ".bin");
-    {
-        let mut raw_header = Vec::new();
-        raw_header.extend_from_slice(&MAGIC);
-        raw_header.extend_from_slice(&VERSION.to_le_bytes());
-        raw_header.extend_from_slice(&(u32::try_from(key.len())?).to_le_bytes());
-        raw_header.extend_from_slice(key.as_bytes());
-        raw_header.extend_from_slice(&8_u64.to_le_bytes()); // n_tokens = 8
-        raw_header.extend_from_slice(&16_u64.to_le_bytes()); // state_size = 16
-        raw_header.extend_from_slice(&0_u32.to_le_bytes()); // n_ckpts = 0
-        raw_header.extend_from_slice(&2_u32.to_le_bytes()); // n_image_spans = 2
-        for (start, len, tag) in [(1_u64, 4_u64, 0xAA_u8), (3_u64, 2_u64, 0xBB_u8)] {
-            raw_header.extend_from_slice(&start.to_le_bytes());
-            raw_header.extend_from_slice(&len.to_le_bytes());
-            raw_header.extend_from_slice(&[tag; 32]);
-        }
-        for tok in tokens {
-            raw_header.extend_from_slice(&tok.to_le_bytes());
-        }
-        let hdr_digest = blake3::hash(&raw_header);
-        let state_blob = [0xAA_u8; 16];
-        let mut file_bytes = raw_header;
-        file_bytes.extend_from_slice(hdr_digest.as_bytes());
-        file_bytes.extend_from_slice(&state_blob);
-        file_bytes.extend_from_slice(blake3::hash(&state_blob).as_bytes());
-        file_bytes.extend_from_slice(&END_MAGIC);
-        std::fs::write(&bad_path, file_bytes)?;
-    }
+    // Crafted corrupt image spans in FWED v2 headers (overlapping, zero-length, and
+    // out-of-bounds past `n_tokens`) must all be rejected and unlinked on open.
+    let write_raw_v2_with_spans =
+        |seq: u64, raw_spans: &[(u64, u64, u8)]| -> Result<PathBuf, Box<dyn std::error::Error>> {
+            let path = entry_name(dir.path(), seq, ".bin");
+            let mut raw_header = Vec::new();
+            raw_header.extend_from_slice(&MAGIC);
+            raw_header.extend_from_slice(&VERSION.to_le_bytes());
+            raw_header.extend_from_slice(&(u32::try_from(key.len())?).to_le_bytes());
+            raw_header.extend_from_slice(key.as_bytes());
+            raw_header.extend_from_slice(&8_u64.to_le_bytes()); // n_tokens = 8
+            raw_header.extend_from_slice(&16_u64.to_le_bytes()); // state_size = 16
+            raw_header.extend_from_slice(&0_u32.to_le_bytes()); // n_ckpts = 0
+            raw_header.extend_from_slice(&(u32::try_from(raw_spans.len())?).to_le_bytes());
+            for &(start, len, tag) in raw_spans {
+                raw_header.extend_from_slice(&start.to_le_bytes());
+                raw_header.extend_from_slice(&len.to_le_bytes());
+                raw_header.extend_from_slice(&[tag; 32]);
+            }
+            for tok in tokens {
+                raw_header.extend_from_slice(&tok.to_le_bytes());
+            }
+            let hdr_digest = blake3::hash(&raw_header);
+            let state_blob = [0xAA_u8; 16];
+            let mut file_bytes = raw_header;
+            file_bytes.extend_from_slice(hdr_digest.as_bytes());
+            file_bytes.extend_from_slice(&state_blob);
+            file_bytes.extend_from_slice(blake3::hash(&state_blob).as_bytes());
+            file_bytes.extend_from_slice(&END_MAGIC);
+            std::fs::write(&path, file_bytes)?;
+            Ok(path)
+        };
+
+    let bad_overlap = write_raw_v2_with_spans(9, &[(1, 4, 0xAA), (3, 2, 0xBB)])?;
+    let bad_zero_len = write_raw_v2_with_spans(10, &[(2, 0, 0xCC)])?;
+    let bad_oob = write_raw_v2_with_spans(11, &[(6, 4, 0xDD)])?;
     drop(reopened);
     let checked = PromptCacheDisk::open(config(dir.path(), key))?.ok_or("locked")?;
     assert!(
-        !bad_path.exists(),
+        !bad_overlap.exists(),
         "overlapping spans rejected and unlinked"
     );
+    assert!(
+        !bad_zero_len.exists(),
+        "zero-length span rejected and unlinked"
+    );
+    assert!(
+        !bad_oob.exists(),
+        "out-of-bounds span rejected and unlinked"
+    );
     assert_eq!(checked.len(), 1);
+
+    // Write-side validation rejects zero-length, out-of-bounds, and overlapping spans.
+    let invalid_zero = [ImageSpan {
+        start: 2,
+        len: 0,
+        digest: [0x33; 32],
+    }];
+    let invalid_oob = [ImageSpan {
+        start: 6,
+        len: 4,
+        digest: [0x44; 32],
+    }];
+    let invalid_overlap = [
+        ImageSpan {
+            start: 1,
+            len: 4,
+            digest: [0x55; 32],
+        },
+        ImageSpan {
+            start: 3,
+            len: 2,
+            digest: [0x66; 32],
+        },
+    ];
+    for bad_spans in [&invalid_zero[..], &invalid_oob[..], &invalid_overlap[..]] {
+        assert_eq!(expected_file_size(key, &tokens, bad_spans, 16, &[]), None);
+        assert!(checked.begin_stream(&tokens, bad_spans, 16, &[]).is_err());
+    }
+
+    // `begin_stream` deduplicates identical `(tokens, image_spans)` but admits identical
+    // `tokens` when `image_spans` differ.
+    assert!(checked.begin_stream(&tokens, &span_a, 16, &[])?.is_none());
+    let lease_b = checked.begin_stream(&tokens, &span_b, 16, &[])?;
+    assert!(
+        lease_b.is_some(),
+        "begin_stream must not deduplicate distinct image spans sharing identical tokens"
+    );
+    drop(lease_b);
+
+    // Checkpoint selection skips post-image checkpoints whose image span mismatches and falls
+    // back to an earlier pre-image checkpoint.
+    let meta = DiskEntryMeta {
+        seq: 42,
+        tokens: tokens.to_vec().into_boxed_slice(),
+        image_spans: span_a.to_vec().into_boxed_slice(),
+        checkpoint_lengths: vec![2, 6].into_boxed_slice(),
+        size_bytes: 128,
+        path: entry_name(dir.path(), 42, ".bin"),
+    };
+    assert_eq!(meta.reusable_for_prompt(&follow_up, &span_a, 4), 8);
+    assert_eq!(
+        meta.reusable_for_prompt(&follow_up, &span_b, 4),
+        2,
+        "mismatched image span must skip post-image checkpoint 6 and select pre-image checkpoint 2"
+    );
+
+    // Confirm the same checkpoint filtering through `PromptCacheDisk::find_better`.
+    let ckpt_dir = tempfile::tempdir()?;
+    let ckpt_disk = PromptCacheDisk::open(config(ckpt_dir.path(), key))?.ok_or("locked")?;
+    ckpt_disk.spill(payload_with_spans(&tokens, &span_a, 32, &[2, 6]));
+    ckpt_disk.drain();
+    assert_eq!(
+        ckpt_disk.find_better(&follow_up, &span_b, 4096, 4, 2, 0.25),
+        None,
+        "post-image checkpoint 6 must not beat a slot already holding 2 pre-image tokens"
+    );
+    assert_eq!(
+        ckpt_disk.find_better(&follow_up, &span_b, 4096, 4, 1, 0.125),
+        Some(1),
+        "pre-image checkpoint 2 still beats a slot holding only 1 token"
+    );
     Ok(())
 }

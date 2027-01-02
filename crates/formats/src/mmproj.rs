@@ -598,6 +598,34 @@ mod tests {
         let mutated_weight = LoadedGlm5Mmproj::open(&mutated_weight_path)?;
         assert_ne!(mutated_weight.weights_digest(), loaded.weights_digest());
 
+        // Flipping a 1-D vector byte (bias and layer norm) must also change `weights_digest()`.
+        for vector_name in ["v.patch_embd.bias", "v.blk.0.ln1.weight"] {
+            let idx = ok_specs
+                .iter()
+                .position(|(name, _, _)| name == vector_name)
+                .ok_or("missing expected 1-D vector tensor")?;
+            let mut mutated_vec_payloads = payloads.clone();
+            mutated_vec_payloads[idx][0] = 0x3f;
+            let mutated_vec_data: Vec<GgufTensorData<'_>> = ok_specs
+                .iter()
+                .zip(&mutated_vec_payloads)
+                .map(|((name, dims, ty), payload)| GgufTensorData {
+                    name: name.as_str(),
+                    dims: dims.as_slice(),
+                    ggml_type: *ty,
+                    payload: payload.as_slice(),
+                })
+                .collect();
+            let mutated_vec_path = dir.path().join(format!("mutated_{vector_name}.gguf"));
+            write_gguf_file(&mutated_vec_path, &kvs_for(8, 8, 1, 8), &mutated_vec_data)?;
+            let mutated_vec = LoadedGlm5Mmproj::open(&mutated_vec_path)?;
+            assert_ne!(
+                mutated_vec.weights_digest(),
+                loaded.weights_digest(),
+                "flipping 1-D vector `{vector_name}` must change weights_digest"
+            );
+        }
+
         // Overwrite `swiglu_clamp` to verify hyperparameters enter `weights_digest()`.
         let mut kvs_clamp = kvs_for(8, 8, 1, 8);
         if let Some(entry) = kvs_clamp

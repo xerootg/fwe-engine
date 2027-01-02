@@ -2640,6 +2640,9 @@ impl StepContext<'_> {
             } else {
                 engine.forward_prefill_chunk(chunk, is_last_chunk)?
             };
+            if is_last_chunk {
+                generation.image_embeddings = None;
+            }
             if let Some(last_logits) = maybe_logits {
                 conv.last_logits.copy_from_slice(last_logits);
             }

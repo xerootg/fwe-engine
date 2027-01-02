@@ -50,8 +50,8 @@ use super::http::{
 use super::routes::{enqueue_inference_job, prepare_chat_job_spec, slot_pin};
 use super::slot::{GenerationOutcome, StreamDelta};
 use super::vision::{
-    encode_rendered_prompt_with_images, extract_emitted_image_payloads,
-    extract_image_payload_from_fields, resolve_image_token_id, validate_request_media,
+    count_prompt_tokens, extract_image_payload_from_fields, prepare_prompt_for_execution,
+    validate_request_media,
 };
 use super::{EnqueuedJob, SharedState, StreamEvent};
 
@@ -1471,43 +1471,12 @@ pub(super) fn handle_anthropic_count_tokens(
         write_anthropic_invalid_request(stream, msg);
         return;
     }
-    let prompt_len = if rendered.emitted_images.is_empty() {
-        let (prompt_tokens, _) = rendered.encode_with_message_boundaries(&state.tokenizer);
-        prompt_tokens.len()
-    } else {
-        let Some(vision) = state.vision.as_ref() else {
-            write_anthropic_invalid_request(
-                stream,
-                "image input requires a server started with --mmproj",
-            );
+    let prompt_len = match count_prompt_tokens(&rendered, &state.tokenizer, state.vision.as_deref())
+    {
+        Ok(len) => len,
+        Err(msg) => {
+            write_anthropic_invalid_request(stream, msg);
             return;
-        };
-        let payloads = match extract_emitted_image_payloads(&rendered.emitted_images) {
-            Ok(p) => p,
-            Err(msg) => {
-                write_anthropic_invalid_request(stream, msg);
-                return;
-            }
-        };
-        let plans = match vision.plan_only(&payloads) {
-            Ok(p) => p,
-            Err(msg) => {
-                write_anthropic_invalid_request(stream, msg);
-                return;
-            }
-        };
-        let image_token_id = resolve_image_token_id(&state.tokenizer);
-        match encode_rendered_prompt_with_images(
-            &rendered,
-            &state.tokenizer,
-            &plans,
-            image_token_id,
-        ) {
-            Ok(encoded) => encoded.tokens.len(),
-            Err(msg) => {
-                write_anthropic_invalid_request(stream, msg);
-                return;
-            }
         }
     };
     let _ = write_json_response(stream, 200, "OK", &json!({ "input_tokens": prompt_len }));
@@ -1567,63 +1536,21 @@ pub(super) fn handle_anthropic_messages(
             return;
         }
     };
-    let image_token_id = resolve_image_token_id(&state.tokenizer);
-    let (prompt_tokens, image_spans, image_embeddings) = if rendered.emitted_images.is_empty() {
-        let (tokens, _) = rendered.encode_with_message_boundaries(&state.tokenizer);
-        (tokens, Vec::new(), None)
-    } else {
-        let Some(vision) = state.vision.as_ref() else {
-            write_anthropic_invalid_request(
-                stream,
-                "image input requires a server started with --mmproj",
-            );
+    let prepared = match prepare_prompt_for_execution(
+        &rendered,
+        &state.tokenizer,
+        state.vision.as_deref(),
+        state.cfg.slot.max_seq_len,
+    ) {
+        Ok(p) => p,
+        Err(msg) => {
+            write_anthropic_invalid_request(stream, msg);
             return;
-        };
-        let payloads = match extract_emitted_image_payloads(&rendered.emitted_images) {
-            Ok(p) => p,
-            Err(msg) => {
-                write_anthropic_invalid_request(stream, msg);
-                return;
-            }
-        };
-        let prepared = match vision.encode_images(&payloads) {
-            Ok(p) => p,
-            Err(msg) => {
-                write_anthropic_invalid_request(stream, msg);
-                return;
-            }
-        };
-        let encoded = match encode_rendered_prompt_with_images(
-            &rendered,
-            &state.tokenizer,
-            &prepared.plans,
-            image_token_id,
-        ) {
-            Ok(out) => out,
-            Err(msg) => {
-                write_anthropic_invalid_request(stream, msg);
-                return;
-            }
-        };
-        (
-            encoded.tokens,
-            encoded.image_spans,
-            Some((prepared.embeddings, prepared.hidden, image_token_id)),
-        )
+        }
     };
-    let prompt_len = prompt_tokens.len();
-    if prompt_len == 0 || prompt_len >= state.cfg.slot.max_seq_len {
-        write_anthropic_invalid_request(
-            stream,
-            format!(
-                "prompt token count {prompt_len} outside valid range 1..{}",
-                state.cfg.slot.max_seq_len
-            ),
-        );
-        return;
-    }
-    spec.set_prompt_tokens(prompt_tokens);
-    spec.set_prompt_images(image_spans, image_embeddings);
+    let prompt_len = prepared.tokens.len();
+    spec.set_prompt_tokens(prepared.tokens);
+    spec.set_prompt_images(prepared.image_spans, prepared.image_embeddings);
     spec.set_priority(client_priority);
 
     let response_model = parsed

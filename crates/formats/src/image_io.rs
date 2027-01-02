@@ -208,17 +208,51 @@ pub fn decode_image_file(path: &Path) -> Result<(RgbImage, [u8; 32]), ImageDecod
     Ok((img, digest))
 }
 
-/// Decodes an image from a `data:image/<fmt>[;<params>];base64,<payload>` URL, or from a bare
-/// base64 payload when `media_type_hint` supplies the format (the Anthropic and OpenAI request
-/// shapes respectively). RFC 2397 parameters such as `;charset=utf-8` may precede the
-/// `;base64,` marker, and ASCII whitespace in the payload is ignored, so MIME line-wrapped
-/// base64 decodes too. Returns the decoded image plus the BLAKE3 digest of the base64-decoded
-/// encoded image file bytes — the bytes before any pixel decoding — the stable key for
-/// prompt-cache and checkpoint prefixing.
-pub fn decode_data_url_image(
+/// Base64-decoded encoded image payload validated against [`MAX_ENCODED_IMAGE_BYTES`] and
+/// paired with its declared image format and raw-byte BLAKE3 digest, prior to pixel decoding.
+#[derive(Debug)]
+pub struct EncodedDataUrlImage {
+    format: image::ImageFormat,
+    bytes: Vec<u8>,
+    digest: [u8; 32],
+}
+
+impl EncodedDataUrlImage {
+    /// BLAKE3 digest of the base64-decoded encoded image file bytes (before pixel decoding).
+    #[must_use]
+    pub fn digest(&self) -> &[u8; 32] {
+        &self.digest
+    }
+
+    /// Canonical lowercase format tag derived from the validated media type.
+    #[must_use]
+    pub fn format_tag(&self) -> &'static str {
+        match self.format {
+            image::ImageFormat::Png => "png",
+            image::ImageFormat::Jpeg => "jpeg",
+            image::ImageFormat::WebP => "webp",
+            image::ImageFormat::Gif => "gif",
+            image::ImageFormat::Bmp => "bmp",
+            _ => "other",
+        }
+    }
+
+    /// Decodes the validated encoded image bytes into an [`RgbImage`] under
+    /// [`MAX_DECODED_IMAGE_SIDE`], [`MAX_DECODED_ALLOC_BYTES`], and [`MAX_DECODED_IMAGE_PIXELS`].
+    pub fn decode(&self) -> Result<RgbImage, ImageDecodeError> {
+        let mut reader = ImageReader::with_format(Cursor::new(&self.bytes), self.format);
+        reader.limits(decode_limits());
+        into_rgb_image(reader.decode()?)
+    }
+}
+
+/// Parses and base64-decodes a `data:image/<fmt>[;<params>];base64,<payload>` URL, or a bare
+/// base64 payload when `media_type_hint` supplies the format, validating the media type and
+/// [`MAX_ENCODED_IMAGE_BYTES`] cap without decoding pixels yet.
+pub fn parse_data_url_image(
     data_url_or_b64: &str,
     media_type_hint: Option<&str>,
-) -> Result<(RgbImage, [u8; 32]), ImageDecodeError> {
+) -> Result<EncodedDataUrlImage, ImageDecodeError> {
     let data_url_rest = data_url_or_b64
         .get(..5)
         .filter(|prefix| prefix.eq_ignore_ascii_case("data:"))
@@ -276,9 +310,27 @@ pub fn decode_data_url_image(
         });
     }
     let digest = *blake3::hash(&bytes).as_bytes();
-    let mut reader = ImageReader::with_format(Cursor::new(&bytes), format);
-    reader.limits(decode_limits());
-    Ok((into_rgb_image(reader.decode()?)?, digest))
+    Ok(EncodedDataUrlImage {
+        format,
+        bytes,
+        digest,
+    })
+}
+
+/// Decodes an image from a `data:image/<fmt>[;<params>];base64,<payload>` URL, or from a bare
+/// base64 payload when `media_type_hint` supplies the format (the Anthropic and OpenAI request
+/// shapes respectively). RFC 2397 parameters such as `;charset=utf-8` may precede the
+/// `;base64,` marker, and ASCII whitespace in the payload is ignored, so MIME line-wrapped
+/// base64 decodes too. Returns the decoded image plus the BLAKE3 digest of the base64-decoded
+/// encoded image file bytes — the bytes before any pixel decoding — the stable key for
+/// prompt-cache and checkpoint prefixing.
+pub fn decode_data_url_image(
+    data_url_or_b64: &str,
+    media_type_hint: Option<&str>,
+) -> Result<(RgbImage, [u8; 32]), ImageDecodeError> {
+    let encoded = parse_data_url_image(data_url_or_b64, media_type_hint)?;
+    let digest = *encoded.digest();
+    Ok((encoded.decode()?, digest))
 }
 
 #[cfg(test)]

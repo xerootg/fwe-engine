@@ -24,8 +24,8 @@ use super::sched::SlotRun;
 use super::signals;
 use super::slot::{GenerationRequest, ModelSlot, SlotEngine, SlotSettings, StepStatus};
 use super::vision::{
-    ImagePayloadRef, ImageSpan, VisionProcessor, encode_test_base64, encode_test_png,
-    resolve_image_token_id, vision_model_weights_identity,
+    ImagePayloadRef, ImageSpan, MAX_IMAGES_PER_REQUEST, VisionProcessor, encode_test_base64,
+    encode_test_png, resolve_image_token_id, vision_model_weights_identity,
 };
 use super::{
     DEFAULT_SHUTDOWN_TIMEOUT_MS, DefaultSamplingConfig, ServerConfig, SharedState, ShutdownSignal,
@@ -800,6 +800,8 @@ fn multimodal_validation_and_ssrf_rejections() -> TestResult {
         "audio_url",
         "input_audio",
         "document",
+        "file",
+        "input_image",
     ] {
         let req = json!({
             "model": "glm5v-tiny",
@@ -1542,5 +1544,797 @@ fn multimodal_distinct_same_dimension_images_never_collide_across_all_four_cache
         assert_eq!(a_follow_committed, cold_follow_a_committed);
     }
 
+    Ok(())
+}
+
+#[test]
+fn pre_vit_context_gate_image_cap_post_prefill_drop_and_cursor_exhaustion() -> TestResult {
+    let url_a = png_data_url(28, 28, 0)?;
+    let b64_a = png_b64(28, 28, 0)?;
+
+    // 1. Expanded prompt exceeding `max_seq_len` returns 400 on both OpenAI and Anthropic
+    //    endpoints with zero ViT passes and zero LRU cache entries inserted.
+    let small_ctx_srv = start_glm5_server(Glm5ServerOpts {
+        max_seq_len: 48,
+        ..Glm5ServerOpts::default()
+    })?;
+    let small_vision = small_ctx_srv
+        .shared
+        .vision
+        .as_ref()
+        .ok_or("missing vision processor")?;
+
+    let oai_over_ctx = json!({
+        "model": "glm5v-tiny",
+        "max_tokens": 4,
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "image_url", "image_url": { "url": url_a } },
+                { "type": "image_url", "image_url": { "url": url_a } },
+                { "type": "image_url", "image_url": { "url": url_a } },
+                { "type": "text", "text": "Too many tokens." }
+            ]
+        }]
+    });
+    let (st_oai, raw_oai) = exchange_split(
+        small_ctx_srv.addr,
+        &http_post("/v1/chat/completions", &oai_over_ctx),
+    )?;
+    assert_eq!(st_oai, 400, "{raw_oai}");
+    assert_eq!(small_vision.vit_runs_for_test(), 0);
+    assert_eq!(small_vision.cache_len_for_test(), 0);
+
+    let anth_over_ctx = json!({
+        "model": "glm5v-tiny",
+        "max_tokens": 4,
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": b64_a } },
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": b64_a } },
+                { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": b64_a } },
+                { "type": "text", "text": "Too many tokens." }
+            ]
+        }]
+    });
+    let (st_anth, raw_anth) = exchange_split(
+        small_ctx_srv.addr,
+        &http_post_anthropic("/v1/messages", &anth_over_ctx),
+    )?;
+    assert_eq!(st_anth, 400, "{raw_anth}");
+    assert_eq!(small_vision.vit_runs_for_test(), 0);
+    assert_eq!(small_vision.cache_len_for_test(), 0);
+
+    // 2. Exceeding `MAX_IMAGES_PER_REQUEST` returns 400 with zero ViT passes across OpenAI,
+    //    Anthropic `/v1/messages`, and `/v1/messages/count_tokens`.
+    let cap_srv = start_glm5_server(Glm5ServerOpts {
+        max_seq_len: 1024,
+        ..Glm5ServerOpts::default()
+    })?;
+    let cap_vision = cap_srv
+        .shared
+        .vision
+        .as_ref()
+        .ok_or("missing vision processor")?;
+
+    let oai_parts: Vec<Value> = (0..=MAX_IMAGES_PER_REQUEST)
+        .map(|_| json!({ "type": "image_url", "image_url": { "url": url_a } }))
+        .collect();
+    let oai_too_many = json!({
+        "model": "glm5v-tiny",
+        "max_tokens": 4,
+        "messages": [{ "role": "user", "content": oai_parts }]
+    });
+    let (st_cap_oai, raw_cap_oai) = exchange_split(
+        cap_srv.addr,
+        &http_post("/v1/chat/completions", &oai_too_many),
+    )?;
+    assert_eq!(st_cap_oai, 400, "{raw_cap_oai}");
+    assert_eq!(cap_vision.vit_runs_for_test(), 0);
+    assert_eq!(cap_vision.cache_len_for_test(), 0);
+
+    let anth_parts: Vec<Value> = (0..=MAX_IMAGES_PER_REQUEST)
+        .map(|_| {
+            json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": "image/png", "data": b64_a }
+            })
+        })
+        .collect();
+    let anth_too_many = json!({
+        "model": "glm5v-tiny",
+        "max_tokens": 4,
+        "messages": [{ "role": "user", "content": anth_parts }]
+    });
+    for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+        let (st, raw) = exchange_split(cap_srv.addr, &http_post_anthropic(path, &anth_too_many))?;
+        assert_eq!(st, 400, "{path}: {raw}");
+        assert_eq!(cap_vision.vit_runs_for_test(), 0);
+        assert_eq!(cap_vision.cache_len_for_test(), 0);
+    }
+
+    // 3. Direct `ModelSlot` checks:
+    //    (a) `generation.image_embeddings` is dropped immediately once prefill finishes (before
+    //        decode tokens run);
+    //    (b) an unconsumed embedding row fails `step_prefill` via `require_exhausted`.
+    let fixtures = shared_fixtures()?;
+    let mmproj = LoadedGlm5Mmproj::open(&fixtures.mmproj_path)?;
+    let vision_cfg = mmproj.vision_config().clone();
+    let (mut slot, tok, hidden) = build_direct_slot(
+        &fixtures.model_path,
+        SlotSettings {
+            max_seq_len: 256,
+            use_mtp: false,
+            spec_ngram: 0,
+            spec_draft_max: None,
+            ctx_checkpoints: 0,
+            checkpoint_min_step: 0,
+            cache_ram: PromptCacheLimit::Disabled,
+        },
+        None,
+    )?;
+    let vision = VisionProcessor::new(mmproj, vision_cfg, hidden, 2)?;
+    let img_tok_id = resolve_image_token_id(&tok);
+    let prep = vision.encode_images(&[ImagePayloadRef::DataUrl(&url_a)])?;
+    let image_len = prep.plans[0].n_output_tokens;
+    let mut prompt_tokens: Vec<u32> = vec![10, 11, 12];
+    let img_start = prompt_tokens.len();
+    prompt_tokens.extend(std::iter::repeat_n(img_tok_id, image_len));
+    prompt_tokens.extend_from_slice(&[20, 21]);
+    let spans = vec![ImageSpan {
+        start: img_start,
+        len: image_len,
+        digest: prep.plans[0].digest,
+    }];
+
+    // Hold our own Arc handle outside the LRU cache to observe the slot's release after prefill.
+    let detached_emb: Arc<[f32]> = Arc::from(prep.embeddings.to_vec());
+    assert_eq!(Arc::strong_count(&detached_emb), 1);
+    let adm = slot.admit(
+        GenerationRequest {
+            prompt_tokens: prompt_tokens.clone(),
+            image_spans: spans.clone(),
+            image_embeddings: Some((Arc::clone(&detached_emb), hidden, img_tok_id)),
+            max_tokens: 4,
+            requested_max_tokens: Some(4),
+            sampling: SamplingParams::default(),
+            splitter: StreamContentSplitter::stop_only(Vec::new()),
+            grammar: None,
+            grammar_trigger: None,
+            logit_bias: Vec::new(),
+            reasoning_budget: None,
+        },
+        None,
+    )?;
+    assert_eq!(Arc::strong_count(&detached_emb), 2);
+    let cancel = AtomicBool::new(false);
+    while matches!(
+        slot.slot_infos()[adm.seq].run,
+        SlotRun::PromptQueued | SlotRun::PromptRunning
+    ) {
+        let _ = slot.step_prefill(adm.seq, &cancel, &mut |_| {})?;
+    }
+    assert_eq!(
+        Arc::strong_count(&detached_emb),
+        1,
+        "slot must drop generation.image_embeddings immediately after prefill finishes"
+    );
+    loop {
+        let mut results = slot.step_decode_batch(
+            &[super::slot::DecodeTask {
+                seq: adm.seq,
+                cancel: &cancel,
+            }],
+            &mut |_, _| {},
+        );
+        let (_, status) = results.pop().ok_or("missing decode result")?;
+        if status? == StepStatus::Finished {
+            let _ = slot.retire(adm.seq)?;
+            break;
+        }
+    }
+
+    // Extra unconsumed embedding row (`image_len + 1` rows for `image_len` placeholders) must
+    // fail prefill through `ImageEmbeddingCursor::require_exhausted`.
+    let mut extra_rows = prep.embeddings.to_vec();
+    extra_rows.resize((image_len + 1) * hidden, 0.25);
+    let extra_req = GenerationRequest {
+        prompt_tokens,
+        image_spans: spans,
+        image_embeddings: Some((Arc::from(extra_rows), hidden, img_tok_id)),
+        max_tokens: 2,
+        requested_max_tokens: Some(2),
+        sampling: SamplingParams::default(),
+        splitter: StreamContentSplitter::stop_only(Vec::new()),
+        grammar: None,
+        grammar_trigger: None,
+        logit_bias: Vec::new(),
+        reasoning_budget: None,
+    };
+    let exhaust_err = run_slot_once(&mut slot, extra_req)
+        .err()
+        .ok_or("expected unconsumed image embedding row to fail prefill")?
+        .to_string();
+    assert!(
+        exhaust_err.contains("unconsumed") || exhaust_err.contains("row"),
+        "unexpected exhaustion error: {exhaust_err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn http_header_first_auth_and_vision_conditional_body_limit() -> TestResult {
+    let exchange_headers_only = |addr: SocketAddr,
+                                 raw_headers: &str|
+     -> Result<(u16, String), Box<dyn std::error::Error>> {
+        let mut stream = TcpStream::connect(addr)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.write_all(raw_headers.as_bytes())?;
+        stream.flush()?;
+        // Intentionally keep the write half open without sending any body bytes: header-first
+        // auth and Content-Length rejection must respond and close immediately.
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw)?;
+        let (head, body) = raw
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| format!("malformed HTTP response: {raw}"))?;
+        let status_line = head.lines().next().ok_or("missing HTTP status line")?;
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .ok_or("missing HTTP status code")?
+            .parse()?;
+        Ok((status, body.to_owned()))
+    };
+
+    // (a) Unauthenticated request with a 32 MiB Content-Length on an `--api-key` server is
+    //     rejected with 401 immediately without waiting for or reading the body.
+    let vis_srv = start_glm5_server(Glm5ServerOpts::default())?;
+    for path in ["/v1/chat/completions", "/v1/messages"] {
+        let headers = format!(
+            "POST {path} HTTP/1.1\r\n\
+             Host: 127.0.0.1\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: 33554432\r\n\r\n"
+        );
+        let (st, body) = exchange_headers_only(vis_srv.addr, &headers)?;
+        assert_eq!(st, 401, "{path}: {body}");
+    }
+
+    // (b) Text-only server (`state.vision.is_none()`) rejects bodies > 16 MiB with 413.
+    let text_srv = start_glm5_server(Glm5ServerOpts {
+        with_mmproj: false,
+        ..Glm5ServerOpts::default()
+    })?;
+    let over_16m_headers = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Authorization: Bearer {API_KEY}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n",
+        16 * 1024 * 1024 + 1
+    );
+    let (st_text_413, body_text_413) = exchange_headers_only(text_srv.addr, &over_16m_headers)?;
+    assert_eq!(st_text_413, 413, "{body_text_413}");
+
+    // (c) Authenticated vision-enabled server accepts bodies between 16 MiB and 64 MiB
+    //     (17 MiB valid JSON) and rejects bodies > 64 MiB with 413.
+    let base_json =
+        r#"{"model":"glm5v-tiny","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#;
+    let target_len = 17 * 1024 * 1024;
+    let mut padded_body = String::with_capacity(target_len);
+    padded_body.push_str(base_json);
+    while padded_body.len() < target_len {
+        padded_body.push(' ');
+    }
+    let req_17m = format!(
+        "POST /v1/messages/count_tokens HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         x-api-key: {API_KEY}\r\n\
+         anthropic-version: 2023-06-01\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n{padded_body}",
+        padded_body.len()
+    );
+    let (st_17m, body_17m) = exchange_split(vis_srv.addr, &req_17m)?;
+    assert_eq!(st_17m, 200, "{body_17m}");
+    let cnt: Value = serde_json::from_str(&body_17m)?;
+    assert!(cnt["input_tokens"].as_u64().unwrap_or(0) > 0, "{body_17m}");
+
+    let over_64m_headers = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\n\
+         Host: 127.0.0.1\r\n\
+         Authorization: Bearer {API_KEY}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n",
+        64 * 1024 * 1024 + 1
+    );
+    let (st_vis_413, body_vis_413) = exchange_headers_only(vis_srv.addr, &over_64m_headers)?;
+    assert_eq!(st_vis_413, 413, "{body_vis_413}");
+    Ok(())
+}
+
+#[test]
+fn continuation_image_swap_across_resident_ram_and_disk_tiers() -> TestResult {
+    let url_a = png_data_url(28, 28, 0)?;
+    let url_b = png_data_url(28, 28, 1)?;
+    let exact_reply_grammar = concat!("root ::= \"</", "think", ">OK\"");
+
+    // 1. Resident continuation image swap over HTTP (`start_prefill` resident branch):
+    //    Turn 0 warms the shared pre-image prefix (capturing a pre-image checkpoint).
+    //    Turn 1 adds Image A and replies "OK".
+    //    Turn 2 continues the full conversation with Image B swapped into Image A's slot
+    //    (`prompt_tokens.len() > committed_tokens.len()` and `prompt_tokens.starts_with(&committed_tokens)`).
+    //    `timings.cache_n` must reuse ONLY the pre-image prefix (never Turn 1's committed tokens),
+    //    and Turn 2's output must match a cold prefill with Image B.
+    let res_srv = start_glm5_server(Glm5ServerOpts {
+        ctx_checkpoints: 4,
+        checkpoint_min_step: 4,
+        cache_ram: PromptCacheLimit::Disabled,
+        disk_dir: None,
+        ..Glm5ServerOpts::default()
+    })?;
+    let turn0 = json!({
+        "model": "glm5v-tiny",
+        "max_tokens": 24,
+        "temperature": 0.0,
+        "reasoning_budget_tokens": 0,
+        "chat_template_kwargs": { "clear_thinking": false },
+        "grammar": exact_reply_grammar,
+        "messages": [
+            { "role": "system", "content": "Be brief." },
+            { "role": "user", "content": "Context turn." }
+        ],
+    });
+    let (st0, raw0) = exchange_split(res_srv.addr, &http_post("/v1/chat/completions", &turn0))?;
+    assert_eq!(st0, 200, "{raw0}");
+    let r0: Value = serde_json::from_str(&raw0)?;
+    let t0_prompt_n = r0["usage"]["prompt_tokens"].as_u64().ok_or("t0 prompt_n")?;
+    assert_eq!(r0["choices"][0]["message"]["content"], json!("OK"));
+
+    let turn1 = json!({
+        "model": "glm5v-tiny",
+        "max_tokens": 24,
+        "temperature": 0.0,
+        "reasoning_budget_tokens": 0,
+        "chat_template_kwargs": { "clear_thinking": false },
+        "grammar": exact_reply_grammar,
+        "messages": [
+            { "role": "system", "content": "Be brief." },
+            { "role": "user", "content": "Context turn." },
+            { "role": "assistant", "content": "OK" },
+            {
+                "role": "user",
+                "content": [
+                    { "type": "image_url", "image_url": { "url": url_a } },
+                    { "type": "text", "text": "Describe" }
+                ]
+            }
+        ],
+    });
+    let (st1, raw1) = exchange_split(res_srv.addr, &http_post("/v1/chat/completions", &turn1))?;
+    assert_eq!(st1, 200, "{raw1}");
+    let r1: Value = serde_json::from_str(&raw1)?;
+    let t1_prompt_n = r1["usage"]["prompt_tokens"].as_u64().ok_or("t1 prompt_n")?;
+    assert_eq!(r1["choices"][0]["message"]["content"], json!("OK"));
+
+    let make_turn2 = |img_url: &str| {
+        json!({
+            "model": "glm5v-tiny",
+            "max_tokens": 8,
+            "temperature": 0.0,
+            "reasoning_budget_tokens": 0,
+            "chat_template_kwargs": { "clear_thinking": false },
+            "messages": [
+                { "role": "system", "content": "Be brief." },
+                { "role": "user", "content": "Context turn." },
+                { "role": "assistant", "content": "OK" },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "image_url", "image_url": { "url": img_url } },
+                        { "type": "text", "text": "Describe" }
+                    ]
+                },
+                { "role": "assistant", "content": "OK" },
+                { "role": "user", "content": "More detail" }
+            ],
+        })
+    };
+    let turn2_b = make_turn2(&url_b);
+    let (st2, raw2) = exchange_split(res_srv.addr, &http_post("/v1/chat/completions", &turn2_b))?;
+    assert_eq!(st2, 200, "{raw2}");
+    let r2: Value = serde_json::from_str(&raw2)?;
+    let cache_n_swap = r2["timings"]["cache_n"].as_u64().ok_or("cache_n")?;
+    assert!(
+        cache_n_swap >= t0_prompt_n && cache_n_swap < t1_prompt_n,
+        "resident continuation image swap must reuse only the pre-image prefix (>= {t0_prompt_n}, < {t1_prompt_n}), got cache_n={cache_n_swap}"
+    );
+
+    let cold_b_srv = start_glm5_server(Glm5ServerOpts::default())?;
+    let (st2_cold, raw2_cold) = exchange_split(
+        cold_b_srv.addr,
+        &http_post("/v1/chat/completions", &turn2_b),
+    )?;
+    assert_eq!(st2_cold, 200, "{raw2_cold}");
+    let r2_cold: Value = serde_json::from_str(&raw2_cold)?;
+    assert_eq!(r2_cold["timings"]["cache_n"], json!(0));
+    assert_eq!(
+        r2["choices"][0]["message"]["content"], r2_cold["choices"][0]["message"]["content"],
+        "resident continuation swap must match cold Turn 2 with Image B"
+    );
+
+    let turn2_a = make_turn2(&url_a);
+    let cold_a_srv = start_glm5_server(Glm5ServerOpts::default())?;
+    let (st2_a, raw2_a) = exchange_split(
+        cold_a_srv.addr,
+        &http_post("/v1/chat/completions", &turn2_a),
+    )?;
+    assert_eq!(st2_a, 200, "{raw2_a}");
+    let r2_a: Value = serde_json::from_str(&raw2_a)?;
+    assert_ne!(
+        r2["choices"][0]["message"]["content"], r2_a["choices"][0]["message"]["content"],
+        "Turn 2 with Image B must diverge from Turn 2 with Image A"
+    );
+
+    // 2. Two-tier RAM and Disk whole-entry vs checkpoint continuation swap
+    //    (`apply_restored_conversation`) and `winner_matches_resident` parking check.
+    let fixtures = shared_fixtures()?;
+    let mmproj = LoadedGlm5Mmproj::open(&fixtures.mmproj_path)?;
+    let active_cfg = mmproj.vision_config().clone();
+    let (mut cold_slot, tok, hidden) = build_direct_slot(
+        &fixtures.model_path,
+        SlotSettings {
+            max_seq_len: 256,
+            use_mtp: false,
+            spec_ngram: 0,
+            spec_draft_max: None,
+            ctx_checkpoints: 0,
+            checkpoint_min_step: 0,
+            cache_ram: PromptCacheLimit::Disabled,
+        },
+        None,
+    )?;
+    let vision = VisionProcessor::new(mmproj, active_cfg, hidden, 2)?;
+    let img_tok_id = resolve_image_token_id(&tok);
+    let prep_a = vision.encode_images(&[ImagePayloadRef::DataUrl(&url_a)])?;
+    let prep_b = vision.encode_images(&[ImagePayloadRef::DataUrl(&url_b)])?;
+
+    let shared_prefix: Vec<u32> = (10..30).collect();
+    let image_span_start = shared_prefix.len();
+    let image_len = prep_a.plans[0].n_output_tokens;
+    let suffix: Vec<u32> = vec![40, 41, 42, 43, 44, 45];
+    let mut base_tokens = shared_prefix.clone();
+    base_tokens.extend(std::iter::repeat_n(img_tok_id, image_len));
+    base_tokens.extend_from_slice(&suffix);
+
+    let span_a = vec![ImageSpan {
+        start: image_span_start,
+        len: image_len,
+        digest: prep_a.plans[0].digest,
+    }];
+    let span_b = vec![ImageSpan {
+        start: image_span_start,
+        len: image_len,
+        digest: prep_b.plans[0].digest,
+    }];
+
+    let make_req = |tokens: Vec<u32>,
+                    spans: Vec<ImageSpan>,
+                    emb: Arc<[f32]>,
+                    max_tokens: usize|
+     -> GenerationRequest {
+        GenerationRequest {
+            prompt_tokens: tokens,
+            image_spans: spans,
+            image_embeddings: Some((emb, hidden, img_tok_id)),
+            max_tokens,
+            requested_max_tokens: Some(max_tokens),
+            sampling: SamplingParams::default(),
+            splitter: StreamContentSplitter::stop_only(Vec::new()),
+            grammar: None,
+            grammar_trigger: None,
+            logit_bias: Vec::new(),
+            reasoning_budget: None,
+        }
+    };
+    let make_unrelated = |seed: u32| -> GenerationRequest {
+        GenerationRequest {
+            prompt_tokens: (seed..seed + 12).collect(),
+            image_spans: Vec::new(),
+            image_embeddings: None,
+            max_tokens: 4,
+            requested_max_tokens: Some(4),
+            sampling: SamplingParams::default(),
+            splitter: StreamContentSplitter::stop_only(Vec::new()),
+            grammar: None,
+            grammar_trigger: None,
+            logit_bias: Vec::new(),
+            reasoning_budget: None,
+        }
+    };
+
+    // Cold Turn 1 (Image A) and cold Turn 2 continuation (with Image B vs Image A).
+    let (_, cold_a_committed) = run_slot_once(
+        &mut cold_slot,
+        make_req(
+            base_tokens.clone(),
+            span_a.clone(),
+            Arc::clone(&prep_a.embeddings),
+            16,
+        ),
+    )?;
+    let mut follow_tokens = cold_a_committed.clone();
+    follow_tokens.push(55);
+
+    let (mut cold_follow_a_slot, _, _) = build_direct_slot(
+        &fixtures.model_path,
+        SlotSettings {
+            max_seq_len: 256,
+            use_mtp: false,
+            spec_ngram: 0,
+            spec_draft_max: None,
+            ctx_checkpoints: 0,
+            checkpoint_min_step: 0,
+            cache_ram: PromptCacheLimit::Disabled,
+        },
+        None,
+    )?;
+    let (_, cold_follow_a_committed) = run_slot_once(
+        &mut cold_follow_a_slot,
+        make_req(
+            follow_tokens.clone(),
+            span_a.clone(),
+            Arc::clone(&prep_a.embeddings),
+            8,
+        ),
+    )?;
+
+    let (mut cold_follow_b_slot, _, _) = build_direct_slot(
+        &fixtures.model_path,
+        SlotSettings {
+            max_seq_len: 256,
+            use_mtp: false,
+            spec_ngram: 0,
+            spec_draft_max: None,
+            ctx_checkpoints: 0,
+            checkpoint_min_step: 0,
+            cache_ram: PromptCacheLimit::Disabled,
+        },
+        None,
+    )?;
+    let (_, cold_follow_b_committed) = run_slot_once(
+        &mut cold_follow_b_slot,
+        make_req(
+            follow_tokens.clone(),
+            span_b.clone(),
+            Arc::clone(&prep_b.embeddings),
+            8,
+        ),
+    )?;
+    assert_ne!(
+        cold_follow_a_committed, cold_follow_b_committed,
+        "Turn 2 continuation with Image B must diverge from Image A"
+    );
+
+    // Run the exact same continuation-swap scenario on both RAM and Disk tiers.
+    for use_disk in [false, true] {
+        let disk_dir = tempfile::tempdir()?;
+        let (mut slot, _, _) = build_direct_slot(
+            &fixtures.model_path,
+            SlotSettings {
+                max_seq_len: 256,
+                use_mtp: false,
+                spec_ngram: 0,
+                spec_draft_max: None,
+                ctx_checkpoints: 4,
+                checkpoint_min_step: 4,
+                cache_ram: if use_disk {
+                    PromptCacheLimit::Disabled
+                } else {
+                    PromptCacheLimit::Unlimited
+                },
+            },
+            use_disk.then_some(disk_dir.path()),
+        )?;
+
+        // Pre-warm `shared_prefix` so a pre-image checkpoint lands at `image_span_start`.
+        let _ = run_slot_once(
+            &mut slot,
+            GenerationRequest {
+                prompt_tokens: shared_prefix.clone(),
+                image_spans: Vec::new(),
+                image_embeddings: None,
+                max_tokens: 1,
+                requested_max_tokens: Some(1),
+                sampling: SamplingParams::default(),
+                splitter: StreamContentSplitter::stop_only(Vec::new()),
+                grammar: None,
+                grammar_trigger: None,
+                logit_bias: Vec::new(),
+                reasoning_budget: None,
+            },
+        )?;
+        // Run Turn 1 with Image A (keeps pre-image checkpoint and full committed tokens).
+        let (t1_cn, t1_committed) = run_slot_once(
+            &mut slot,
+            make_req(
+                base_tokens.clone(),
+                span_a.clone(),
+                Arc::clone(&prep_a.embeddings),
+                16,
+            ),
+        )?;
+        assert_eq!(t1_cn, image_span_start);
+        assert_eq!(t1_committed, cold_a_committed);
+
+        // Park Turn 1 into RAM (or spill to disk) via an unrelated prompt.
+        let _ = run_slot_once(&mut slot, make_unrelated(140))?;
+        if use_disk {
+            slot.drain_disk_prompt_cache_for_test();
+            assert!(slot.disk_entry_count_for_test() >= 1);
+        }
+
+        // Send Turn 2 continuation with Image B swapped in: `follow_tokens` starts with
+        // `entry.tokens`, pre-image checkpoint matches, full-entry spans do NOT match!
+        let (swap_cn, swap_committed) = run_slot_once(
+            &mut slot,
+            make_req(
+                follow_tokens.clone(),
+                span_b.clone(),
+                Arc::clone(&prep_b.embeddings),
+                8,
+            ),
+        )?;
+        assert_eq!(
+            swap_cn,
+            image_span_start,
+            "tier={} must restore only pre-image checkpoint ({image_span_start}), never full entry ({})",
+            if use_disk { "disk" } else { "ram" },
+            cold_a_committed.len()
+        );
+        assert_eq!(
+            swap_committed,
+            cold_follow_b_committed,
+            "tier={} continuation swap must match cold Image B bit-for-bit",
+            if use_disk { "disk" } else { "ram" }
+        );
+    }
+
+    // 3. `winner_matches_resident` parking check: when a parked Image B winner's tokens start
+    //    with the resident Image A conversation's tokens, Image A must still be parked into RAM
+    //    because their image spans differ.
+    {
+        let (mut slot, _, _) = build_direct_slot(
+            &fixtures.model_path,
+            SlotSettings {
+                max_seq_len: 256,
+                use_mtp: false,
+                spec_ngram: 0,
+                spec_draft_max: None,
+                ctx_checkpoints: 0,
+                checkpoint_min_step: 0,
+                cache_ram: PromptCacheLimit::Unlimited,
+            },
+            None,
+        )?;
+        let (_, a_short) = run_slot_once(
+            &mut slot,
+            make_req(
+                base_tokens.clone(),
+                span_a.clone(),
+                Arc::clone(&prep_a.embeddings),
+                2,
+            ),
+        )?;
+        let mut b_long_prompt = a_short.clone();
+        b_long_prompt.push(55);
+        let (_, b_long) = run_slot_once(
+            &mut slot,
+            make_req(
+                b_long_prompt,
+                span_b.clone(),
+                Arc::clone(&prep_b.embeddings),
+                2,
+            ),
+        )?;
+        // Park `b_long` (`span_b`) into RAM.
+        let _ = run_slot_once(&mut slot, make_unrelated(180))?;
+        // Make `a_short` (`span_a`) resident on the slot.
+        let _ = run_slot_once(
+            &mut slot,
+            make_req(
+                base_tokens,
+                span_a.clone(),
+                Arc::clone(&prep_a.embeddings),
+                2,
+            ),
+        )?;
+        // Claim `b_long` (`span_b`) while `a_short` (`span_a`) is resident.
+        let mut b_follow = b_long.clone();
+        b_follow.push(56);
+        let (b_follow_cn, _) = run_slot_once(
+            &mut slot,
+            make_req(b_follow, span_b, Arc::clone(&prep_b.embeddings), 2),
+        )?;
+        assert_eq!(b_follow_cn, b_long.len());
+
+        // `a_short` must have been parked into RAM (not skipped by `winner_matches_resident`).
+        let mut a_follow = a_short.clone();
+        a_follow.push(57);
+        let (a_follow_cn, _) = run_slot_once(
+            &mut slot,
+            make_req(a_follow, span_a, Arc::clone(&prep_a.embeddings), 2),
+        )?;
+        assert_eq!(
+            a_follow_cn,
+            a_short.len(),
+            "resident Image A must be parked even when the Image B winner shares its token prefix"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn literal_image_tags_in_user_text_do_not_desynchronize_placeholders() -> TestResult {
+    let srv = start_glm5_server(Glm5ServerOpts::default())?;
+    let img_url = png_data_url(28, 28, 0)?;
+    let literal_text = concat!(
+        "Literal <|",
+        "begin_of_image",
+        "|><|",
+        "image",
+        "|><|",
+        "end_of_image",
+        "|> text."
+    );
+
+    // 1. 0 attached images: literal `<|image|>` tags are treated purely as text (no ViT run,
+    //    no expansion).
+    let req_zero = json!({
+        "model": "glm5v-tiny",
+        "max_tokens": 4,
+        "temperature": 0.0,
+        "reasoning_budget_tokens": 0,
+        "messages": [{ "role": "user", "content": literal_text }]
+    });
+    let (st0, raw0) = exchange_split(srv.addr, &http_post("/v1/chat/completions", &req_zero))?;
+    assert_eq!(st0, 200, "{raw0}");
+    let r0: Value = serde_json::from_str(&raw0)?;
+    let pt0 = r0["usage"]["prompt_tokens"].as_u64().ok_or("pt0")?;
+    let vision = srv
+        .shared
+        .vision
+        .as_ref()
+        .ok_or("missing vision processor")?;
+    assert_eq!(vision.vit_runs_for_test(), 0);
+
+    // 2. 1 attached image alongside the same literal user text: only the attached image
+    //    expands (16 image tokens plus begin/end markers), with zero placeholder desync.
+    let req_one = json!({
+        "model": "glm5v-tiny",
+        "max_tokens": 4,
+        "temperature": 0.0,
+        "reasoning_budget_tokens": 0,
+        "messages": [{
+            "role": "user",
+            "content": [
+                { "type": "image_url", "image_url": { "url": img_url } },
+                { "type": "text", "text": literal_text }
+            ]
+        }]
+    });
+    let (st1, raw1) = exchange_split(srv.addr, &http_post("/v1/chat/completions", &req_one))?;
+    assert_eq!(st1, 200, "{raw1}");
+    let r1: Value = serde_json::from_str(&raw1)?;
+    let pt1 = r1["usage"]["prompt_tokens"].as_u64().ok_or("pt1")?;
+    assert!(
+        pt1 >= pt0 + 16,
+        "1 attached image must expand by at least 16 tokens over 0-image literal prompt ({pt0} -> {pt1})"
+    );
+    assert_eq!(vision.vit_runs_for_test(), 1);
     Ok(())
 }

@@ -37,8 +37,10 @@ use crate::chat::{
 };
 
 /// Upper bound on total rendered prompt bytes for a single chat request (`32 MiB`, twice
-/// the HTTP `16 MiB` request-body limit), preventing `tool_reference` expansion from
-/// amplifying a small request into unbounded memory.
+/// the default `16 MiB` text-only HTTP request-body limit; vision-enabled servers permit up
+/// to `64 MiB` request bodies for base64 image payloads whose raw bytes are not copied into
+/// the rendered prompt text), preventing `tool_reference` expansion from amplifying a small
+/// request into unbounded memory.
 const MAX_RENDERED_PROMPT_BYTES: usize = 32 * 1024 * 1024;
 
 const HEADER_PREFIX: &str = concat!("[", "gMASK", "]<", "sop", "><|", "system", "|>");

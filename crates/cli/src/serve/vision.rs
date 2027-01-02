@@ -18,7 +18,7 @@ use fwe_core::glm5_vision::{Glm5VisionConfig, RgbImage, plan_glm5_canvas, prepro
 use fwe_core::glm5_vision_tower::{
     Glm5VisionScratch, VisionAttnPrecision, encode_glm5_preprocessed_image,
 };
-use fwe_formats::image_io::decode_data_url_image;
+use fwe_formats::image_io::{EncodedDataUrlImage, parse_data_url_image};
 use fwe_formats::mmproj::LoadedGlm5Mmproj;
 use fwe_formats::tokenizer::BpeTokenizer;
 
@@ -26,6 +26,14 @@ use crate::chat::{
     ChatJson, ChatMessage, ContentPart, EmittedImagePart, MessageContent, RenderedChatPrompt,
 };
 use crate::encode_with_image_placeholder;
+
+/// Maximum number of images accepted in a single HTTP request.
+pub(super) const MAX_IMAGES_PER_REQUEST: usize = 32;
+
+/// Maximum decoded RGB pixel buffer retained between planning and ViT encoding (4 MiB).
+/// Larger images are released immediately after canvas planning and decoded one at a time
+/// during encoding so concurrent images never multiply decoded pixel memory.
+const INLINE_DECODED_RGB_CAP_BYTES: usize = 4 * 1024 * 1024;
 
 /// Byte cap on cached projected image embeddings (64 MiB).
 const VISION_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
@@ -162,19 +170,34 @@ pub(super) fn prefix_matches_with_spans(
         && image_spans_compatible_up_to(cached_spans, prompt_spans, cached_tokens.len())
 }
 
-/// Domain-separated BLAKE3 digest binding a decoded image's raw encoded bytes, the active
-/// vision pixel budget, and the projector's weights digest.
+/// Domain-separated BLAKE3 digest binding a decoded image's raw encoded bytes, decoded pixel
+/// dimensions, the active vision pixel budget, and the projector's weights digest.
 pub(super) fn image_span_digest(
     decoded_image_digest: &[u8; 32],
+    width: u32,
+    height: u32,
     vision_config: &Glm5VisionConfig,
     mmproj_digest: &[u8; 32],
 ) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"fwe.glm5v.image_span.v1\0");
     hasher.update(decoded_image_digest);
+    hasher.update(&width.to_le_bytes());
+    hasher.update(&height.to_le_bytes());
     hasher.update(&vision_config.image_min_pixels().to_le_bytes());
     hasher.update(&vision_config.image_max_pixels().to_le_bytes());
     hasher.update(mmproj_digest);
+    *hasher.finalize().as_bytes()
+}
+
+/// Domain-separated BLAKE3 key over the declared format tag and raw encoded image bytes used
+/// to hit [`VisionEmbeddingCache`] before decoding pixels.
+fn raw_image_cache_key(format_tag: &str, raw_digest: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"fwe.glm5v.raw_image_cache.v1\0");
+    hasher.update(&(format_tag.len() as u64).to_le_bytes());
+    hasher.update(format_tag.as_bytes());
+    hasher.update(raw_digest);
     *hasher.finalize().as_bytes()
 }
 
@@ -222,10 +245,10 @@ pub(super) struct PreparedPromptImages {
     pub(super) hidden: usize,
 }
 
-/// One LRU-cached projected image entry.
+/// One LRU-cached projected image entry keyed by `(format_tag, raw_digest)`.
 struct CachedImageEntry {
-    digest: [u8; 32],
-    n_output_tokens: usize,
+    raw_key: [u8; 32],
+    plan: PlannedImage,
     embeddings: Arc<[f32]>,
     bytes: usize,
 }
@@ -248,20 +271,20 @@ impl VisionEmbeddingCache {
         }
     }
 
-    fn get(&mut self, digest: &[u8; 32]) -> Option<(usize, Arc<[f32]>)> {
-        let pos = self.entries.iter().position(|e| &e.digest == digest)?;
+    fn get(&mut self, raw_key: &[u8; 32]) -> Option<(PlannedImage, Arc<[f32]>)> {
+        let pos = self.entries.iter().position(|e| &e.raw_key == raw_key)?;
         let entry = self.entries.remove(pos)?;
-        let out = (entry.n_output_tokens, Arc::clone(&entry.embeddings));
+        let out = (entry.plan, Arc::clone(&entry.embeddings));
         self.entries.push_back(entry);
         Some(out)
     }
 
-    fn insert(&mut self, digest: [u8; 32], n_output_tokens: usize, embeddings: Arc<[f32]>) {
+    fn insert(&mut self, raw_key: [u8; 32], plan: PlannedImage, embeddings: Arc<[f32]>) {
         let bytes = embeddings.len().saturating_mul(size_of::<f32>());
         if self.max_entries == 0 || bytes > self.max_bytes {
             return;
         }
-        if let Some(pos) = self.entries.iter().position(|e| e.digest == digest)
+        if let Some(pos) = self.entries.iter().position(|e| e.raw_key == raw_key)
             && let Some(old) = self.entries.remove(pos)
         {
             self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
@@ -276,12 +299,30 @@ impl VisionEmbeddingCache {
         }
         self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.entries.push_back(CachedImageEntry {
-            digest,
-            n_output_tokens,
+            raw_key,
+            plan,
             embeddings,
             bytes,
         });
     }
+}
+
+enum PendingImageSource {
+    Decoded(RgbImage),
+    Encoded(EncodedDataUrlImage),
+    DuplicateOf(usize),
+}
+
+enum PlannedWork {
+    Cached {
+        plan: PlannedImage,
+        embeddings: Arc<[f32]>,
+    },
+    Pending {
+        raw_key: [u8; 32],
+        plan: PlannedImage,
+        source: PendingImageSource,
+    },
 }
 
 /// Reusable worker state held behind a single permit so concurrent HTTP connections serialize
@@ -291,6 +332,8 @@ struct VisionWorker {
     cpu_scratch: CpuVisionScratch,
     vision_scratch: Glm5VisionScratch,
     cache: VisionEmbeddingCache,
+    #[cfg(test)]
+    vit_runs: usize,
 }
 
 /// Bounded multimodal image processor owned by `SharedState` when `fwe serve --mmproj` is set.
@@ -321,13 +364,16 @@ impl VisionProcessor {
                 cpu_scratch: CpuVisionScratch::new(),
                 vision_scratch: Glm5VisionScratch::new(),
                 cache: VisionEmbeddingCache::new(VISION_CACHE_MAX_BYTES, VISION_CACHE_MAX_ENTRIES),
+                #[cfg(test)]
+                vit_runs: 0,
             }),
         })
     }
 
-    /// Decodes each image under the bounded worker permit and plans its canvas token count via
-    /// [`plan_glm5_canvas`] without running the vision transformer (used by
-    /// `/v1/messages/count_tokens`).
+    /// Plans each image's canvas token count and span digest under the bounded worker permit
+    /// without running the vision transformer (used by `/v1/messages/count_tokens`). Repeated
+    /// images already in the LRU cache reuse their planned token count without re-decoding
+    /// pixels.
     pub(super) fn plan_only(
         &self,
         sources: &[ImagePayloadRef<'_>],
@@ -335,30 +381,59 @@ impl VisionProcessor {
         if sources.is_empty() {
             return Ok(Vec::new());
         }
-        let _guard = self
+        check_image_count_limit(sources.len())?;
+        let mut worker = self
             .worker
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mmproj_digest = self.mmproj.weights_digest();
         let mut plans = Vec::with_capacity(sources.len());
+        let mut seen_keys: Vec<([u8; 32], PlannedImage)> = Vec::new();
         for &src in sources {
-            let (rgb, raw_digest) = decode_payload(src)?;
-            let plan = plan_glm5_canvas(rgb.width(), rgb.height(), &self.vision_config)
+            let encoded = parse_payload(src)?;
+            let raw_key = raw_image_cache_key(encoded.format_tag(), encoded.digest());
+            if let Some((plan, _)) = worker.cache.get(&raw_key) {
+                plans.push(plan);
+                continue;
+            }
+            if let Some((_, plan)) = seen_keys.iter().find(|(k, _)| *k == raw_key) {
+                plans.push(*plan);
+                continue;
+            }
+            let rgb = encoded
+                .decode()
+                .map_err(|err| format!("invalid image payload: {err}"))?;
+            let plan_canvas = plan_glm5_canvas(rgb.width(), rgb.height(), &self.vision_config)
                 .map_err(|err| format!("vision canvas plan failed: {err}"))?;
-            let digest = image_span_digest(&raw_digest, &self.vision_config, &mmproj_digest);
-            plans.push(PlannedImage {
-                n_output_tokens: plan.n_output_tokens() as usize,
+            let n_output_tokens = plan_canvas.n_output_tokens() as usize;
+            if n_output_tokens == 0 {
+                return Err("image planned zero output tokens".to_owned());
+            }
+            let digest = image_span_digest(
+                encoded.digest(),
+                rgb.width(),
+                rgb.height(),
+                &self.vision_config,
+                &mmproj_digest,
+            );
+            let plan = PlannedImage {
+                n_output_tokens,
                 digest,
-            });
+            };
+            seen_keys.push((raw_key, plan));
+            plans.push(plan);
         }
         Ok(plans)
     }
 
-    /// Decodes and encodes every image in `sources` in order under the bounded worker permit,
-    /// reusing cached projected rows on repeated `image_span_digest` hits.
-    pub(super) fn encode_images(
+    /// Plans every image under the worker lock, rejects any request whose expanded prompt length
+    /// reaches `max_seq_len` before running ViT or allocating embedding buffers, and then encodes
+    /// uncached images into a single contiguous projected embedding buffer.
+    pub(super) fn encode_images_bounded(
         &self,
         sources: &[ImagePayloadRef<'_>],
+        base_token_len: usize,
+        max_seq_len: usize,
     ) -> Result<PreparedPromptImages, String> {
         if sources.is_empty() {
             return Ok(PreparedPromptImages {
@@ -367,81 +442,248 @@ impl VisionProcessor {
                 hidden: self.hidden,
             });
         }
+        check_image_count_limit(sources.len())?;
+        if base_token_len >= max_seq_len {
+            return Err(format!(
+                "prompt token count {base_token_len} exceeds context length {max_seq_len}"
+            ));
+        }
+
         let mut worker = self
             .worker
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mmproj_digest = self.mmproj.weights_digest();
-        let tower_weights = self.mmproj.tower_weights();
-        let mut plans = Vec::with_capacity(sources.len());
-        let mut chunks: Vec<Arc<[f32]>> = Vec::with_capacity(sources.len());
-        let mut total_elems = 0usize;
+        let mut planned: Vec<PlannedWork> = Vec::with_capacity(sources.len());
+        let mut expanded_prompt_len = base_token_len;
+        let mut total_image_tokens = 0usize;
 
         for &src in sources {
-            let (rgb, raw_digest) = decode_payload(src)?;
-            let span_digest = image_span_digest(&raw_digest, &self.vision_config, &mmproj_digest);
-            let (n_output_tokens, rows) = if let Some(hit) = worker.cache.get(&span_digest) {
-                hit
-            } else {
-                let pre = preprocess_glm5_image(&rgb, &self.vision_config)
-                    .map_err(|err| format!("vision preprocessing failed: {err}"))?;
-                let VisionWorker {
-                    cpu,
-                    cpu_scratch,
-                    vision_scratch,
-                    ..
-                } = &mut *worker;
-                let mut ops = CpuVisionOps::with_scratch(cpu, cpu_scratch);
-                let emb = encode_glm5_preprocessed_image(
-                    &tower_weights,
-                    &pre,
-                    VisionAttnPrecision::F16Kv,
-                    &mut ops,
-                    vision_scratch,
-                )
-                .map_err(|err| format!("vision encoder failed: {err}"))?;
-                let n_toks = pre.n_output_tokens() as usize;
-                let expected = n_toks
-                    .checked_mul(self.hidden)
-                    .ok_or_else(|| "vision embedding size overflow".to_owned())?;
-                if emb.len() != expected {
-                    return Err(format!(
-                        "vision projector returned {} values for {n_toks} tokens of width {}",
-                        emb.len(),
-                        self.hidden
-                    ));
+            let encoded = parse_payload(src)?;
+            let raw_key = raw_image_cache_key(encoded.format_tag(), encoded.digest());
+            let item = if let Some((plan, embeddings)) = worker.cache.get(&raw_key) {
+                PlannedWork::Cached { plan, embeddings }
+            } else if let Some((earlier_idx, earlier_plan)) =
+                planned.iter().enumerate().find_map(|(idx, p)| match p {
+                    PlannedWork::Pending {
+                        raw_key: k, plan, ..
+                    } if *k == raw_key => Some((idx, *plan)),
+                    _ => None,
+                })
+            {
+                PlannedWork::Pending {
+                    raw_key,
+                    plan: earlier_plan,
+                    source: PendingImageSource::DuplicateOf(earlier_idx),
                 }
-                let shared: Arc<[f32]> = Arc::from(emb.into_boxed_slice());
-                worker
-                    .cache
-                    .insert(span_digest, n_toks, Arc::clone(&shared));
-                (n_toks, shared)
+            } else {
+                let rgb = encoded
+                    .decode()
+                    .map_err(|err| format!("invalid image payload: {err}"))?;
+                let plan_canvas = plan_glm5_canvas(rgb.width(), rgb.height(), &self.vision_config)
+                    .map_err(|err| format!("vision canvas plan failed: {err}"))?;
+                let n_output_tokens = plan_canvas.n_output_tokens() as usize;
+                if n_output_tokens == 0 {
+                    return Err("image planned zero output tokens".to_owned());
+                }
+                let digest = image_span_digest(
+                    encoded.digest(),
+                    rgb.width(),
+                    rgb.height(),
+                    &self.vision_config,
+                    &mmproj_digest,
+                );
+                let source = if rgb.pixels().len() <= INLINE_DECODED_RGB_CAP_BYTES {
+                    PendingImageSource::Decoded(rgb)
+                } else {
+                    drop(rgb);
+                    PendingImageSource::Encoded(encoded)
+                };
+                PlannedWork::Pending {
+                    raw_key,
+                    plan: PlannedImage {
+                        n_output_tokens,
+                        digest,
+                    },
+                    source,
+                }
             };
-            total_elems = total_elems
-                .checked_add(rows.len())
-                .ok_or_else(|| "total image embedding size overflow".to_owned())?;
-            plans.push(PlannedImage {
-                n_output_tokens,
-                digest: span_digest,
-            });
-            chunks.push(rows);
+
+            let n_output_tokens = match &item {
+                PlannedWork::Cached { plan, .. } | PlannedWork::Pending { plan, .. } => {
+                    plan.n_output_tokens
+                }
+            };
+            if n_output_tokens == 0 {
+                return Err("image planned zero output tokens".to_owned());
+            }
+            expanded_prompt_len = expanded_prompt_len
+                .checked_add(n_output_tokens - 1)
+                .ok_or_else(|| "expanded prompt token count overflow".to_owned())?;
+            if expanded_prompt_len >= max_seq_len {
+                return Err(format!(
+                    "prompt token count {expanded_prompt_len} exceeds context length {max_seq_len}"
+                ));
+            }
+            total_image_tokens = total_image_tokens
+                .checked_add(n_output_tokens)
+                .ok_or_else(|| "total image token count overflow".to_owned())?;
+            planned.push(item);
         }
 
-        let embeddings = if chunks.len() == 1 {
-            chunks.pop().unwrap_or_else(|| Arc::from([] as [f32; 0]))
-        } else {
-            let mut merged = Vec::with_capacity(total_elems);
-            for chunk in &chunks {
-                merged.extend_from_slice(chunk);
+        let total_elems = total_image_tokens
+            .checked_mul(self.hidden)
+            .ok_or_else(|| "total image embedding size overflow".to_owned())?;
+        let tower_weights = self.mmproj.tower_weights();
+
+        if planned.len() == 1 {
+            let only = planned
+                .pop()
+                .ok_or_else(|| "missing planned image entry".to_owned())?;
+            let (plan, embeddings) = match only {
+                PlannedWork::Cached { plan, embeddings } => (plan, embeddings),
+                PlannedWork::Pending {
+                    raw_key,
+                    plan,
+                    source,
+                } => {
+                    let rgb = match source {
+                        PendingImageSource::Decoded(rgb) => rgb,
+                        PendingImageSource::Encoded(encoded) => encoded
+                            .decode()
+                            .map_err(|err| format!("invalid image payload: {err}"))?,
+                        PendingImageSource::DuplicateOf(_) => {
+                            return Err("single planned image cannot be a duplicate".to_owned());
+                        }
+                    };
+                    let emb = self.run_vit_for_image(&mut worker, &tower_weights, &rgb, plan)?;
+                    let shared: Arc<[f32]> = Arc::from(emb);
+                    worker.cache.insert(raw_key, plan, Arc::clone(&shared));
+                    (plan, shared)
+                }
+            };
+            return Ok(PreparedPromptImages {
+                plans: vec![plan],
+                embeddings,
+                hidden: self.hidden,
+            });
+        }
+
+        let mut merged = Vec::with_capacity(total_elems);
+        let mut plans = Vec::with_capacity(planned.len());
+        let mut item_ranges: Vec<(usize, usize)> = Vec::with_capacity(planned.len());
+
+        for item in planned {
+            let range_start = merged.len();
+            match item {
+                PlannedWork::Cached { plan, embeddings } => {
+                    merged.extend_from_slice(&embeddings);
+                    plans.push(plan);
+                }
+                PlannedWork::Pending {
+                    raw_key,
+                    plan,
+                    source,
+                } => {
+                    match source {
+                        PendingImageSource::DuplicateOf(earlier_idx) => {
+                            let &(start, end) = item_ranges
+                                .get(earlier_idx)
+                                .ok_or_else(|| "invalid duplicate image index".to_owned())?;
+                            merged.extend_from_within(start..end);
+                        }
+                        PendingImageSource::Decoded(rgb) => {
+                            let emb =
+                                self.run_vit_for_image(&mut worker, &tower_weights, &rgb, plan)?;
+                            merged.extend_from_slice(&emb);
+                            worker.cache.insert(raw_key, plan, Arc::from(emb));
+                        }
+                        PendingImageSource::Encoded(encoded) => {
+                            let rgb = encoded
+                                .decode()
+                                .map_err(|err| format!("invalid image payload: {err}"))?;
+                            let emb =
+                                self.run_vit_for_image(&mut worker, &tower_weights, &rgb, plan)?;
+                            merged.extend_from_slice(&emb);
+                            worker.cache.insert(raw_key, plan, Arc::from(emb));
+                        }
+                    }
+                    plans.push(plan);
+                }
             }
-            Arc::from(merged.into_boxed_slice())
-        };
+            item_ranges.push((range_start, merged.len()));
+        }
+
+        if merged.len() != total_elems {
+            return Err(format!(
+                "merged image embeddings length {} did not match planned {total_elems}",
+                merged.len()
+            ));
+        }
 
         Ok(PreparedPromptImages {
             plans,
-            embeddings,
+            embeddings: Arc::from(merged),
             hidden: self.hidden,
         })
+    }
+
+    /// Decodes and encodes every image in `sources` in order under the bounded worker permit,
+    /// reusing cached projected rows on repeated hits.
+    #[cfg(test)]
+    pub(super) fn encode_images(
+        &self,
+        sources: &[ImagePayloadRef<'_>],
+    ) -> Result<PreparedPromptImages, String> {
+        self.encode_images_bounded(sources, 0, usize::MAX)
+    }
+
+    fn run_vit_for_image(
+        &self,
+        worker: &mut VisionWorker,
+        tower_weights: &fwe_core::glm5_vision_tower::Glm5VisionTowerWeights<'_>,
+        rgb: &RgbImage,
+        plan: PlannedImage,
+    ) -> Result<Vec<f32>, String> {
+        let pre = preprocess_glm5_image(rgb, &self.vision_config)
+            .map_err(|err| format!("vision preprocessing failed: {err}"))?;
+        let n_toks = pre.n_output_tokens() as usize;
+        if n_toks != plan.n_output_tokens {
+            return Err(format!(
+                "vision preprocessing produced {n_toks} tokens, expected planned {}",
+                plan.n_output_tokens
+            ));
+        }
+        #[cfg(test)]
+        {
+            worker.vit_runs = worker.vit_runs.saturating_add(1);
+        }
+        let VisionWorker {
+            cpu,
+            cpu_scratch,
+            vision_scratch,
+            ..
+        } = worker;
+        let mut ops = CpuVisionOps::with_scratch(cpu, cpu_scratch);
+        let emb = encode_glm5_preprocessed_image(
+            tower_weights,
+            &pre,
+            VisionAttnPrecision::F16Kv,
+            &mut ops,
+            vision_scratch,
+        )
+        .map_err(|err| format!("vision encoder failed: {err}"))?;
+        let expected = n_toks
+            .checked_mul(self.hidden)
+            .ok_or_else(|| "vision embedding size overflow".to_owned())?;
+        if emb.len() != expected {
+            return Err(format!(
+                "vision projector returned {} values for {n_toks} tokens of width {}",
+                emb.len(),
+                self.hidden
+            ));
+        }
+        Ok(emb)
     }
 
     #[cfg(test)]
@@ -453,13 +695,30 @@ impl VisionProcessor {
             .entries
             .len()
     }
+
+    #[cfg(test)]
+    pub(super) fn vit_runs_for_test(&self) -> usize {
+        self.worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .vit_runs
+    }
 }
 
-fn decode_payload(src: ImagePayloadRef<'_>) -> Result<(RgbImage, [u8; 32]), String> {
+fn check_image_count_limit(count: usize) -> Result<(), String> {
+    if count > MAX_IMAGES_PER_REQUEST {
+        return Err(format!(
+            "request contains {count} images, exceeding maximum of {MAX_IMAGES_PER_REQUEST}"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_payload(src: ImagePayloadRef<'_>) -> Result<EncodedDataUrlImage, String> {
     match src {
-        ImagePayloadRef::DataUrl(url) => decode_data_url_image(url, None),
+        ImagePayloadRef::DataUrl(url) => parse_data_url_image(url, None),
         ImagePayloadRef::Base64 { media_type, data } => {
-            decode_data_url_image(data, Some(media_type))
+            parse_data_url_image(data, Some(media_type))
         }
     }
     .map_err(|err| format!("invalid image payload: {err}"))
@@ -468,7 +727,14 @@ fn decode_payload(src: ImagePayloadRef<'_>) -> Result<(RgbImage, [u8; 32]), Stri
 fn is_unsupported_media_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "video" | "video_url" | "audio" | "audio_url" | "input_audio" | "document"
+        "video"
+            | "video_url"
+            | "audio"
+            | "audio_url"
+            | "input_audio"
+            | "document"
+            | "file"
+            | "input_image"
     )
 }
 
@@ -671,6 +937,153 @@ pub(super) struct EncodedMultimodalPrompt {
     pub(super) image_spans: Vec<ImageSpan>,
 }
 
+/// Unexpanded tokenized prompt segments with trusted `<|image|>` placeholder indices recorded
+/// before any image decoding or ViT execution runs.
+struct BaseTokenizedPrompt {
+    tokens: Vec<u32>,
+    message_tokens: Vec<usize>,
+    placeholder_positions: Vec<usize>,
+}
+
+/// Fully prepared multimodal (or text-only) prompt ready for slot admission.
+pub(super) struct PreparedMultimodalPrompt {
+    pub(super) tokens: Vec<u32>,
+    pub(super) message_tokens: Vec<usize>,
+    pub(super) image_spans: Vec<ImageSpan>,
+    pub(super) image_embeddings: Option<(Arc<[f32]>, usize, u32)>,
+}
+
+/// Tokenizes `rendered` once without expanding `<|image|>` placeholders, recording every
+/// trusted placeholder position and refusing any untrusted (`parse_special == false`) segment
+/// that emits `image_token_id`.
+fn tokenize_rendered_prompt_base(
+    rendered: &RenderedChatPrompt,
+    tokenizer: &BpeTokenizer,
+    image_token_id: u32,
+) -> Result<BaseTokenizedPrompt, String> {
+    let mut tokens = Vec::new();
+    let mut message_tokens = Vec::with_capacity(rendered.message_end_segments.len());
+    let mut placeholder_positions = Vec::new();
+    let mut next_end = 0usize;
+
+    for (seg_idx, seg) in rendered.segments.iter().enumerate() {
+        while next_end < rendered.message_end_segments.len()
+            && rendered.message_end_segments[next_end] == seg_idx
+        {
+            message_tokens.push(tokens.len());
+            next_end += 1;
+        }
+        if seg.text.is_empty() {
+            continue;
+        }
+        if !seg.parse_special {
+            let seg_tokens = tokenizer.encode(&seg.text, false);
+            if seg_tokens.contains(&image_token_id) {
+                return Err("literal prompt segment produced an image placeholder token".to_owned());
+            }
+            tokens.extend(seg_tokens);
+            continue;
+        }
+        let seg_tokens = encode_with_image_placeholder(tokenizer, &seg.text, true, image_token_id);
+        for tok in seg_tokens {
+            if tok == image_token_id {
+                placeholder_positions.push(tokens.len());
+            }
+            tokens.push(tok);
+        }
+    }
+    while next_end < rendered.message_end_segments.len() {
+        message_tokens.push(tokens.len());
+        next_end += 1;
+    }
+
+    Ok(BaseTokenizedPrompt {
+        tokens,
+        message_tokens,
+        placeholder_positions,
+    })
+}
+
+/// Expands every trusted `<|image|>` placeholder recorded in `base` according to `plans`,
+/// shifting `message_tokens` and recording validated [`ImageSpan`]s in one linear pass.
+fn expand_base_prompt_with_plans(
+    base: BaseTokenizedPrompt,
+    plans: &[PlannedImage],
+    image_token_id: u32,
+) -> Result<EncodedMultimodalPrompt, String> {
+    if base.placeholder_positions.len() > plans.len() {
+        return Err(format!(
+            "rendered prompt emitted more <|image|> placeholders than the {} image(s) extracted",
+            plans.len()
+        ));
+    }
+    if base.placeholder_positions.len() < plans.len() {
+        return Err(format!(
+            "rendered prompt emitted {} <|image|> placeholder(s), expected {}",
+            base.placeholder_positions.len(),
+            plans.len()
+        ));
+    }
+    if plans.is_empty() {
+        return Ok(EncodedMultimodalPrompt {
+            tokens: base.tokens,
+            message_tokens: base.message_tokens,
+            image_spans: Vec::new(),
+        });
+    }
+
+    let mut extra_tokens = 0usize;
+    for plan in plans {
+        if plan.n_output_tokens == 0 {
+            return Err("image encoded to zero output tokens".to_owned());
+        }
+        extra_tokens = extra_tokens
+            .checked_add(plan.n_output_tokens - 1)
+            .ok_or_else(|| "expanded prompt token count overflow".to_owned())?;
+    }
+    let final_len = base
+        .tokens
+        .len()
+        .checked_add(extra_tokens)
+        .ok_or_else(|| "expanded prompt token count overflow".to_owned())?;
+
+    let mut out = Vec::with_capacity(final_len);
+    let mut spans = Vec::with_capacity(plans.len());
+    let mut cursor = 0usize;
+    for (&placeholder_pos, plan) in base.placeholder_positions.iter().zip(plans) {
+        out.extend_from_slice(&base.tokens[cursor..placeholder_pos]);
+        let start = out.len();
+        out.extend(std::iter::repeat_n(image_token_id, plan.n_output_tokens));
+        spans.push(ImageSpan {
+            start,
+            len: plan.n_output_tokens,
+            digest: plan.digest,
+        });
+        cursor = placeholder_pos + 1;
+    }
+    out.extend_from_slice(&base.tokens[cursor..]);
+
+    let mut shifted_boundaries = Vec::with_capacity(base.message_tokens.len());
+    let mut p_idx = 0usize;
+    let mut cumulative_shift = 0usize;
+    for boundary in base.message_tokens {
+        while p_idx < base.placeholder_positions.len()
+            && base.placeholder_positions[p_idx] < boundary
+        {
+            cumulative_shift += plans[p_idx].n_output_tokens - 1;
+            p_idx += 1;
+        }
+        shifted_boundaries.push(boundary + cumulative_shift);
+    }
+
+    validate_image_spans(&spans, out.len())?;
+    Ok(EncodedMultimodalPrompt {
+        tokens: out,
+        message_tokens: shifted_boundaries,
+        image_spans: spans,
+    })
+}
+
 /// Tokenizes `rendered`, expanding each `<|image|>` placeholder in `parse_special: true`
 /// segments to `plans[k].n_output_tokens` copies of `image_token_id`, recording the resulting
 /// [`ImageSpan`]s, and computing shifted per-message boundary token indices in one pass.
@@ -680,77 +1093,112 @@ pub(super) fn encode_rendered_prompt_with_images(
     plans: &[PlannedImage],
     image_token_id: u32,
 ) -> Result<EncodedMultimodalPrompt, String> {
-    if plans.is_empty() {
-        let (tokens, message_tokens) = rendered.encode_with_message_boundaries(tokenizer);
-        return Ok(EncodedMultimodalPrompt {
+    let base = tokenize_rendered_prompt_base(rendered, tokenizer, image_token_id)?;
+    expand_base_prompt_with_plans(base, plans, image_token_id)
+}
+
+/// Prepares a rendered prompt for inference across both OpenAI `/v1/chat/completions` and
+/// Anthropic `/v1/messages`: tokenizes segments first, enforces [`MAX_IMAGES_PER_REQUEST`] and
+/// the `max_seq_len` context bound before running ViT or allocating projected embeddings, and
+/// returns the expanded tokens, shifted message boundaries, image spans, and contiguous image
+/// embeddings.
+pub(super) fn prepare_prompt_for_execution(
+    rendered: &RenderedChatPrompt,
+    tokenizer: &BpeTokenizer,
+    vision: Option<&VisionProcessor>,
+    max_seq_len: usize,
+) -> Result<PreparedMultimodalPrompt, String> {
+    if rendered.emitted_images.is_empty() {
+        let (tokens, message_tokens) = if vision.is_some() {
+            let image_token_id = resolve_image_token_id(tokenizer);
+            let encoded =
+                encode_rendered_prompt_with_images(rendered, tokenizer, &[], image_token_id)?;
+            (encoded.tokens, encoded.message_tokens)
+        } else {
+            rendered.encode_with_message_boundaries(tokenizer)
+        };
+        if tokens.is_empty() || tokens.len() >= max_seq_len {
+            return Err(format!(
+                "prompt token count {} outside valid range 1..{max_seq_len}",
+                tokens.len()
+            ));
+        }
+        return Ok(PreparedMultimodalPrompt {
             tokens,
             message_tokens,
             image_spans: Vec::new(),
+            image_embeddings: None,
         });
     }
 
-    let mut out = Vec::new();
-    let mut counts = Vec::with_capacity(rendered.message_end_segments.len());
-    let mut spans = Vec::with_capacity(plans.len());
-    let mut next_end = 0usize;
-    let mut img_idx = 0usize;
-
-    for (seg_idx, seg) in rendered.segments.iter().enumerate() {
-        while next_end < rendered.message_end_segments.len()
-            && rendered.message_end_segments[next_end] == seg_idx
-        {
-            counts.push(out.len());
-            next_end += 1;
-        }
-        if seg.text.is_empty() {
-            continue;
-        }
-        if !seg.parse_special {
-            out.extend(tokenizer.encode(&seg.text, false));
-            continue;
-        }
-        let seg_tokens = encode_with_image_placeholder(tokenizer, &seg.text, true, image_token_id);
-        for tok in seg_tokens {
-            if tok == image_token_id {
-                let plan = plans.get(img_idx).ok_or_else(|| {
-                    format!(
-                        "rendered prompt emitted more <|image|> placeholders than the {} image(s) extracted",
-                        plans.len()
-                    )
-                })?;
-                img_idx += 1;
-                if plan.n_output_tokens == 0 {
-                    return Err("image encoded to zero output tokens".to_owned());
-                }
-                let start = out.len();
-                out.extend(std::iter::repeat_n(image_token_id, plan.n_output_tokens));
-                spans.push(ImageSpan {
-                    start,
-                    len: plan.n_output_tokens,
-                    digest: plan.digest,
-                });
-            } else {
-                out.push(tok);
-            }
-        }
-    }
-    while next_end < rendered.message_end_segments.len() {
-        counts.push(out.len());
-        next_end += 1;
-    }
-
-    if img_idx != plans.len() {
+    let Some(vision) = vision else {
+        return Err("image input requires a server started with --mmproj".to_owned());
+    };
+    check_image_count_limit(rendered.emitted_images.len())?;
+    let payloads = extract_emitted_image_payloads(&rendered.emitted_images)?;
+    let image_token_id = resolve_image_token_id(tokenizer);
+    let base = tokenize_rendered_prompt_base(rendered, tokenizer, image_token_id)?;
+    if base.placeholder_positions.len() != payloads.len() {
         return Err(format!(
-            "rendered prompt emitted {img_idx} <|image|> placeholder(s), expected {}",
-            plans.len()
+            "rendered prompt emitted {} <|image|> placeholder(s), expected {}",
+            base.placeholder_positions.len(),
+            payloads.len()
         ));
     }
-    validate_image_spans(&spans, out.len())?;
-    Ok(EncodedMultimodalPrompt {
-        tokens: out,
-        message_tokens: counts,
-        image_spans: spans,
+    if base.tokens.is_empty() || base.tokens.len() >= max_seq_len {
+        return Err(format!(
+            "prompt token count {} exceeds context length {max_seq_len}",
+            base.tokens.len()
+        ));
+    }
+
+    let prepared = vision.encode_images_bounded(&payloads, base.tokens.len(), max_seq_len)?;
+    let encoded = expand_base_prompt_with_plans(base, &prepared.plans, image_token_id)?;
+    if encoded.tokens.is_empty() || encoded.tokens.len() >= max_seq_len {
+        return Err(format!(
+            "prompt token count {} outside valid range 1..{max_seq_len}",
+            encoded.tokens.len()
+        ));
+    }
+
+    Ok(PreparedMultimodalPrompt {
+        tokens: encoded.tokens,
+        message_tokens: encoded.message_tokens,
+        image_spans: encoded.image_spans,
+        image_embeddings: Some((prepared.embeddings, prepared.hidden, image_token_id)),
     })
+}
+
+/// Computes the exact expanded prompt token count for `/v1/messages/count_tokens` using canvas
+/// planning only (never running ViT) while enforcing [`MAX_IMAGES_PER_REQUEST`] and the literal
+/// `<|image|>` segment invariant.
+pub(super) fn count_prompt_tokens(
+    rendered: &RenderedChatPrompt,
+    tokenizer: &BpeTokenizer,
+    vision: Option<&VisionProcessor>,
+) -> Result<usize, String> {
+    if rendered.emitted_images.is_empty() {
+        return if vision.is_some() {
+            let image_token_id = resolve_image_token_id(tokenizer);
+            let encoded =
+                encode_rendered_prompt_with_images(rendered, tokenizer, &[], image_token_id)?;
+            Ok(encoded.tokens.len())
+        } else {
+            let (tokens, _) = rendered.encode_with_message_boundaries(tokenizer);
+            Ok(tokens.len())
+        };
+    }
+
+    let Some(vision) = vision else {
+        return Err("image input requires a server started with --mmproj".to_owned());
+    };
+    check_image_count_limit(rendered.emitted_images.len())?;
+    let payloads = extract_emitted_image_payloads(&rendered.emitted_images)?;
+    let image_token_id = resolve_image_token_id(tokenizer);
+    let base = tokenize_rendered_prompt_base(rendered, tokenizer, image_token_id)?;
+    let plans = vision.plan_only(&payloads)?;
+    let encoded = expand_base_prompt_with_plans(base, &plans, image_token_id)?;
+    Ok(encoded.tokens.len())
 }
 
 /// Pure-Rust base64 encoder for self-contained multimodal tests (avoids extra CLI crate deps).
@@ -1003,8 +1451,10 @@ mod tests {
         assert_eq!(first.embeddings.len(), 16 * hidden);
         assert_eq!(proc.cache_len_for_test(), 1);
 
-        // Second `encode_images` hits the LRU cache and yields bit-identical rows.
+        // Second `encode_images` hits the LRU cache without re-running ViT and yields bit-identical rows.
+        assert_eq!(proc.vit_runs_for_test(), 1);
         let second = proc.encode_images(&src)?;
+        assert_eq!(proc.vit_runs_for_test(), 1);
         assert_eq!(second.plans, first.plans);
         assert_eq!(
             first
@@ -1018,6 +1468,171 @@ mod tests {
                 .map(|v| v.to_bits())
                 .collect::<Vec<_>>()
         );
+
+        // Pre-ViT context gate: rejecting when planned expanded tokens >= max_seq_len runs zero ViT.
+        let png2 = encode_test_png(28, 28, &vec![200u8; 28 * 28 * 3]);
+        let data_url2 = format!("data:image/png;base64,{}", encode_test_base64(&png2));
+        let src2 = [ImagePayloadRef::DataUrl(&data_url2)];
+        let runs_before = proc.vit_runs_for_test();
+        let cache_before = proc.cache_len_for_test();
+        let err = proc
+            .encode_images_bounded(&src2, 20, 32)
+            .err()
+            .ok_or("expected context-length rejection before ViT")?;
+        assert!(err.contains("exceeds context length"), "{err}");
+        assert_eq!(proc.vit_runs_for_test(), runs_before);
+        assert_eq!(proc.cache_len_for_test(), cache_before);
+
+        // Image-count gate: > MAX_IMAGES_PER_REQUEST fails before any decode or ViT run.
+        let too_many = vec![ImagePayloadRef::DataUrl(&data_url2); MAX_IMAGES_PER_REQUEST + 1];
+        let cap_err = proc
+            .encode_images_bounded(&too_many, 4, 8192)
+            .err()
+            .ok_or("expected image-count cap rejection")?;
+        assert!(cap_err.contains("exceeding maximum"), "{cap_err}");
+        assert_eq!(proc.vit_runs_for_test(), runs_before);
+        assert_eq!(proc.cache_len_for_test(), cache_before);
+
+        // Duplicate uncached images in one request run ViT only once and produce contiguous rows.
+        let dup_src = [
+            ImagePayloadRef::DataUrl(&data_url2),
+            ImagePayloadRef::DataUrl(&data_url2),
+        ];
+        let dup_out = proc.encode_images_bounded(&dup_src, 4, 256)?;
+        assert_eq!(proc.vit_runs_for_test(), runs_before + 1);
+        assert_eq!(dup_out.plans.len(), 2);
+        assert_eq!(dup_out.embeddings.len(), 32 * hidden);
+        assert_eq!(
+            &dup_out.embeddings[..16 * hidden],
+            &dup_out.embeddings[16 * hidden..]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn image_span_digest_and_model_weights_bind_mmproj_budget_and_dimensions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let mmproj_path = dir.path().join("mmproj.gguf");
+        std::fs::write(&mmproj_path, tiny_glm5v_mmproj_gguf()?)?;
+        let mmproj = LoadedGlm5Mmproj::open(&mmproj_path)?;
+        let cfg_default = mmproj.vision_config().clone();
+        let cfg_alt_budget = cfg_default.with_token_budget(Some(4), Some(64))?;
+
+        let raw_digest = [0x11; 32];
+        let mmproj_a = [0xAA; 32];
+        let mmproj_b = [0xBB; 32];
+
+        // Distinct projector digests produce distinct span digests and weights identities.
+        let span_a = image_span_digest(&raw_digest, 28, 28, &cfg_default, &mmproj_a);
+        let span_b = image_span_digest(&raw_digest, 28, 28, &cfg_default, &mmproj_b);
+        assert_ne!(span_a, span_b);
+
+        let weights_a = vision_model_weights_identity("base-weights", &mmproj_a, &cfg_default);
+        let weights_b = vision_model_weights_identity("base-weights", &mmproj_b, &cfg_default);
+        assert_ne!(weights_a, weights_b);
+
+        // Distinct pixel budgets produce distinct span digests and weights identities.
+        let span_alt_budget = image_span_digest(&raw_digest, 28, 28, &cfg_alt_budget, &mmproj_a);
+        assert_ne!(span_a, span_alt_budget);
+        let weights_alt_budget =
+            vision_model_weights_identity("base-weights", &mmproj_a, &cfg_alt_budget);
+        assert_ne!(weights_a, weights_alt_budget);
+
+        // Distinct decoded dimensions produce distinct span digests.
+        let span_alt_dims = image_span_digest(&raw_digest, 56, 28, &cfg_default, &mmproj_a);
+        assert_ne!(span_a, span_alt_dims);
+        Ok(())
+    }
+
+    #[test]
+    fn encode_rendered_prompt_enforces_placeholder_alignment_and_literal_guard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::chat::{PromptSegment, RenderFlags, ToolParamSchemas};
+        use fwe_formats::gguf::GgufFile;
+        use fwe_glm5_fixture::tiny_glm5_gguf;
+
+        let dir = tempfile::tempdir()?;
+        let model_path = dir.path().join("tiny_glm5.gguf");
+        std::fs::write(&model_path, tiny_glm5_gguf()?)?;
+        let mut gguf = GgufFile::open(&model_path)?;
+        let tokenizer = BpeTokenizer::from_gguf(&mut gguf)?;
+        let image_token_id = resolve_image_token_id(&tokenizer);
+
+        let make_rendered = |segments: Vec<PromptSegment>| RenderedChatPrompt {
+            message_end_segments: vec![segments.len()],
+            chain_element_of: vec![0],
+            render_flags: RenderFlags {
+                enable_thinking: false,
+                preserve_thinking: false,
+                reasoning_effort: None,
+                add_generation_prompt: false,
+            },
+            started_in_think: false,
+            has_tools: false,
+            tool_schemas: ToolParamSchemas::default(),
+            emitted_images: Vec::new(),
+            segments,
+        };
+
+        let rendered = make_rendered(vec![
+            PromptSegment {
+                text: concat!(
+                    "<|",
+                    "begin_of_image",
+                    "|><|",
+                    "image",
+                    "|><|",
+                    "end_of_image",
+                    "|>"
+                )
+                .to_owned(),
+                parse_special: true,
+            },
+            PromptSegment {
+                text: "Describe.".to_owned(),
+                parse_special: false,
+            },
+        ]);
+        let one_plan = [PlannedImage {
+            n_output_tokens: 4,
+            digest: [0x12; 32],
+        }];
+        let two_plans = [
+            one_plan[0],
+            PlannedImage {
+                n_output_tokens: 4,
+                digest: [0x34; 32],
+            },
+        ];
+
+        // Exact 1:1 placeholder match succeeds.
+        let ok =
+            encode_rendered_prompt_with_images(&rendered, &tokenizer, &one_plan, image_token_id)?;
+        assert_eq!(ok.image_spans.len(), 1);
+        assert_eq!(ok.image_spans[0].len, 4);
+
+        // Fewer placeholders than plans is rejected.
+        assert!(
+            encode_rendered_prompt_with_images(&rendered, &tokenizer, &two_plans, image_token_id)
+                .is_err()
+        );
+        // More placeholders than plans is rejected.
+        assert!(
+            encode_rendered_prompt_with_images(&rendered, &tokenizer, &[], image_token_id).is_err()
+        );
+
+        // A literal segment producing `image_token_id` is rejected structurally.
+        let lit_tokens = tokenizer.encode("Describe.", false);
+        let colliding_id = *lit_tokens.first().ok_or("expected literal tokens")?;
+        let lit_only = make_rendered(vec![PromptSegment {
+            text: "Describe.".to_owned(),
+            parse_special: false,
+        }]);
+        let lit_err = encode_rendered_prompt_with_images(&lit_only, &tokenizer, &[], colliding_id)
+            .err()
+            .ok_or("expected literal image token collision error")?;
+        assert!(lit_err.contains("literal prompt segment"), "{lit_err}");
         Ok(())
     }
 }

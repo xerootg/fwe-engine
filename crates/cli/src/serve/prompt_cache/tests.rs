@@ -358,6 +358,33 @@ fn can_fit_and_slot_prefix_score_enforce_exact_boundaries() {
         slot_prefix_score(true, &[1, 2, 3, 4], &[], None, &[1, 2, 3, 4], &[]),
         (0, 0.0)
     );
+
+    // Mismatched image spans cap resident reuse at the pre-image checkpoint (or 0 without one)
+    // even when raw token IDs match across the whole resident sequence.
+    let img_tokens = [1, 2, 154_854, 154_854, 154_854, 154_854, 7, 8];
+    let img_prompt = [1, 2, 154_854, 154_854, 154_854, 154_854, 7, 8, 9];
+    let span_a = [crate::serve::vision::ImageSpan {
+        start: 2,
+        len: 4,
+        digest: [0x11; 32],
+    }];
+    let span_b = [crate::serve::vision::ImageSpan {
+        start: 2,
+        len: 4,
+        digest: [0x22; 32],
+    }];
+    assert_eq!(
+        slot_prefix_score(true, &img_tokens, &span_a, Some(2), &img_prompt, &span_a),
+        (8, 1.0)
+    );
+    assert_eq!(
+        slot_prefix_score(true, &img_tokens, &span_a, Some(2), &img_prompt, &span_b),
+        (2, 0.25)
+    );
+    assert_eq!(
+        slot_prefix_score(true, &img_tokens, &span_a, None, &img_prompt, &span_b),
+        (0, 0.0)
+    );
 }
 
 #[test]

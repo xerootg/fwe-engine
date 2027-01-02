@@ -15,13 +15,17 @@ use super::slot::TimingsOut;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
-const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+/// Default maximum HTTP request body size (`16 MiB`) for text-only servers.
+pub(super) const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Expanded maximum HTTP request body size (`64 MiB`) allowed only when `--mmproj` vision is active.
+pub(super) const VISION_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STATIC_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(super) struct HttpRequest {
     method: String,
     path: String,
+    #[cfg(test)]
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 }
@@ -49,6 +53,7 @@ impl HttpRequest {
         &self.body
     }
 
+    #[cfg(test)]
     pub(super) fn header(&self, lower_name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -163,9 +168,82 @@ fn is_valid_header_name(name: &str) -> bool {
         })
 }
 
-pub(super) fn read_http_request(
+/// Parsed HTTP/1.x request line and headers waiting on caller authorization and route
+/// validation before any request body bytes are allocated or read.
+pub(super) struct HttpRequestHead<'a> {
+    method: String,
+    path: String,
+    version_is_1_1: bool,
+    headers: Vec<(String, String)>,
+    content_length: Option<usize>,
+    is_chunked: bool,
+    expect_continue: bool,
+    reader: BufReader<DeadlineReader<'a>>,
+}
+
+impl HttpRequestHead<'_> {
+    pub(super) fn method(&self) -> &str {
+        &self.method
+    }
+
+    pub(super) fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub(super) fn header(&self, lower_name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == lower_name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Reads the request body under `max_body_bytes` (sending `100 Continue` only after the
+    /// caller has authorized the request and `Content-Length` is within bounds).
+    pub(super) fn read_body(
+        mut self,
+        max_body_bytes: usize,
+    ) -> Result<HttpRequest, (u16, &'static str, String)> {
+        if let Some(len) = self.content_length
+            && len > max_body_bytes
+        {
+            return Err((
+                413,
+                "Payload Too Large",
+                format!("request body exceeds {max_body_bytes} byte cap"),
+            ));
+        }
+
+        if self.expect_continue && self.version_is_1_1 {
+            let sock = self.reader.get_mut().inner_stream_mut();
+            let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = sock.flush();
+        }
+
+        let body = if self.is_chunked {
+            read_chunked_body(&mut self.reader, max_body_bytes)?
+        } else if let Some(len) = self.content_length {
+            let mut buf = vec![0u8; len];
+            self.reader
+                .read_exact(&mut buf)
+                .map_err(|err| map_read_err(&err, "incomplete HTTP request body"))?;
+            buf
+        } else {
+            Vec::new()
+        };
+
+        Ok(HttpRequest {
+            method: self.method,
+            path: self.path,
+            #[cfg(test)]
+            headers: self.headers,
+            body,
+        })
+    }
+}
+
+pub(super) fn read_http_request_head(
     stream: &mut TcpStream,
-) -> Result<Option<HttpRequest>, (u16, &'static str, String)> {
+) -> Result<Option<HttpRequestHead<'_>>, (u16, &'static str, String)> {
     let deadline = Instant::now() + READ_TIMEOUT;
     let mut reader = BufReader::new(DeadlineReader::new(stream, deadline));
     let mut raw_lines: Vec<String> = Vec::new();
@@ -230,6 +308,7 @@ pub(super) fn read_http_request(
     if parts.next().is_some() || (version != "HTTP/1.1" && version != "HTTP/1.0") {
         return Err((400, "Bad Request", "invalid HTTP request line".into()));
     }
+    let version_is_1_1 = version == "HTTP/1.1";
 
     let mut headers = Vec::new();
     let mut content_length: Option<usize> = None;
@@ -296,43 +375,33 @@ pub(super) fn read_http_request(
         }
     };
 
-    if let Some(len) = content_length
-        && len > MAX_BODY_BYTES
-    {
-        return Err((
-            413,
-            "Payload Too Large",
-            format!("request body exceeds {MAX_BODY_BYTES} byte cap"),
-        ));
-    }
-
-    if expect_continue && version == "HTTP/1.1" {
-        let sock = reader.get_mut().inner_stream_mut();
-        let _ = sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-        let _ = sock.flush();
-    }
-
-    let body = if is_chunked {
-        read_chunked_body(&mut reader)?
-    } else if let Some(len) = content_length {
-        let mut buf = vec![0u8; len];
-        reader
-            .read_exact(&mut buf)
-            .map_err(|err| map_read_err(&err, "incomplete HTTP request body"))?;
-        buf
-    } else {
-        Vec::new()
-    };
-
-    Ok(Some(HttpRequest {
+    Ok(Some(HttpRequestHead {
         method,
         path,
+        version_is_1_1,
         headers,
-        body,
+        content_length,
+        is_chunked,
+        expect_continue,
+        reader,
     }))
 }
 
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'static str, String)> {
+#[cfg(test)]
+pub(super) fn read_http_request(
+    stream: &mut TcpStream,
+    max_body_bytes: usize,
+) -> Result<Option<HttpRequest>, (u16, &'static str, String)> {
+    match read_http_request_head(stream)? {
+        Some(head) => head.read_body(max_body_bytes).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn read_chunked_body<R: BufRead>(
+    reader: &mut R,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, (u16, &'static str, String)> {
     let mut out = Vec::new();
     loop {
         let Some(raw_size) = read_line_bounded(
@@ -400,11 +469,11 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'stat
             break;
         }
         let next_total = out.len().saturating_add(chunk_len);
-        if next_total > MAX_BODY_BYTES {
+        if next_total > max_body_bytes {
             return Err((
                 413,
                 "Payload Too Large",
-                "chunked request body exceeds 16 MiB cap".into(),
+                format!("chunked request body exceeds {max_body_bytes} byte cap"),
             ));
         }
         let start = out.len();
@@ -511,18 +580,34 @@ impl AuthPolicy {
         &self.classes
     }
 
+    /// Authenticates parsed request headers before any request body is read.
+    pub(super) fn authenticate_head(
+        &self,
+        head: &HttpRequestHead<'_>,
+    ) -> Result<ClassPriority, ()> {
+        self.authenticate_headers(|name| head.header(name))
+    }
+
     /// Authenticates `req` and returns its [`ClassPriority`], or `Err(())` when unauthorized.
+    #[cfg(test)]
     pub(super) fn authenticate(&self, req: &HttpRequest) -> Result<ClassPriority, ()> {
+        self.authenticate_headers(|name| req.header(name))
+    }
+
+    fn authenticate_headers<'a>(
+        &self,
+        header: impl Fn(&str) -> Option<&'a str>,
+    ) -> Result<ClassPriority, ()> {
         if self.entries.is_empty() {
             return Ok(0);
         }
-        if let Some(auth) = req.header("authorization")
+        if let Some(auth) = header("authorization")
             && let Some((scheme, token)) = auth.split_once(' ')
             && scheme.eq_ignore_ascii_case("bearer")
         {
             return self.match_candidate(token.trim().as_bytes());
         }
-        if let Some(key) = req.header("x-api-key") {
+        if let Some(key) = header("x-api-key") {
             return self.match_candidate(key.trim().as_bytes());
         }
         Err(())
@@ -907,7 +992,7 @@ mod tests {
     fn read_chunked_body_enforces_strict_crlf_hex_and_line_caps() {
         let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         let mut cursor = io::Cursor::new(&raw[..]);
-        let decoded = read_chunked_body(&mut cursor);
+        let decoded = read_chunked_body(&mut cursor, DEFAULT_MAX_BODY_BYTES);
         assert!(matches!(decoded, Ok(ref b) if b == b"hello world"));
 
         // Reject leading `+` in hex size, invalid trailing bytes, and LF-only framing.
@@ -918,13 +1003,13 @@ mod tests {
             &b"ZZ\r\n"[..],
         ] {
             let mut c = io::Cursor::new(bad);
-            assert!(read_chunked_body(&mut c).is_err());
+            assert!(read_chunked_body(&mut c, DEFAULT_MAX_BODY_BYTES).is_err());
         }
 
         // Bounded line reader rejects oversized line without reading unbounded input.
         let huge = vec![b'A'; MAX_CHUNK_LINE_BYTES + 128];
         let mut c_huge = io::Cursor::new(&huge[..]);
-        assert!(read_chunked_body(&mut c_huge).is_err());
+        assert!(read_chunked_body(&mut c_huge, DEFAULT_MAX_BODY_BYTES).is_err());
     }
 
     #[test]
@@ -945,7 +1030,7 @@ mod tests {
                     }
                 });
                 let res = match listener.accept() {
-                    Ok((mut srv, _)) => read_http_request(&mut srv),
+                    Ok((mut srv, _)) => read_http_request(&mut srv, DEFAULT_MAX_BODY_BYTES),
                     Err(e) => Err((500, "Internal Server Error", e.to_string())),
                 };
                 let _ = handle.join();
