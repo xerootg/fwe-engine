@@ -175,6 +175,7 @@ name = "fwe-backend-fpga"
 version = "0.1.0"
 dependencies = [
  "fwe-core",
+ "tempfile",
 ]
 
 [[package]]

@@ -11,3 +11,6 @@ workspace = true
 
 [dependencies]
 fwe-core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
