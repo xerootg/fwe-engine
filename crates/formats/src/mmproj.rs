@@ -39,11 +39,16 @@ impl LoadedGlm5Mmproj {
         Self::from_gguf(&GgufFile::open(path)?)
     }
 
-    /// Extracts the projector specification from `gguf`, reads every tensor's exact payload,
-    /// decodes it (`F32` to `f32`, `Bf16` to its bit patterns) and validates the vision tower
-    /// shapes.
+    /// Extracts the projector specification from `gguf`, checks every tensor against the
+    /// per-tensor and cumulative payload limits before allocating any tensor buffer, reads and
+    /// decodes each payload (`F32` to `f32`, `Bf16` to its bit patterns), and validates the
+    /// vision tower shapes.
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self, GgufError> {
         let spec = gguf.extract_glm5v_mmproj_spec()?;
+        check_spec_payload_budget(
+            &spec,
+            PayloadBudget::new(MAX_MMPROJ_TENSOR_BYTES, MAX_MMPROJ_TOTAL_BYTES),
+        )?;
         let mut reader = TensorReader::new(gguf);
         let mut blocks = Vec::with_capacity(spec.blocks().len());
         for b in spec.blocks() {
@@ -105,6 +110,43 @@ impl LoadedGlm5Mmproj {
     pub fn tower_weights(&self) -> Glm5VisionTowerWeights<'_> {
         self.tower.weights()
     }
+}
+
+/// Charges every tensor of `spec` against `budget` before any tensor payload is read or allocated.
+fn check_spec_payload_budget(
+    spec: &Glm5MmprojSpec,
+    mut budget: PayloadBudget,
+) -> Result<(), GgufError> {
+    let mut charge = |t: &MmprojTensor| budget.charge(t.byte_len());
+    charge(spec.patch_embd())?;
+    charge(spec.patch_embd_alt())?;
+    charge(spec.patch_embd_bias())?;
+    for b in spec.blocks() {
+        charge(b.ln1())?;
+        charge(b.attn_qkv())?;
+        charge(b.attn_qkv_bias())?;
+        charge(b.attn_q_norm())?;
+        charge(b.attn_k_norm())?;
+        charge(b.attn_out())?;
+        charge(b.attn_out_bias())?;
+        charge(b.ln2())?;
+        charge(b.ffn_gate())?;
+        charge(b.ffn_gate_bias())?;
+        charge(b.ffn_up())?;
+        charge(b.ffn_up_bias())?;
+        charge(b.ffn_down())?;
+        charge(b.ffn_down_bias())?;
+    }
+    charge(spec.post_ln())?;
+    charge(spec.patch_merger())?;
+    charge(spec.patch_merger_bias())?;
+    charge(spec.fc())?;
+    charge(spec.post_norm())?;
+    charge(spec.post_norm_bias())?;
+    charge(spec.gate())?;
+    charge(spec.up())?;
+    charge(spec.down())?;
+    Ok(())
 }
 
 /// `(rows, cols)` of a projector matrix: the outermost GGML dimension is the output features,
@@ -291,5 +333,159 @@ mod tests {
         // Largest matrix: 80 MiB as Bf16, 160 MiB as F32; whole checkpoint about 564 MB.
         const _: () = assert!(160 * 1024 * 1024 <= MAX_MMPROJ_TENSOR_BYTES);
         const _: () = assert!(564_000_000 <= MAX_MMPROJ_TOTAL_BYTES);
+    }
+
+    #[test]
+    fn loader_enforces_per_tensor_and_cumulative_payload_limits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::gguf_writer::{GgufKv, GgufTensorData, write_gguf_file, write_sparse_gguf_file};
+
+        let dir = tempfile::tempdir()?;
+        let build_specs = |n: u64, f: u64, blocks: u32, p: u64, mf: u64| {
+            let ps = 2u64;
+            let msz = 2u64;
+            let hd = n / 2;
+            let mut specs: Vec<(String, Vec<u64>, GgmlType)> = vec![
+                (
+                    "v.patch_embd.weight".into(),
+                    vec![ps, ps, 3, n],
+                    GgmlType::F32,
+                ),
+                (
+                    "v.patch_embd.weight.1".into(),
+                    vec![ps, ps, 3, n],
+                    GgmlType::Bf16,
+                ),
+                ("v.patch_embd.bias".into(), vec![n], GgmlType::F32),
+            ];
+            for il in 0..blocks {
+                let b = |s: &str| format!("v.blk.{il}.{s}");
+                specs.extend([
+                    (b("ln1.weight"), vec![n], GgmlType::F32),
+                    (b("attn_qkv.weight"), vec![n, 3 * n], GgmlType::Bf16),
+                    (b("attn_qkv.bias"), vec![3 * n], GgmlType::F32),
+                    (b("attn_q_norm.weight"), vec![hd], GgmlType::F32),
+                    (b("attn_k_norm.weight"), vec![hd], GgmlType::F32),
+                    (b("attn_out.weight"), vec![n, n], GgmlType::Bf16),
+                    (b("attn_out.bias"), vec![n], GgmlType::F32),
+                    (b("ln2.weight"), vec![n], GgmlType::F32),
+                    (b("ffn_gate.weight"), vec![n, f], GgmlType::F32),
+                    (b("ffn_gate.bias"), vec![f], GgmlType::F32),
+                    (b("ffn_up.weight"), vec![n, f], GgmlType::F32),
+                    (b("ffn_up.bias"), vec![f], GgmlType::F32),
+                    (b("ffn_down.weight"), vec![f, n], GgmlType::F32),
+                    (b("ffn_down.bias"), vec![n], GgmlType::F32),
+                ]);
+            }
+            specs.extend([
+                ("v.post_ln.weight".into(), vec![n], GgmlType::F32),
+                (
+                    "mm.patch_merger.weight".into(),
+                    vec![msz, msz, n, p],
+                    GgmlType::F32,
+                ),
+                ("mm.patch_merger.bias".into(), vec![p], GgmlType::F32),
+                ("mm.model.fc.weight".into(), vec![p, p], GgmlType::Bf16),
+                ("mm.post_norm.weight".into(), vec![p], GgmlType::F32),
+                ("mm.post_norm.bias".into(), vec![p], GgmlType::F32),
+                ("mm.gate.weight".into(), vec![p, mf], GgmlType::F32),
+                ("mm.up.weight".into(), vec![p, mf], GgmlType::F32),
+                ("mm.down.weight".into(), vec![mf, p], GgmlType::F32),
+            ]);
+            specs
+        };
+        let kvs_for = |n: u32, f: u32, blocks: u32, p: u32| {
+            vec![
+                GgufKv::Str("general.architecture", "clip"),
+                GgufKv::Bool("clip.has_vision_encoder", true),
+                GgufKv::Str("clip.projector_type", "glm5v"),
+                GgufKv::Bool("clip.use_silu", true),
+                GgufKv::U32("clip.vision.embedding_length", n),
+                GgufKv::U32("clip.vision.attention.head_count", 2),
+                GgufKv::U32("clip.vision.feed_forward_length", f),
+                GgufKv::U32("clip.vision.block_count", blocks),
+                GgufKv::U32("clip.vision.projection_dim", p),
+                GgufKv::U32("clip.vision.image_size", 16),
+                GgufKv::U32("clip.vision.patch_size", 2),
+                GgufKv::U32("clip.vision.spatial_merge_size", 2),
+                GgufKv::U32("clip.vision.image_min_pixels", 16),
+                GgufKv::U32("clip.vision.image_max_pixels", 4096),
+                GgufKv::F32("clip.vision.attention.layer_norm_epsilon", 1e-6),
+                GgufKv::F32("clip.vision.swiglu_clamp", 10.0),
+                GgufKv::F32Array("clip.vision.image_mean", &[0.5, 0.5, 0.5]),
+                GgufKv::F32Array("clip.vision.image_std", &[0.5, 0.5, 0.5]),
+            ]
+        };
+
+        // 1) One tensor over `MAX_MMPROJ_TENSOR_BYTES` (`4096 * 32769 * 4 = 512 MiB + 16 KiB`),
+        // while the whole projector stays under `MAX_MMPROJ_TOTAL_BYTES`: must fail with
+        // `mmproj_tensor_bytes` through `LoadedGlm5Mmproj::open` (also catches swapped limits).
+        let over_tensor_path = dir.path().join("over_tensor.gguf");
+        let over_tensor_specs = build_specs(8, 8, 1, 4096, 32_769);
+        let borrowed: Vec<(&str, &[u64], GgmlType)> = over_tensor_specs
+            .iter()
+            .map(|(name, dims, ty)| (name.as_str(), dims.as_slice(), *ty))
+            .collect();
+        write_sparse_gguf_file(&over_tensor_path, &kvs_for(8, 8, 1, 4096), &borrowed)?;
+        let want_tensor_bytes = 4096_u64 * 32_769 * 4;
+        assert!(want_tensor_bytes > MAX_MMPROJ_TENSOR_BYTES);
+        assert!(want_tensor_bytes * 3 < MAX_MMPROJ_TOTAL_BYTES);
+        assert!(matches!(
+            LoadedGlm5Mmproj::open(&over_tensor_path),
+            Err(GgufError::LimitExceeded {
+                field: "mmproj_tensor_bytes",
+                actual,
+                limit: MAX_MMPROJ_TENSOR_BYTES,
+            }) if actual == want_tensor_bytes
+        ));
+
+        // 2) Every tensor within `MAX_MMPROJ_TENSOR_BYTES` (`2048 * 32768 * 4 = 256 MiB`), while 6
+        // blocks' three FFN matrices sum past `MAX_MMPROJ_TOTAL_BYTES` (`18 * 256 MiB = 4.5 GiB`):
+        // must fail with `mmproj_total_bytes` before any tensor is allocated or read.
+        let over_total_path = dir.path().join("over_total.gguf");
+        let over_total_specs = build_specs(2048, 32_768, 6, 8, 8);
+        let borrowed_total: Vec<(&str, &[u64], GgmlType)> = over_total_specs
+            .iter()
+            .map(|(name, dims, ty)| (name.as_str(), dims.as_slice(), *ty))
+            .collect();
+        write_sparse_gguf_file(
+            &over_total_path,
+            &kvs_for(2048, 32_768, 6, 8),
+            &borrowed_total,
+        )?;
+        assert!(matches!(
+            LoadedGlm5Mmproj::open(&over_total_path),
+            Err(GgufError::LimitExceeded {
+                field: "mmproj_total_bytes",
+                actual,
+                limit: MAX_MMPROJ_TOTAL_BYTES,
+            }) if actual > MAX_MMPROJ_TOTAL_BYTES
+        ));
+
+        // 3) Compact projector within both limits loads cleanly.
+        let ok_path = dir.path().join("ok.gguf");
+        let ok_specs = build_specs(8, 8, 1, 8, 8);
+        let payloads: Vec<Vec<u8>> = ok_specs
+            .iter()
+            .map(
+                |(_, dims, ty)| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+                    Ok(vec![0u8; usize::try_from(ty.tensor_byte_len(dims)?)?])
+                },
+            )
+            .collect::<Result<_, _>>()?;
+        let data: Vec<GgufTensorData<'_>> = ok_specs
+            .iter()
+            .zip(&payloads)
+            .map(|((name, dims, ty), payload)| GgufTensorData {
+                name: name.as_str(),
+                dims: dims.as_slice(),
+                ggml_type: *ty,
+                payload: payload.as_slice(),
+            })
+            .collect();
+        write_gguf_file(&ok_path, &kvs_for(8, 8, 1, 8), &data)?;
+        let loaded = LoadedGlm5Mmproj::open(&ok_path)?;
+        assert_eq!(loaded.vision_config().block_count(), 1);
+        Ok(())
     }
 }

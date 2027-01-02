@@ -15,11 +15,11 @@ use fwe_core::glm5_vision_tower::{
 
 use crate::CpuBackend;
 
-/// Output rows one work item of a projection or convolution computes for one column.
-const ROW_BLOCK: usize = 64;
+/// Target work-item count multiplier per worker thread for output-buffer partitioning.
+const CHUNKS_PER_THREAD: usize = 4;
 
-/// [`VisionMatrixOps`] over a [`CpuBackend`]'s worker pool: projections and convolutions split
-/// into (column, block of output rows) items, attention into blocks of query patches.
+/// [`VisionMatrixOps`] over a [`CpuBackend`]'s worker pool: projections, convolutions and
+/// attention partition the output buffer into a worker-count-bounded set of contiguous chunks.
 ///
 /// Reusable buffers live in a [`CpuVisionScratch`]: owned by the ops ([`Self::new`], dropped
 /// with them) or borrowed ([`Self::with_scratch`]) so they carry over from image to image.
@@ -129,31 +129,35 @@ impl CpuVisionScratch {
     }
 }
 
-/// One block of outputs and the first error its computation met.
-struct Item<'o> {
-    col: usize,
-    row0: usize,
+/// One contiguous slice of a `[n_cols][rows]` output buffer and the first error its computation met.
+struct OutChunk<'o> {
+    offset: usize,
     out: &'o mut [f32],
     err: Option<Glm5VisionTowerError>,
 }
 
-/// Splits `out` (`[n_cols][rows]`) into items of at most [`ROW_BLOCK`] rows of one column.
-fn row_items(out: &mut [f32], rows: usize) -> Vec<Item<'_>> {
-    let mut items = Vec::with_capacity(out.len() / rows.max(1) * rows.div_ceil(ROW_BLOCK));
-    for (col, column) in out.chunks_exact_mut(rows).enumerate() {
-        for (block, chunk) in column.chunks_mut(ROW_BLOCK).enumerate() {
-            items.push(Item {
-                col,
-                row0: block * ROW_BLOCK,
-                out: chunk,
-                err: None,
-            });
-        }
+/// Partitions `out` (`[n_cols][rows]`) into at most `n_threads * CHUNKS_PER_THREAD` contiguous
+/// mutable slices so work-item descriptor allocations stay proportional to the worker count rather
+/// than `n_patches * (rows / 64)`.
+fn partition_output(out: &mut [f32], n_threads: usize) -> Vec<OutChunk<'_>> {
+    if out.is_empty() {
+        return Vec::new();
+    }
+    let max_chunks = n_threads.max(1).saturating_mul(CHUNKS_PER_THREAD);
+    let per_chunk = out.len().div_ceil(max_chunks).max(1);
+    let n_chunks = out.len().div_ceil(per_chunk);
+    let mut items = Vec::with_capacity(n_chunks);
+    for (idx, chunk) in out.chunks_mut(per_chunk).enumerate() {
+        items.push(OutChunk {
+            offset: idx * per_chunk,
+            out: chunk,
+            err: None,
+        });
     }
     items
 }
 
-fn first_error(items: Vec<Item<'_>>) -> Result<(), Glm5VisionTowerError> {
+fn first_error(items: Vec<OutChunk<'_>>) -> Result<(), Glm5VisionTowerError> {
     match items.into_iter().find_map(|i| i.err) {
         Some(e) => Err(e),
         None => Ok(()),
@@ -173,24 +177,32 @@ impl VisionMatrixOps for CpuVisionOps<'_> {
         check_projection(weight, input, n_cols, bias, bf16_in_scratch, out)?;
         prepare_projection_input(weight, input, bf16_in_scratch)?;
         let (backend, _) = self.parts();
+        let rows = weight.rows();
         let cols = weight.cols();
         let quantized: &[u16] = bf16_in_scratch;
         let is_bf16 = matches!(weight.slice(), VisionTensorSlice::Bf16(_));
-        let mut items = row_items(out, weight.rows());
-        backend.for_each_mut(&mut items, &|_, item: &mut Item<'_>| {
-            let x = &input[item.col * cols..(item.col + 1) * cols];
-            let xq = if is_bf16 {
-                &quantized[item.col * cols..(item.col + 1) * cols]
-            } else {
-                &[][..]
-            };
-            for (i, o) in item.out.iter_mut().enumerate() {
-                match project_one(weight, item.row0 + i, x, xq, bias) {
+        let mut items = partition_output(out, backend.num_threads());
+        backend.for_each_mut(&mut items, &|_, item: &mut OutChunk<'_>| {
+            let mut col = item.offset / rows;
+            let mut row = item.offset % rows;
+            for o in item.out.iter_mut() {
+                let x = &input[col * cols..(col + 1) * cols];
+                let xq = if is_bf16 {
+                    &quantized[col * cols..(col + 1) * cols]
+                } else {
+                    &[][..]
+                };
+                match project_one(weight, row, x, xq, bias) {
                     Ok(v) => *o = v,
                     Err(e) => {
                         item.err = Some(e);
                         return;
                     }
+                }
+                row += 1;
+                if row == rows {
+                    row = 0;
+                    col += 1;
                 }
             }
         })?;
@@ -210,24 +222,32 @@ impl VisionMatrixOps for CpuVisionOps<'_> {
         let (backend, scratch) = self.parts();
         prepare_convolution_kernel(kernel, &mut scratch.widened_kernel);
         let widened: &[f32] = &scratch.widened_kernel;
+        let rows = kernel.rows();
         let cols = kernel.cols();
         let halves: &[u16] = f16_scratch;
         let is_f32 = matches!(kernel.slice(), VisionTensorSlice::F32(_));
-        let mut items = row_items(out, kernel.rows());
-        backend.for_each_mut(&mut items, &|_, item: &mut Item<'_>| {
-            let x = &im2col[item.col * cols..(item.col + 1) * cols];
-            let xh = if is_f32 {
-                &halves[item.col * cols..(item.col + 1) * cols]
-            } else {
-                &[][..]
-            };
-            for (i, o) in item.out.iter_mut().enumerate() {
-                match convolve_one(kernel, item.row0 + i, x, xh, widened) {
+        let mut items = partition_output(out, backend.num_threads());
+        backend.for_each_mut(&mut items, &|_, item: &mut OutChunk<'_>| {
+            let mut col = item.offset / rows;
+            let mut row = item.offset % rows;
+            for o in item.out.iter_mut() {
+                let x = &im2col[col * cols..(col + 1) * cols];
+                let xh = if is_f32 {
+                    &halves[col * cols..(col + 1) * cols]
+                } else {
+                    &[][..]
+                };
+                match convolve_one(kernel, row, x, xh, widened) {
                     Ok(v) => *o = v,
                     Err(e) => {
                         item.err = Some(e);
                         return;
                     }
+                }
+                row += 1;
+                if row == rows {
+                    row = 0;
+                    col += 1;
                 }
             }
         })?;
@@ -555,7 +575,11 @@ mod tests {
         let first = encode(&large, &mut scratch, &mut activations)?;
         let capacity = scratch.capacity();
         let bytes = activations.allocated_bytes();
-        assert!(capacity > 0);
+        let non_tile_bytes = (scratch.k_heads.capacity()
+            + scratch.v_heads.capacity()
+            + scratch.widened_kernel.capacity())
+            * size_of::<f32>();
+        assert!(capacity > non_tile_bytes, "tile capacity is accounted for");
         let second = encode(&large, &mut scratch, &mut activations)?;
         assert_eq!(bits(&second), bits(&first));
         assert_eq!(scratch.capacity(), capacity, "same shape");

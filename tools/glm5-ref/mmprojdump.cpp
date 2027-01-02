@@ -100,9 +100,15 @@ int main(int argc, char ** argv) {
                 return 1;
             }
             int32_t hdr[2] = { (int32_t) n_tok, (int32_t) n_embd };
-            fwrite(hdr, sizeof(int32_t), 2, f);
-            fwrite(emb, 1, bytes, f);
-            fclose(f);
+            if (fwrite(hdr, sizeof(int32_t), 2, f) != 2 || fwrite(emb, 1, bytes, f) != bytes) {
+                fprintf(stderr, "write failed for %s\n", path.c_str());
+                fclose(f);
+                return 1;
+            }
+            if (fclose(f) != 0) {
+                fprintf(stderr, "close failed for %s\n", path.c_str());
+                return 1;
+            }
         }
         mtmd_input_chunks_free(chunks);
         mtmd_bitmap_free(bmp);

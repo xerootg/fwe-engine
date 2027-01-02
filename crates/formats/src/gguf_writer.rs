@@ -62,12 +62,19 @@ const VT_STRING: u32 = 8;
 const VT_ARRAY: u32 = 9;
 const VT_U64: u32 = 10;
 
-/// Serialises a complete GGUF v3 file into `out`.
-pub fn write_gguf(
-    out: &mut impl Write,
+/// One tensor directory declaration without payload bytes.
+struct GgufTensorSpec<'a> {
+    name: &'a str,
+    dims: &'a [u64],
+    ggml_type: GgmlType,
+}
+
+/// Encodes a validated GGUF v3 header (metadata + aligned tensor directory + padding up to the
+/// data section), returning `(header_bytes, rel_offsets, total_data_bytes)`.
+fn encode_gguf_header(
     kvs: &[GgufKv<'_>],
-    tensors: &[GgufTensorData<'_>],
-) -> Result<(), GgufError> {
+    tensors: &[GgufTensorSpec<'_>],
+) -> Result<(Vec<u8>, Vec<u64>, u64), GgufError> {
     let mut keys = HashSet::with_capacity(kvs.len());
     for kv in kvs {
         // The data section is always aligned to GGUF_DEFAULT_ALIGNMENT; a reader would honour a
@@ -87,13 +94,6 @@ pub fn write_gguf(
             return Err(GgufError::DuplicateTensorName(t.name.to_owned()));
         }
         let expected = t.ggml_type.tensor_byte_len(t.dims)?;
-        if expected != t.payload.len() as u64 {
-            return Err(GgufError::TensorPayloadLen {
-                tensor: t.name.to_owned(),
-                expected,
-                actual: t.payload.len() as u64,
-            });
-        }
         let aligned = align(cursor)?;
         rel_offsets.push(aligned);
         cursor = aligned
@@ -123,6 +123,32 @@ pub fn write_gguf(
         usize::try_from(data_start).map_err(|_| GgufError::SizeOverflow)?,
         0,
     );
+    Ok((head, rel_offsets, cursor))
+}
+
+/// Serialises a complete GGUF v3 file into `out`.
+pub fn write_gguf(
+    out: &mut impl Write,
+    kvs: &[GgufKv<'_>],
+    tensors: &[GgufTensorData<'_>],
+) -> Result<(), GgufError> {
+    let mut specs = Vec::with_capacity(tensors.len());
+    for t in tensors {
+        let expected = t.ggml_type.tensor_byte_len(t.dims)?;
+        if expected != t.payload.len() as u64 {
+            return Err(GgufError::TensorPayloadLen {
+                tensor: t.name.to_owned(),
+                expected,
+                actual: t.payload.len() as u64,
+            });
+        }
+        specs.push(GgufTensorSpec {
+            name: t.name,
+            dims: t.dims,
+            ggml_type: t.ggml_type,
+        });
+    }
+    let (head, rel_offsets, _) = encode_gguf_header(kvs, &specs)?;
     out.write_all(&head).map_err(GgufError::Io)?;
 
     let mut written = 0u64;
@@ -132,6 +158,32 @@ pub fn write_gguf(
         out.write_all(t.payload).map_err(GgufError::Io)?;
         written = rel + t.payload.len() as u64;
     }
+    Ok(())
+}
+
+/// Writes a sparse GGUF v3 file at `path` whose header and logical length match `tensors`
+/// without materialising tensor payload bytes on disk (test helper for payload-budget guards).
+#[cfg(test)]
+pub(crate) fn write_sparse_gguf_file(
+    path: &Path,
+    kvs: &[GgufKv<'_>],
+    tensors: &[(&str, &[u64], GgmlType)],
+) -> Result<(), GgufError> {
+    let specs: Vec<GgufTensorSpec<'_>> = tensors
+        .iter()
+        .map(|&(name, dims, ggml_type)| GgufTensorSpec {
+            name,
+            dims,
+            ggml_type,
+        })
+        .collect();
+    let (head, _, data_bytes) = encode_gguf_header(kvs, &specs)?;
+    let total_len = (head.len() as u64)
+        .checked_add(data_bytes)
+        .ok_or(GgufError::SizeOverflow)?;
+    let mut file = std::fs::File::create(path).map_err(GgufError::Io)?;
+    file.write_all(&head).map_err(GgufError::Io)?;
+    file.set_len(total_len).map_err(GgufError::Io)?;
     Ok(())
 }
 

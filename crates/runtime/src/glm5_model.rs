@@ -2780,6 +2780,7 @@ impl Glm5Runner {
         images: &mut ImageEmbeddingCursor<'_>,
         compute_last_logits: bool,
     ) -> Result<Option<&[f32]>, Glm5RunnerError> {
+        self.stage_digests.clear();
         if images.hidden() != self.config.hidden() {
             return Err(Glm5RunnerError::ImageEmbeddingShape {
                 hidden: self.config.hidden(),
@@ -8045,8 +8046,20 @@ mod state_stream_tests {
         );
 
         // Placeholders are counted by the cursor's id: three against two rows is refused before
-        // the pass, without poisoning, and the default id is no placeholder here.
+        // the pass, without poisoning, clearing any previous pass's stage digests, and the default
+        // id is no placeholder here.
         let mut runner = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        runner.set_stage_digests_enabled(true);
+        runner.forward_prefill_chunk(&mut weights, &[1], false)?;
+        assert!(!runner.stage_digests().is_empty());
+        let mut narrow = ImageEmbeddingCursor::new(&rows[..hidden - 1], hidden - 1, custom)?;
+        assert!(matches!(
+            runner.forward_prefill_chunk_with_images(&mut weights, &[1], &mut narrow, false),
+            Err(Glm5RunnerError::ImageEmbeddingShape { .. })
+        ));
+        assert!(runner.stage_digests().is_empty());
+        runner.forward_prefill_chunk(&mut weights, &[2], false)?;
+        assert!(!runner.stage_digests().is_empty());
         let mut cursor = ImageEmbeddingCursor::new(&rows[..2 * hidden], hidden, custom)?;
         assert!(matches!(
             runner.forward_prefill_chunk_with_images(
@@ -8060,8 +8073,9 @@ mod state_stream_tests {
                 actual_tokens: 3
             })
         ));
+        assert!(runner.stage_digests().is_empty());
         assert_eq!(cursor.consumed_tokens(), 0);
-        assert_eq!(runner.seq.cache().seq_len(), 0);
+        assert_eq!(runner.seq.cache().seq_len(), 2);
         assert!(!runner.seq.cache().poisoned);
         assert!(
             runner
@@ -8069,7 +8083,7 @@ mod state_stream_tests {
                 .is_err()
         );
         assert_eq!(cursor.consumed_tokens(), 0);
-        assert_eq!(runner.seq.cache().seq_len(), 0);
+        assert_eq!(runner.seq.cache().seq_len(), 2);
         runner.forward_prefill_chunk_with_images(
             &mut weights,
             &[custom, custom],
@@ -8077,7 +8091,7 @@ mod state_stream_tests {
             false,
         )?;
         assert!(cursor.is_exhausted());
-        assert_eq!(runner.seq.cache().seq_len(), 2);
+        assert_eq!(runner.seq.cache().seq_len(), 4);
         Ok(())
     }
 }

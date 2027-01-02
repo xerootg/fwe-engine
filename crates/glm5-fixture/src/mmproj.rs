@@ -69,7 +69,10 @@ pub struct ImageGold {
 }
 
 /// The fork's embeddings of three synthetic images: the pixel floor, a wide image and a tall one
-/// (both resized up to the floor's pixel count, with black canvas padding).
+/// (both resized up to the floor's pixel count, with black canvas padding). Generated with an
+/// `aarch64-linux-gnu` build linked to glibc 2.44 (CORE-MATH correctly rounded `erff`; the tiny
+/// projector's `1 / sqrt(256)` post-norm scale keeps `gelu_erf` inputs near zero, so glibc 2.39
+/// produces the same digests).
 pub const IMAGE_GOLDS: [ImageGold; 3] = [
     ImageGold {
         width: 28,

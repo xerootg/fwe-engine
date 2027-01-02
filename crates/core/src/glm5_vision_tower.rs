@@ -770,7 +770,6 @@ pub fn attend_one_query(
             sum = sum.mul_add(ms, vs);
         }
     } else {
-        tile.rows.fill(0.0);
         let mut first = 0usize;
         while first < n_patches {
             let cells = (n_patches - first).min(FA_TILE);
@@ -1334,10 +1333,10 @@ impl OwnedGlm5VisionTower {
 /// Reusable activations of one encoding.
 ///
 /// Each call resizes the buffers to the image at hand without releasing capacity: they grow to
-/// the largest image seen and stay allocated for reuse (about 1 GB at the real tower's largest
-/// canvas), and a call at the same or a smaller size allocates nothing. Values are not re-zeroed
-/// between calls; every buffer is fully written before it is read. Keep one per encoding thread
-/// and drop it to give the memory back.
+/// the largest image seen and stay allocated for reuse (about 0.86 GiB at the default 2,116-token
+/// budget, 3.23 GiB at the checkpoint's 8,000-token ceiling), and a call at the same or a smaller
+/// size allocates nothing. Values are not re-zeroed between calls; every buffer is fully written
+/// before it is read. Keep one per encoding thread and drop it to give the memory back.
 #[derive(Debug, Clone, Default)]
 pub struct Glm5VisionScratch {
     im2col: Vec<f32>,
@@ -2396,6 +2395,35 @@ mod tests {
             })
         ));
         assert!(matches!(
+            attend_one_query(
+                &[1.0; 4],
+                &[1.0; 4],
+                &[2.0; 4],
+                usize::MAX,
+                1.0,
+                VisionAttnPrecision::F32,
+                &mut tile,
+                &mut out,
+            ),
+            Err(Glm5VisionTowerError::Overflow("attention head"))
+        ));
+        assert!(matches!(
+            gather_head_major_kv(
+                &[0.0; 8],
+                &[0.0; 7],
+                1,
+                2,
+                4,
+                VisionAttnPrecision::F32,
+                &mut k_out,
+                &mut v_out
+            ),
+            Err(Glm5VisionTowerError::Length {
+                what: "attention values",
+                ..
+            })
+        ));
+        assert!(matches!(
             gather_head_major_kv(
                 &[0.0; 4],
                 &[0.0; 4],
@@ -2408,6 +2436,112 @@ mod tests {
             ),
             Err(Glm5VisionTowerError::Overflow(_))
         ));
+        assert!(matches!(
+            bf16_scratch_len(usize::MAX, 1, 2, 1, 1, 1),
+            Err(Glm5VisionTowerError::Overflow("bf16 scratch"))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn attend_one_query_and_f32_tower_match_independent_softmax_on_both_paths() -> TestResult {
+        let mut rng = SplitMix64::new(42);
+        let d = 8usize;
+        let scale = (d as f32).sqrt().recip();
+        let mut tile = VisionAttnTile::new(d);
+
+        // Both the one-query path (`n_patches < FA_TILE`) and the tiled path (`>= FA_TILE`) with
+        // rising and falling scores so both the rescaling (`s > max`) and non-rescaling
+        // (`s <= max`, weight `exp(s - max)`) branches are exercised.
+        for n_patches in [1, 2, 7, 19, 63, 64, 65, 130] {
+            let q = draws(&mut rng, d, 1.5);
+            let k = draws(&mut rng, n_patches * d, 1.5);
+            let v = draws(&mut rng, n_patches * d, 1.5);
+
+            // Independent naive f64 softmax reference.
+            let scores: Vec<f64> = k
+                .chunks_exact(d)
+                .map(|key| {
+                    key.iter()
+                        .zip(&q)
+                        .map(|(&kv, &qv)| f64::from(kv) * f64::from(qv))
+                        .sum::<f64>()
+                        * f64::from(scale)
+                })
+                .collect();
+            let max_s = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let weights: Vec<f64> = scores.iter().map(|&s| (s - max_s).exp()).collect();
+            let denom: f64 = weights.iter().sum();
+            let mut ref_out = [0.0_f64; 8];
+            for (w, val) in weights.iter().zip(v.chunks_exact(d)) {
+                for (dst, &vv) in ref_out.iter_mut().zip(val) {
+                    *dst += (*w / denom) * f64::from(vv);
+                }
+            }
+
+            for (precision, tol) in [
+                (VisionAttnPrecision::F32, 2e-6_f64),
+                (VisionAttnPrecision::F16Kv, 2e-3_f64),
+            ] {
+                let mut k_use = k.clone();
+                let mut v_use = v.clone();
+                if precision == VisionAttnPrecision::F16Kv {
+                    for x in &mut k_use {
+                        *x = crate::quant::f16_to_f32(f32_to_f16(*x));
+                    }
+                    for x in &mut v_use {
+                        *x = crate::quant::f16_to_f32(f32_to_f16(*x));
+                    }
+                }
+                let mut got = vec![0.0_f32; d];
+                attend_one_query(
+                    &q, &k_use, &v_use, n_patches, scale, precision, &mut tile, &mut got,
+                )?;
+                for (&g, &r) in got.iter().zip(&ref_out) {
+                    assert!(
+                        (f64::from(g) - r).abs() <= tol,
+                        "n_patches={n_patches} {precision:?}: got={g} ref={r}"
+                    );
+                }
+            }
+        }
+
+        // Exact FMA / f64-tile-sum rounding cases:
+        // 1) One-query path (`n_patches = 2 < FA_TILE`) where `mul_add` changes the low bit.
+        let q1 = [1.0_f32, 0.0, 0.0, 0.0];
+        let k1 = [1.0_f32, 0.0, 0.0, 0.0, 0.333_333_34, 0.0, 0.0, 0.0];
+        let v1 = [
+            1.000_000_1_f32,
+            -0.777_777_8,
+            0.123_456_79,
+            0.999_999_9,
+            0.999_999_9,
+            0.654_321,
+            -0.876_543_2,
+            1.000_000_1,
+        ];
+        let mut tile4 = VisionAttnTile::new(4);
+        let mut got1 = [0.0_f32; 4];
+        attend_one_query(
+            &q1,
+            &k1,
+            &v1,
+            2,
+            0.875,
+            VisionAttnPrecision::F32,
+            &mut tile4,
+            &mut got1,
+        )?;
+        let s0 = 0.875_f32;
+        let s1 = 0.333_333_34_f32 * 0.875;
+        let vs1 = (s1 - s0).exp();
+        let sum1 = 1.0_f32.mul_add(1.0, vs1);
+        let inv1 = 1.0_f32 / sum1;
+        for ch in 0..4 {
+            let acc = v1[4 + ch].mul_add(vs1, v1[ch]);
+            assert_eq!(got1[ch].to_bits(), (acc * inv1).to_bits(), "ch={ch}");
+        }
+
         Ok(())
     }
 

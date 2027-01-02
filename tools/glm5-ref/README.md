@@ -143,9 +143,10 @@ cargo run -p fwe-glm5-fixture --bin fwe-glm5-tiny -- --tokenizer /tmp/glm4_tok.g
 ## Projector golds
 
 `crates/glm5-fixture/src/mmproj.rs` pins the fork's embeddings of three synthetic images
-(`IMAGE_GOLDS`) through the tiny projector (fork 028082ef8, aarch64 CPU build, flags as in
-`golden.json`; the digests are the same at 1 and 4 threads). The fork build must include the
-`mtmd` library:
+(`IMAGE_GOLDS`) through the tiny projector (fork 028082ef8, `aarch64-linux-gnu` CPU build linked
+to glibc 2.44's CORE-MATH `erff`, flags as in `golden.json`; the digests are the same at 1 and 4
+threads, and the tiny projector's `1 / sqrt(256)` post-norm scale keeps `gelu_erf` inputs near
+zero where glibc 2.39 and 2.41+ agree). The fork build must include the `mtmd` library:
 
 ```sh
 cargo run -p fwe-glm5-fixture --bin fwe-glm5-tiny -- /tmp/mm/tiny.gguf
