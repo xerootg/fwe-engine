@@ -2499,6 +2499,10 @@ mod linux {
 
             fn write_rem_ctrl(&mut self, val: u32) {
                 if (val & REM_CTRL_START) != 0 {
+                    // A busy bridge ignores START.
+                    if self.busy != Busy::Clear {
+                        return;
+                    }
                     self.command_started = true;
                     self.busy = self.busy_after_start;
                     if (val & !REM_CTRL_START) == REM_OP_AXIL_READ {
@@ -2507,10 +2511,12 @@ mod linux {
                         self.words
                             .insert(BAR0_QSFP_BASE + qsfp_reg::REM_AXIL_RDATA, data);
                     }
-                } else if val == REM_OP_ABORT_CLR
-                    && let Some(busy) = self.busy_after_abort
-                {
-                    self.busy = busy;
+                } else if val == REM_OP_ABORT_CLR {
+                    // An abort clears DONE whether or not it stops the transfer.
+                    self.command_started = false;
+                    if let Some(busy) = self.busy_after_abort {
+                        self.busy = busy;
+                    }
                 }
             }
 
@@ -2544,8 +2550,11 @@ mod linux {
             }
         }
 
-        /// [`Bar0Registers`] over a [`ScriptedCard`] the test keeps a handle to.
-        struct ScriptedBar0(Rc<RefCell<ScriptedCard>>);
+        /// A [`ScriptedCard`] shared between the engine under test and the test itself.
+        type SharedCard = Rc<RefCell<ScriptedCard>>;
+
+        /// [`Bar0Registers`] over a [`SharedCard`].
+        struct ScriptedBar0(SharedCard);
 
         impl Bar0Registers for ScriptedBar0 {
             fn read_word(&self, bar0_offset: usize) -> u32 {
@@ -2571,24 +2580,33 @@ mod linux {
         type ScriptedEngine = UramBarEngine<ScriptedBar0>;
 
         /// Brings an engine up over `card`, a zeroed file-backed `BAR4`, and empty files for the
-        /// DMA channels.
-        fn bring_up(
+        /// DMA channels. Also returns a second handle to the H2C file, which shows whether
+        /// anything was written toward DDR4.
+        fn bring_up_with_h2c(
             card: ScriptedCard,
-        ) -> Result<(Rc<RefCell<ScriptedCard>>, ScriptedEngine), Box<dyn std::error::Error>>
-        {
+        ) -> Result<(SharedCard, ScriptedEngine, File), Box<dyn std::error::Error>> {
             let bar4_file = tempfile::tempfile()?;
             bar4_file.set_len(URAM_TOTAL_BYTES as u64)?;
             let bar4 = MmapWindow::map_rw(&bar4_file, URAM_TOTAL_BYTES, "mmap file-backed BAR4")?;
+            let h2c = tempfile::tempfile()?;
+            let h2c_view = h2c.try_clone()?;
             let card = Rc::new(RefCell::new(card));
             let engine = UramBarEngine::bring_up(
                 ScriptedBar0(Rc::clone(&card)),
                 bar4,
                 false,
-                tempfile::tempfile()?,
+                h2c,
                 tempfile::tempfile()?,
                 "0000:00:00.0",
                 0,
             )?;
+            Ok((card, engine, h2c_view))
+        }
+
+        fn bring_up(
+            card: ScriptedCard,
+        ) -> Result<(SharedCard, ScriptedEngine), Box<dyn std::error::Error>> {
+            let (card, engine, _) = bring_up_with_h2c(card)?;
             Ok((card, engine))
         }
 
@@ -2635,7 +2653,7 @@ mod linux {
         /// peer and is not aborted by discovery, yet still blocks `BAR4` reuse until drained.
         fn busy_bridge_without_link_blocks_bar4_reuse(
             link_status: u32,
-        ) -> Result<Rc<RefCell<ScriptedCard>>, Box<dyn std::error::Error>> {
+        ) -> Result<SharedCard, Box<dyn std::error::Error>> {
             let mut card = ScriptedCard::linked_pair();
             card.set_link_status(link_status);
             card.busy = Busy::Stuck;
@@ -2673,14 +2691,16 @@ mod linux {
 
         #[test]
         fn lost_start_acknowledge_blocks_remote_and_local_work_until_drained() -> TestResult {
-            let (card, mut engine) = bring_up(ScriptedCard::linked_pair())?;
+            let (card, mut engine, h2c) = bring_up_with_h2c(ScriptedCard::linked_pair())?;
             assert!(engine.has_remote_peer());
             assert_eq!(engine.remote_queue_depth(), Some(QUEUE_DEPTH as usize));
             engine.write_bar4_fenced(URAM_STAGE_BAR4_OFFSET, &PATTERN)?;
             engine.write_bar4_fenced(URAM_REMOTE_STAGE_BAR4_OFFSET, &PATTERN)?;
 
             // The bridge takes the next START and never reports back; aborts are ignored too.
+            // The command that times out sends one abort.
             card.borrow_mut().busy_after_start = Busy::Stuck;
+            let aborts = card.borrow().aborts();
             assert!(matches!(
                 engine.forward_bar4_uram_to_remote(FPGA_AXI_BEAT_BYTES),
                 Err(UramBarError::RemoteBridgeFault {
@@ -2689,15 +2709,25 @@ mod linux {
                     ..
                 }) if (rem_status & REM_STATUS_BUSY) != 0
             ));
+            assert_eq!(card.borrow().aborts(), aborts + 1);
             let starts = card.borrow().starts();
 
-            // The next remote operation is refused.
+            // The next remote operations are refused: an upload before it writes its bounce
+            // chunk toward DDR4, a BAR4 forward as reuse of the local buffer.
             let matrix_len = burst_weight_byte_len(1, 256)?;
             let record = vec![0u8; 3 * matrix_len];
             assert!(matches!(
                 engine.try_upload_remote_prepacked_ddr4_expert(&record, 256, 256),
                 Err(UramBarError::RemoteBridgeFault {
                     op: bridge_op::AXI_WRITE,
+                    ..
+                })
+            ));
+            assert_eq!(h2c.metadata()?.len(), 0);
+            assert!(matches!(
+                engine.forward_bar4_uram_to_remote(FPGA_AXI_BEAT_BYTES),
+                Err(UramBarError::RemoteBridgeFault {
+                    op: bridge_op::LOCAL_BUFFER_REUSE,
                     ..
                 })
             ));
@@ -2757,6 +2787,49 @@ mod linux {
                 card.word(BAR0_QSFP_BASE + qsfp_reg::REM_BYTE_LEN),
                 FPGA_AXI_BEAT_BYTES as u32
             );
+            Ok(())
+        }
+
+        #[test]
+        fn start_lost_during_discovery_blocks_bar4_reuse_without_a_peer() -> TestResult {
+            // The first command discovery sends is taken and never reported back.
+            let mut card = ScriptedCard::linked_pair();
+            card.busy_after_start = Busy::Stuck;
+            let (card, mut engine) = bring_up(card)?;
+            assert!(!engine.has_remote_peer());
+            assert_eq!(card.borrow().starts(), 1);
+
+            // With no peer attached, only the in-flight record stands between the running
+            // transfer and BAR4.
+            assert!(refuses_bar4_reuse(&mut engine, 0));
+            assert_eq!(engine.fence_bar4_p2p_landing(0)?, 0);
+
+            let aborts = card.borrow().aborts();
+            drop(engine);
+            assert_eq!(card.borrow().aborts(), aborts + 1);
+            Ok(())
+        }
+
+        #[test]
+        fn abort_that_times_out_keeps_the_bridge_poisoned_after_busy_clears() -> TestResult {
+            let (card, mut engine) = bring_up(ScriptedCard::linked_pair())?;
+            assert!(engine.has_remote_peer());
+            let aborts = card.borrow().aborts();
+
+            // BUSY rises with no command of this handle in flight, and ignores the abort.
+            card.borrow_mut().busy = Busy::Stuck;
+            assert!(refuses_bar4_reuse(&mut engine, 0));
+            assert_eq!(card.borrow().aborts(), aborts + 1);
+
+            // The transfer then ends by itself. The abort that timed out left the bridge
+            // poisoned, so it is aborted once more before reuse, and never again after.
+            card.borrow_mut().busy = Busy::Clear;
+            engine.write_bar4_fenced(0, &PATTERN)?;
+            assert_eq!(engine.fence_bar4_p2p_landing(0)?, PATTERN_WORD);
+            assert_eq!(card.borrow().aborts(), aborts + 2);
+            engine.write_bar4_fenced(4, &PATTERN)?;
+            drop(engine);
+            assert_eq!(card.borrow().aborts(), aborts + 2);
             Ok(())
         }
 
