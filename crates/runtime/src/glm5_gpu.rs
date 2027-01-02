@@ -25,7 +25,7 @@ use fwe_core::ieee_mla_indexer::{
     INDEXER_OPEN_ROW_FACTOR, KPOOL_SIZE, ieee_indexer_weight_scale, ieee_mla_kq_scale,
 };
 use fwe_core::kda::{GateForm, KDA_CONV_KERNEL};
-use fwe_core::tensor::MAX_DECODE_COLUMNS;
+use fwe_core::tensor::{DeviceKind, MAX_DECODE_COLUMNS};
 
 use crate::cache::CacheError;
 use crate::glm5_ieee_ref::Glm5GpuPrefillPolicy;
@@ -55,7 +55,16 @@ const MLA_PARALLEL_STRIP_COLS: usize = 64;
 const MLA_CTA_HEADS: u32 = 8;
 /// Resident CTAs per driver-reported multiprocessor that a launch needs before the wide-grid
 /// kernel variants (multi-row K=1 GEMV, 8-head MLA attend) fill the device.
-const FILL_CTAS_PER_MULTIPROCESSOR: u32 = 4;
+const fn fill_ctas_per_multiprocessor(device: DeviceKind) -> u32 {
+    match device {
+        // AMD HIP reports 2-CU workgroup processors (WGPs) for `MultiProcessorCount`; 4 CTAs per
+        // WGP equals 2 resident CTAs per compute unit.
+        DeviceKind::Hip => 4,
+        // NVIDIA CUDA reports individual SMs; 1 CTA per SM keeps 256-CTA K=1 GEMVs (`out_dim =
+        // 4096`, 16 rows/CTA) on the multi-row K=1 path even on 132-SM devices.
+        DeviceKind::Cuda | DeviceKind::Cpu | DeviceKind::Fpga => 1,
+    }
+}
 /// `GLM_MLA_SEL_OVERFLOW_STATUS` in `glm_mla_indexer.cu`.
 const DSA_STATUS_MLA_SEL_OVERFLOW: u32 = 0xffff_fffe;
 
@@ -694,7 +703,7 @@ impl Glm5GpuKernels {
             mla_scores_f32: dev.function(mla_mod, c"fwe_glm_mla_scores_f32")?,
             mla_combine_q8_1: dev.function(mla_mod, c"fwe_glm_mla_combine_q8_1")?,
             mla_attend_cta_q8_1: dev.function(mla_mod, c"fwe_glm_mla_attend_cta_q8_1")?,
-            fill_ctas: FILL_CTAS_PER_MULTIPROCESSOR
+            fill_ctas: fill_ctas_per_multiprocessor(dev.capabilities().device())
                 .saturating_mul(dev.multiprocessor_count())
                 .max(1),
         })
@@ -5488,13 +5497,15 @@ mod tests {
         }
     }
 
-    /// Mock multiprocessor count: `fill_ctas = 4 * 20 = 80`, the evo-1 value.
+    /// Mock multiprocessor count of a 40-CU RDNA 3.5 APU (20 2-CU WGPs): `fill_ctas = 4 * 20 = 80`.
     const MOCK_MULTIPROCESSORS: u32 = 20;
 
     #[derive(Debug)]
     struct MockGpuDevice {
         target: MockTarget,
         caps: DeviceCapabilities,
+        multiprocessors: u32,
+        inject_mla_sel_overflow: bool,
         compiler: MockCompiler,
         next_addr: u64,
         allocs: BTreeMap<u64, Vec<u8>>,
@@ -5537,7 +5548,7 @@ mod tests {
             Ok(Self {
                 target: MockTarget,
                 caps: DeviceCapabilities::new(
-                    DeviceKind::Cuda,
+                    DeviceKind::Hip,
                     "Mock IEEE GPU",
                     MemoryTopology::Discrete,
                     16 * 1024 * 1024 * 1024,
@@ -5546,6 +5557,8 @@ mod tests {
                     Vec::new(),
                     vec![QuantType::Q8_0],
                 )?,
+                multiprocessors: MOCK_MULTIPROCESSORS,
+                inject_mla_sel_overflow: false,
                 compiler: MockCompiler,
                 next_addr: 0x1000_0000,
                 allocs: BTreeMap::new(),
@@ -7910,7 +7923,7 @@ mod tests {
                     let st_ptr = arg_ptr(args, 4)?;
                     let cnt_ptr = arg_ptr(args, 5)?;
                     let scores_ptr = arg_ptr(args, 6)?;
-                    let _status_ptr = arg_ptr(args, 7)?;
+                    let status_ptr = arg_ptr(args, 7)?;
                     let n_heads = arg_u32(args, 8)? as usize;
                     let latent = arg_u32(args, 9)? as usize;
                     let max_tok = arg_u32(args, 10)? as usize;
@@ -7933,16 +7946,18 @@ mod tests {
                     let pos = self.read_u32(p_ptr, k_cols)?;
                     let sel_toks = self.read_u32(st_ptr, k_cols * ms_stride)?;
                     let sel_cnts = self.read_u32(cnt_ptr, k_cols)?;
+                    let mut status = self.read_u32(status_ptr, k_cols)?;
                     let mut scores = vec![f32::NEG_INFINITY; k_cols * n_heads * ms_stride];
                     let mut kv_f32 = vec![0.0_f32; latent];
                     for col in 0..k_cols {
                         let slot = sids[col] as usize;
                         let query_pos = pos[col] as usize;
-                        assert!(
-                            sel_cnts[col] as usize <= ms_active,
-                            "max_sel_active must cover every selected token"
-                        );
-                        let n_lim = sel_cnts[col] as usize;
+                        let n_sel = sel_cnts[col] as usize;
+                        if (n_sel > ms_active || self.inject_mla_sel_overflow) && status[col] == 0 {
+                            // Mirrors `GLM_MLA_SEL_OVERFLOW_STATUS` in `glm_mla_indexer.cu`.
+                            status[col] = 0xffff_fffe;
+                        }
+                        let n_lim = n_sel.min(ms_active);
                         let slot_base = slot * max_tok * latent;
                         let sel_list = &sel_toks[col * ms_stride..(col + 1) * ms_stride];
                         for (i, &tok_u32) in sel_list.iter().enumerate().take(n_lim) {
@@ -7969,6 +7984,7 @@ mod tests {
                             }
                         }
                     }
+                    self.write_u32(status_ptr, &status)?;
                     self.write_f32(scores_ptr, &scores)
                 }
                 "fwe_glm_mla_combine_q8_1" => {
@@ -8161,7 +8177,7 @@ mod tests {
         }
 
         fn multiprocessor_count(&self) -> u32 {
-            MOCK_MULTIPROCESSORS
+            self.multiprocessors
         }
 
         fn upload_readonly_weight(&mut self, bytes: &[u8]) -> Result<DevicePtr, BackendError> {
@@ -9786,6 +9802,46 @@ mod tests {
                 estimate_glm5_gpu_scratch_bytes(&prod_cfg, max_seq_len, max_cols)?,
                 layout.total_device_bytes
             );
+        }
+
+        // 5. Device-class `fill_ctas` scaling: HIP multiplies 2-CU WGPs by 4 (`20 -> 80`), while
+        //    CUDA multiplies individual SMs by 1 (`132 -> 132 <= 256` CTAs for `out_dim = 4096`
+        //    16-row/CTA K=1 GEMV).
+        assert_eq!(fill_ctas_per_multiprocessor(DeviceKind::Hip) * 20, 80);
+        assert_eq!(fill_ctas_per_multiprocessor(DeviceKind::Cuda) * 132, 132);
+        assert!(ceil_div_u32(4_096, 16) >= fill_ctas_per_multiprocessor(DeviceKind::Cuda) * 132);
+
+        // 6. Deferred `GLM_MLA_SEL_OVERFLOW_STATUS` (`0xffff_fffe`) surfaces the specific launch
+        //    bound error without committing partial trunk, mean or tie outputs.
+        {
+            let cfg = mock_tiny_config()?;
+            let (mut gpu_w, _) = MockGpuProvider::build(cfg.clone(), 32, 1, policy, false)?;
+            gpu_w.executor.backend_mut().inject_mla_sel_overflow = true;
+            let embed = vec![0.125_f32; cfg.hidden()];
+            let mut trunk_out = vec![-7.0_f32; cfg.hidden()];
+            let mut hc_means = vec![-9.0_f32; cfg.hidden()];
+            let mut ties = vec![42_u64; 1];
+            let Err(err) = gpu_w.executor.run_trunk_chunk(
+                &[0],
+                &[0],
+                &embed,
+                false,
+                &mut trunk_out,
+                &mut hc_means,
+                &mut ties,
+                InPassLmHead::None,
+                None,
+            ) else {
+                return Err("MLA selection overflow status must abort commit".into());
+            };
+            assert!(
+                err.to_string()
+                    .contains("MLA selection exceeded the launch bound"),
+                "unexpected error: {err}"
+            );
+            assert!(trunk_out.iter().all(|&v| v == -7.0));
+            assert!(hc_means.iter().all(|&v| v == -9.0));
+            assert_eq!(ties, vec![42]);
         }
         Ok(())
     }

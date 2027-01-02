@@ -408,9 +408,9 @@ fn mapped_file_matches(
     }
     let st_dev = meta.dev() as libc::dev_t;
     let (st_maj, st_min) = (libc::major(st_dev), libc::minor(st_dev));
-    // Anonymous-device filesystems (major == 0, such as btrfs subvolumes) report the superblock
-    // minor in `/proc/self/maps` and the subvolume minor in `stat(2)`, while sharing the
-    // filesystem's inode namespace. Block-backed filesystems (major != 0) match both exactly.
+    // Anonymous-device filesystems (major == 0, such as btrfs) report different minor numbers in
+    // `/proc/self/maps` and `stat(2)`, so only major and inode are compared there. Block-backed
+    // filesystems (major != 0) match major, minor and inode.
     st_maj == mapped_maj && (mapped_maj == 0 || st_min == mapped_min)
 }
 

@@ -1353,6 +1353,7 @@ int main(int argc, char** argv) {
                 .args([
                     "-std=c++20",
                     "-O2",
+                    "-pthread",
                     "-ffp-contract=off",
                     "-Wall",
                     "-Wextra",
@@ -2027,6 +2028,7 @@ int main(int argc, char** argv) {
                 .args([
                     "-std=c++20",
                     "-O2",
+                    "-pthread",
                     "-ffp-contract=off",
                     "-Wall",
                     "-Wextra",
@@ -2581,6 +2583,7 @@ int main(int argc, char** argv) {
                 .args([
                     "-std=c++20",
                     "-O2",
+                    "-pthread",
                     "-ffp-contract=off",
                     "-Wall",
                     "-Wextra",
@@ -7180,7 +7183,7 @@ inline T __shfl_xor_sync(MaskT, T val, int lane_mask, int width = 32) {
 }
 
 template <typename MaskT>
-inline unsigned long long __ballot_sync(MaskT, int pred) {
+inline unsigned long long __ballot_sync(MaskT mask, int pred) {
     const unsigned int lin = g_cur_tid;
     const unsigned int w = lin >> 5u;
     const unsigned int lane = lin & 31u;
@@ -7188,11 +7191,11 @@ inline unsigned long long __ballot_sync(MaskT, int pred) {
     g_ballot_phase[lin] = p ^ 1u;
     g_ballot_bits[w][p][lane] = pred ? 1u : 0u;
     warp_barrier_wait();
-    unsigned long long mask = 0ull;
+    unsigned long long out = 0ull;
     for (unsigned int i = 0u; i < 32u; ++i) {
-        if (g_ballot_bits[w][p][i] != 0u) mask |= (1ull << i);
+        if (g_ballot_bits[w][p][i] != 0u) out |= (1ull << i);
     }
-    return mask;
+    return out & (unsigned long long)mask;
 }
 "#;
 
@@ -7211,16 +7214,32 @@ static void fiber_entry() {
     swapcontext(&g_ctx[tid], &g_sched_ctx);
 }
 
+static inline void resume_range(u32 t0, u32 t1, bool descending) {
+    if (descending) {
+        for (u32 t = t1; t > t0; --t) {
+            g_cur_tid = t - 1u;
+            swapcontext(&g_sched_ctx, &g_ctx[t - 1u]);
+        }
+    } else {
+        for (u32 t = t0; t < t1; ++t) {
+            g_cur_tid = t;
+            swapcontext(&g_sched_ctx, &g_ctx[t]);
+        }
+    }
+}
+
 template <typename Fn>
 static void launch(u32 gx, u32 gy, u32 gz, u32 bdx, u32 bdy, Fn&& fn) {
     blockDim = {bdx, bdy, 1u};
     const u32 n = bdx * bdy;
     if (n == 0u || n > MAX_FIBERS) std::abort();
     g_fn = fn;
+    u32 sched_epoch = 0u;
     for (u32 bz = 0; bz < gz; ++bz) {
         for (u32 by = 0; by < gy; ++by) {
             for (u32 bx = 0; bx < gx; ++bx) {
                 blockIdx = {bx, by, bz};
+                std::memset(sm_collapsed, 0xff, sizeof(sm_collapsed));
                 for (u32 t = 0; t < n; ++t) {
                     g_wait[t] = WAIT_NONE;
                     g_shfl_phase[t] = 0u;
@@ -7231,10 +7250,9 @@ static void launch(u32 gx, u32 gy, u32 gz, u32 bdx, u32 bdy, Fn&& fn) {
                     g_ctx[t].uc_link = &g_sched_ctx;
                     makecontext(&g_ctx[t], fiber_entry, 0);
                 }
-                for (u32 t = 0; t < n; ++t) {
-                    g_cur_tid = t;
-                    swapcontext(&g_sched_ctx, &g_ctx[t]);
-                }
+                // Alternate descending and ascending resumption across CTAs and barriers so a
+                // missing barrier between low-to-high or high-to-low lane writes cannot hide.
+                resume_range(0u, n, ((++sched_epoch) & 1u) != 0u);
                 for (;;) {
                     bool progressed = false;
                     const u32 n_warps = (n + 31u) / 32u;
@@ -7248,10 +7266,7 @@ static void launch(u32 gx, u32 gy, u32 gz, u32 bdx, u32 bdy, Fn&& fn) {
                         if (warp_ready) {
                             progressed = true;
                             for (u32 t = t0; t < t1; ++t) g_wait[t] = WAIT_NONE;
-                            for (u32 t = t0; t < t1; ++t) {
-                                g_cur_tid = t;
-                                swapcontext(&g_sched_ctx, &g_ctx[t]);
-                            }
+                            resume_range(t0, t1, ((++sched_epoch) & 1u) != 0u);
                         }
                     }
                     if (progressed) continue;
@@ -7262,10 +7277,7 @@ static void launch(u32 gx, u32 gy, u32 gz, u32 bdx, u32 bdy, Fn&& fn) {
                     }
                     if (all_cta) {
                         for (u32 t = 0; t < n; ++t) g_wait[t] = WAIT_NONE;
-                        for (u32 t = 0; t < n; ++t) {
-                            g_cur_tid = t;
-                            swapcontext(&g_sched_ctx, &g_ctx[t]);
-                        }
+                        resume_range(0u, n, ((++sched_epoch) & 1u) != 0u);
                         continue;
                     }
 
