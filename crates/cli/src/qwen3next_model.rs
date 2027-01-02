@@ -1,6 +1,7 @@
 //! Full `Qwen3-Next-80B-A3B` (`qwen3next`) GGUF weight loader, host `StoreBank` (`O_DIRECT` +
-//! LFU DDR5 cache), `BAR4` Dual-Port `2.00 MiB` UltraRAM + `2 GiB` DDR4 hot-expert offloader, and
-//! userspace NVMe Peer-to-Peer (`0000:02:00.0 -> BAR4 UltraRAM`) `Qwen35Weights` provider.
+//! LFU DDR5 cache), `BAR4` Dual-Port `2.00 MiB` UltraRAM + 1-card / 2-card `100G` QSFP28 DDR4
+//! hot-expert pool (`~2 GiB` single-card, `~4 GiB` two-card), and userspace NVMe Peer-to-Peer
+//! (`0000:02:00.0 -> BAR4 UltraRAM`) `Qwen35Weights` provider.
 //!
 //! Architecture & exactness invariants:
 //! - Reuses [`fwe_runtime::model::Qwen35Runner`] for the 48-layer hybrid trunk (`36` Gated
@@ -13,9 +14,9 @@
 //! - Executes each block's sparse MoE (`top-10` of `512` normalized FP32 softmax via
 //!   [`fwe_core::qwen4::moe_route_top_k`]) + sigmoid-gated shared expert (`SwiGLU * sigmoid(gate)`)
 //!   inside [`Qwen35Weights::try_custom_ffn`], preserving **0-bit difference** (`f32::to_bits`)
-//!   across in-RAM GGUF, `StoreBank` (`O_DIRECT`), `UramBarEngine` (`2 GiB` DDR4 hot experts +
-//!   zero-syscall `BAR4` UltraRAM queue), and concurrent userspace NVMe `0000:02:00.0 -> BAR4`
-//!   Peer-to-Peer streaming.
+//!   across in-RAM GGUF, `StoreBank` (`O_DIRECT`), `UramBarEngine` (`2 GiB` local DDR4 + optional
+//!   `2 GiB` `100G` QSFP28 remote peer DDR4 + zero-syscall `BAR4` UltraRAM queue), and concurrent
+//!   userspace NVMe `0000:02:00.0 -> BAR4` Peer-to-Peer streaming.
 
 use core::fmt;
 use std::num::NonZeroUsize;
@@ -24,8 +25,9 @@ use std::time::Instant;
 
 use fwe_backend_cpu::{CpuBackend, MAX_MOE_BATCH_SLOTS, MoeExpertMatrix};
 use fwe_backend_fpga::{
-    Ddr4ResidentExpert, EngineWeightSlice, FPGA_ROWS_PER_GROUP, URAM_STREAM_WEIGHT_BYTES,
-    UramBarEngine, UramBarError, UramBarStats, burst_weight_byte_len, resolve_xdma_pci_bdf,
+    Ddr4ResidentExpert, EngineWeightSlice, FPGA_ROWS_PER_GROUP, FpgaCardId,
+    URAM_STREAM_WEIGHT_BYTES, UramBarEngine, UramBarError, UramBarStats, burst_weight_byte_len,
+    resolve_xdma_pci_bdf,
 };
 use fwe_core::attention::{KvCacheView, KvPrecision};
 use fwe_core::backend::BackendError;
@@ -604,25 +606,57 @@ impl BankBacking {
 #[derive(Debug)]
 struct FpgaUramOffload {
     engine: UramBarEngine,
-    /// `[layer][expert]` DDR4-resident 3-matrix handles (`1,274` hot experts in `2 GiB` DDR4).
+    /// `[layer][expert]` DDR4-resident 3-matrix handles (`~1,274` hot experts on 1 card; `~2,548`
+    /// hot experts interleaved 50/50 across `Local` + `RemotePeer` on a 2-card `100G` pool).
     ddr4_residents: Vec<Vec<Option<Ddr4ResidentExpert>>>,
+    local_ddr4_experts: usize,
+    remote_ddr4_experts: usize,
     total_ddr4_experts: usize,
     nvme_p2p: Option<Arc<NvmeP2pController>>,
     uram_gate: Option<EngineWeightSlice>,
     uram_up: Option<EngineWeightSlice>,
     uram_down: Option<EngineWeightSlice>,
     uram_payload_bytes: usize,
-    max_experts_per_tok: usize,
     faulted: bool,
-    gu_slices: Vec<EngineWeightSlice>,
-    dn_slices: Vec<EngineWeightSlice>,
-    gu_out: Vec<f32>,
-    hidden_f32: Vec<f32>,
-    hidden_q8k: Vec<Q8KBlock>,
-    down_out: Vec<f32>,
+    loc_gu_slices: Vec<EngineWeightSlice>,
+    rem_gu_slices: Vec<EngineWeightSlice>,
+    loc_dn_slices: Vec<EngineWeightSlice>,
+    rem_dn_slices: Vec<EngineWeightSlice>,
+    loc_gu_out: Vec<f32>,
+    rem_gu_out: Vec<f32>,
+    loc_hidden_f32: Vec<f32>,
+    rem_hidden_f32: Vec<f32>,
+    loc_hidden_q8k: Vec<Q8KBlock>,
+    rem_hidden_q8k: Vec<Q8KBlock>,
+    loc_down_out: Vec<f32>,
+    rem_down_out: Vec<f32>,
 }
 
+/// Snapshot of `BAR4` UltraRAM + 1-card / 2-card `100G` QSFP28 DDR4 pool capacity and telemetry.
 #[derive(Debug, Clone, Copy)]
+pub struct Qwen3NextFpgaSummary {
+    pub stats: UramBarStats,
+    pub card_count: usize,
+    pub local_ddr4_experts: usize,
+    pub remote_ddr4_experts: usize,
+    pub local_ddr4_bytes: u64,
+    pub remote_ddr4_bytes: u64,
+    pub faulted: bool,
+}
+
+impl Qwen3NextFpgaSummary {
+    #[must_use]
+    pub const fn total_ddr4_experts(&self) -> usize {
+        self.local_ddr4_experts + self.remote_ddr4_experts
+    }
+
+    #[must_use]
+    pub const fn total_ddr4_bytes(&self) -> u64 {
+        self.local_ddr4_bytes.saturating_add(self.remote_ddr4_bytes)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FpgaClaimedSlot {
     Ddr4 {
         slot: usize,
@@ -644,12 +678,97 @@ impl FpgaClaimedSlot {
         }
     }
 
+    const fn card(self) -> FpgaCardId {
+        match self {
+            Self::Ddr4 { resident, .. } => resident.card(),
+            Self::P2pUram { gate, .. } => gate.card(),
+        }
+    }
+
     const fn slices(self) -> (EngineWeightSlice, EngineWeightSlice, EngineWeightSlice) {
         match self {
             Self::Ddr4 { resident, .. } => (resident.gate, resident.up, resident.down),
             Self::P2pUram { gate, up, down, .. } => (gate, up, down),
         }
     }
+}
+
+/// Deterministic checkerboard parity used at load time so every MoE layer splits its resident hot
+/// experts 50/50 between `Local` DDR4 and `100G` `RemotePeer` DDR4 while filling both `2 GiB`
+/// memory banks evenly.
+#[inline]
+const fn prefer_remote_ddr4_card(layer: usize, expert: u32) -> bool {
+    ((layer + expert as usize) & 1) == 1
+}
+
+/// Selects up to one routed expert for `FpgaCardId::Local` (`Ddr4` hit, or `P2pUram` `StoreBank`
+/// miss when `uram_p2p_slices` is active) and up to one distinct routed expert for
+/// `FpgaCardId::RemotePeer` (`Ddr4` hit).
+fn select_dual_card_claimed_slots(
+    top_ids: &[usize],
+    layer_residents: &[Option<Ddr4ResidentExpert>],
+    uram_p2p_slices: Option<(EngineWeightSlice, EngineWeightSlice, EngineWeightSlice)>,
+    is_bank_miss: impl Fn(u32) -> bool,
+) -> (Option<FpgaClaimedSlot>, Option<FpgaClaimedSlot>) {
+    let mut local_claimed: Option<FpgaClaimedSlot> = None;
+    let mut remote_claimed: Option<FpgaClaimedSlot> = None;
+
+    for (slot, &exp) in top_ids.iter().enumerate() {
+        let Some(res) = layer_residents.get(exp).and_then(|r| *r) else {
+            continue;
+        };
+        match res.card() {
+            FpgaCardId::Local if local_claimed.is_none() => {
+                local_claimed = Some(FpgaClaimedSlot::Ddr4 {
+                    slot,
+                    resident: res,
+                });
+            }
+            FpgaCardId::RemotePeer if remote_claimed.is_none() => {
+                remote_claimed = Some(FpgaClaimedSlot::Ddr4 {
+                    slot,
+                    resident: res,
+                });
+            }
+            FpgaCardId::Local | FpgaCardId::RemotePeer => {}
+        }
+        if local_claimed.is_some() && remote_claimed.is_some() {
+            break;
+        }
+    }
+
+    // When userspace NVMe P2P (`0000:02:00.0 -> BAR4 UltraRAM`) is active and no local DDR4
+    // hot-expert hit filled Card #0's slot, divert one actual `StoreBank` MISS straight to `BAR4`
+    // Port A on `QID=2` (overlapping seamlessly with Card #1's `100G` remote DDR4 job if any).
+    if local_claimed.is_none()
+        && let Some((g, u, d)) = uram_p2p_slices
+    {
+        for (slot, &exp) in top_ids.iter().enumerate() {
+            if remote_claimed.is_some_and(|rc| rc.slot() == slot) {
+                continue;
+            }
+            let exp_u32 = exp as u32;
+            if is_bank_miss(exp_u32) {
+                local_claimed = Some(FpgaClaimedSlot::P2pUram {
+                    slot,
+                    expert: exp_u32,
+                    gate: g,
+                    up: u,
+                    down: d,
+                });
+                break;
+            }
+        }
+    }
+
+    debug_assert!(local_claimed.is_none_or(|c| c.card() == FpgaCardId::Local));
+    debug_assert!(remote_claimed.is_none_or(|c| c.card() == FpgaCardId::RemotePeer));
+    debug_assert!(
+        local_claimed
+            .zip(remote_claimed)
+            .is_none_or(|(l, r)| l.slot() != r.slot())
+    );
+    (local_claimed, remote_claimed)
 }
 
 #[derive(Debug)]
@@ -1261,7 +1380,10 @@ impl Qwen3NextGgufModel {
                 None => resolve_xdma_pci_bdf(dev_prefix).map_err(Qwen3NextError::Fpga)?,
             };
             let mut engine = UramBarEngine::open(dev_prefix, &bdf).map_err(Qwen3NextError::Fpga)?;
+            let has_remote_peer = engine.has_remote_peer();
             let mut ddr4_residents = vec![vec![None; n_expert as usize]; num_layers];
+            let mut local_ddr4_experts = 0usize;
+            let mut remote_ddr4_experts = 0usize;
             let mut total_ddr4_experts = 0usize;
             let rec_bytes = usize::try_from(first_layer.record_size())
                 .map_err(|_| Qwen3NextError::DimensionOverflow)?;
@@ -1274,17 +1396,77 @@ impl Qwen3NextGgufModel {
             let mut up_blks = Vec::new();
             let mut down_blks = Vec::new();
 
-            // Populate the card's `2 GiB` DDR4 round-robin across all MoE layers (`~1,274` full
-            // experts = `26-27` hot experts per layer) so every layer receives equal cache coverage.
+            // Populate all pooled FPGA DDR4 banks round-robin across MoE layers (`~1,274` experts
+            // in `2 GiB` on 1 card; `~2,548` experts in `~4 GiB` interleaved 50/50 across `Local`
+            // and `100G` `RemotePeer` when Card #2 is linked) so every layer receives balanced
+            // dual-card cache coverage.
+            let mut local_full = false;
+            let mut remote_full = !has_remote_peer;
             'fill_ddr4: for exp in 0..n_expert {
                 for (il, layer_res) in ddr4_residents.iter_mut().enumerate() {
+                    if local_full && remote_full {
+                        break 'fill_ddr4;
+                    }
                     let il_u32 = il as u32;
+                    let want_remote = has_remote_peer && prefer_remote_ddr4_card(il, exp);
                     let uploaded = if let Some(p2p) = backing.nvme_p2p() {
                         p2p.read_fbxs_record_to_host(il_u32, exp, &mut rec_buf)
                             .map_err(Qwen3NextError::NvmeP2p)?;
-                        engine
-                            .try_upload_prepacked_ddr4_expert(&rec_buf, h, moe_ff)
-                            .map_err(Qwen3NextError::Fpga)?
+                        if want_remote && !remote_full {
+                            match engine
+                                .try_upload_remote_prepacked_ddr4_expert(&rec_buf, h, moe_ff)
+                                .map_err(Qwen3NextError::Fpga)?
+                            {
+                                Some(r) => Some(r),
+                                None => {
+                                    remote_full = true;
+                                    if !local_full {
+                                        let fallback = engine
+                                            .try_upload_prepacked_ddr4_expert(&rec_buf, h, moe_ff)
+                                            .map_err(Qwen3NextError::Fpga)?;
+                                        if fallback.is_none() {
+                                            local_full = true;
+                                        }
+                                        fallback
+                                    } else {
+                                        None
+                                    }
+                                }
+                            }
+                        } else if !local_full {
+                            match engine
+                                .try_upload_prepacked_ddr4_expert(&rec_buf, h, moe_ff)
+                                .map_err(Qwen3NextError::Fpga)?
+                            {
+                                Some(r) => Some(r),
+                                None => {
+                                    local_full = true;
+                                    if !remote_full {
+                                        let fallback = engine
+                                            .try_upload_remote_prepacked_ddr4_expert(
+                                                &rec_buf, h, moe_ff,
+                                            )
+                                            .map_err(Qwen3NextError::Fpga)?;
+                                        if fallback.is_none() {
+                                            remote_full = true;
+                                        }
+                                        fallback
+                                    } else {
+                                        None
+                                    }
+                                }
+                            }
+                        } else if !remote_full {
+                            let fallback = engine
+                                .try_upload_remote_prepacked_ddr4_expert(&rec_buf, h, moe_ff)
+                                .map_err(Qwen3NextError::Fpga)?;
+                            if fallback.is_none() {
+                                remote_full = true;
+                            }
+                            fallback
+                        } else {
+                            None
+                        }
                     } else {
                         backing
                             .as_record_source()
@@ -1296,13 +1478,75 @@ impl Qwen3NextGgufModel {
                             &rec_buf[gate_bytes + up_bytes..gate_bytes + up_bytes + down_bytes],
                             &mut down_blks,
                         );
-                        engine
-                            .try_upload_ddr4_expert(&gate_blks, &up_blks, &down_blks, h, moe_ff)
-                            .map_err(Qwen3NextError::Fpga)?
+                        if want_remote && !remote_full {
+                            match engine
+                                .try_upload_remote_ddr4_expert(
+                                    &gate_blks, &up_blks, &down_blks, h, moe_ff,
+                                )
+                                .map_err(Qwen3NextError::Fpga)?
+                            {
+                                Some(r) => Some(r),
+                                None => {
+                                    remote_full = true;
+                                    if !local_full {
+                                        let fallback = engine
+                                            .try_upload_ddr4_expert(
+                                                &gate_blks, &up_blks, &down_blks, h, moe_ff,
+                                            )
+                                            .map_err(Qwen3NextError::Fpga)?;
+                                        if fallback.is_none() {
+                                            local_full = true;
+                                        }
+                                        fallback
+                                    } else {
+                                        None
+                                    }
+                                }
+                            }
+                        } else if !local_full {
+                            match engine
+                                .try_upload_ddr4_expert(&gate_blks, &up_blks, &down_blks, h, moe_ff)
+                                .map_err(Qwen3NextError::Fpga)?
+                            {
+                                Some(r) => Some(r),
+                                None => {
+                                    local_full = true;
+                                    if !remote_full {
+                                        let fallback = engine
+                                            .try_upload_remote_ddr4_expert(
+                                                &gate_blks, &up_blks, &down_blks, h, moe_ff,
+                                            )
+                                            .map_err(Qwen3NextError::Fpga)?;
+                                        if fallback.is_none() {
+                                            remote_full = true;
+                                        }
+                                        fallback
+                                    } else {
+                                        None
+                                    }
+                                }
+                            }
+                        } else if !remote_full {
+                            let fallback = engine
+                                .try_upload_remote_ddr4_expert(
+                                    &gate_blks, &up_blks, &down_blks, h, moe_ff,
+                                )
+                                .map_err(Qwen3NextError::Fpga)?;
+                            if fallback.is_none() {
+                                remote_full = true;
+                            }
+                            fallback
+                        } else {
+                            None
+                        }
                     };
                     let Some(res) = uploaded else {
                         break 'fill_ddr4;
                     };
+                    match res.card() {
+                        FpgaCardId::Local => local_ddr4_experts += 1,
+                        FpgaCardId::RemotePeer => remote_ddr4_experts += 1,
+                    }
                     layer_res[exp as usize] = Some(res);
                     total_ddr4_experts += 1;
                 }
@@ -1339,37 +1583,52 @@ impl Qwen3NextGgufModel {
                     (None, None, None)
                 };
 
-            // Single-card (`10 GB/s` DDR4/UltraRAM) vs multi-core AVX2 CPU (`~65 GB/s` DDR5)
-            // matches a `1`-of-`10` expert share per decode layer, completing in `~160 us`
-            // overlapped under the CPU's remaining routed experts.
-            const FPGA_EXPERTS_PER_DECODE_STEP: usize = 1;
-            if engine.queue_depth() < 2 * FPGA_EXPERTS_PER_DECODE_STEP {
+            // Each KU5P card (`~10 GB/s` DDR4/UltraRAM) runs up to `1` routed expert (`2` slices
+            // in `gate+up`, `1` slice in `down`) per decode layer (`~160 us`), so a 2-card `100G`
+            // pool runs up to `2` routed experts concurrently while the host CPU computes the
+            // remaining `8` experts.
+            const PER_CARD_EXPERTS_PER_STEP: usize = 1;
+            if engine.queue_depth() < 2 * PER_CARD_EXPERTS_PER_STEP {
                 return Err(Qwen3NextError::Bank(format!(
                     "FPGA descriptor queue depth {} is too small (need >= {})",
                     engine.queue_depth(),
-                    2 * FPGA_EXPERTS_PER_DECODE_STEP
+                    2 * PER_CARD_EXPERTS_PER_STEP
                 )));
             }
-            let max_experts_per_tok = FPGA_EXPERTS_PER_DECODE_STEP.min(top_k as usize);
+            if let Some(rem_qd) = engine.remote_queue_depth()
+                && rem_qd < 2 * PER_CARD_EXPERTS_PER_STEP
+            {
+                return Err(Qwen3NextError::Bank(format!(
+                    "remote 100G FPGA descriptor queue depth {rem_qd} is too small (need >= {})",
+                    2 * PER_CARD_EXPERTS_PER_STEP
+                )));
+            }
             let zero_q8 = Q8KBlock::from_parts(0.0, [0; QK_K])
                 .map_err(|_| Qwen3NextError::DimensionOverflow)?;
             Some(FpgaUramOffload {
                 engine,
                 ddr4_residents,
+                local_ddr4_experts,
+                remote_ddr4_experts,
                 total_ddr4_experts,
                 nvme_p2p: backing.nvme_p2p().cloned(),
                 uram_gate,
                 uram_up,
                 uram_down,
                 uram_payload_bytes,
-                max_experts_per_tok,
                 faulted: false,
-                gu_slices: Vec::with_capacity(2 * max_experts_per_tok),
-                dn_slices: Vec::with_capacity(max_experts_per_tok),
-                gu_out: vec![0.0; 2 * max_experts_per_tok * moe_ff],
-                hidden_f32: vec![0.0; max_experts_per_tok * moe_ff],
-                hidden_q8k: vec![zero_q8; max_experts_per_tok * nb_dn],
-                down_out: vec![0.0; max_experts_per_tok * h],
+                loc_gu_slices: Vec::with_capacity(2 * PER_CARD_EXPERTS_PER_STEP),
+                rem_gu_slices: Vec::with_capacity(2 * PER_CARD_EXPERTS_PER_STEP),
+                loc_dn_slices: Vec::with_capacity(PER_CARD_EXPERTS_PER_STEP),
+                rem_dn_slices: Vec::with_capacity(PER_CARD_EXPERTS_PER_STEP),
+                loc_gu_out: vec![0.0; 2 * PER_CARD_EXPERTS_PER_STEP * moe_ff],
+                rem_gu_out: vec![0.0; 2 * PER_CARD_EXPERTS_PER_STEP * moe_ff],
+                loc_hidden_f32: vec![0.0; PER_CARD_EXPERTS_PER_STEP * moe_ff],
+                rem_hidden_f32: vec![0.0; PER_CARD_EXPERTS_PER_STEP * moe_ff],
+                loc_hidden_q8k: vec![zero_q8; PER_CARD_EXPERTS_PER_STEP * nb_dn],
+                rem_hidden_q8k: vec![zero_q8; PER_CARD_EXPERTS_PER_STEP * nb_dn],
+                loc_down_out: vec![0.0; PER_CARD_EXPERTS_PER_STEP * h],
+                rem_down_out: vec![0.0; PER_CARD_EXPERTS_PER_STEP * h],
             })
         } else {
             None
@@ -1466,17 +1725,20 @@ impl Qwen3NextGgufModel {
     }
 
     #[must_use]
-    pub fn fpga_stats(&self) -> Option<(UramBarStats, usize, u64, bool)> {
+    pub fn fpga_stats(&self) -> Option<Qwen3NextFpgaSummary> {
         let RoutedExperts::Banked(b) = &self.routed else {
             return None;
         };
         let fpga = b.fpga.as_ref()?;
-        Some((
-            fpga.engine.stats(),
-            fpga.total_ddr4_experts,
-            fpga.engine.ddr4_used_bytes(),
-            fpga.faulted,
-        ))
+        Some(Qwen3NextFpgaSummary {
+            stats: fpga.engine.stats(),
+            card_count: fpga.engine.card_count(),
+            local_ddr4_experts: fpga.local_ddr4_experts,
+            remote_ddr4_experts: fpga.remote_ddr4_experts,
+            local_ddr4_bytes: fpga.engine.ddr4_used_bytes(),
+            remote_ddr4_bytes: fpga.engine.remote_ddr4_used_bytes(),
+            faulted: fpga.faulted,
+        })
     }
 
     #[must_use]
@@ -1642,26 +1904,53 @@ fn build_csr_groups(
     }
 }
 
+fn swiglu_and_quantize_expert(
+    gu_out: &[f32],
+    moe_ff: usize,
+    nb_ff: usize,
+    hidden_f32: &mut [f32],
+    hidden_q8k: &mut [Q8KBlock],
+) -> Result<(), String> {
+    let gate_out = &gu_out[..moe_ff];
+    let up_out = &gu_out[moe_ff..2 * moe_ff];
+    for r in 0..moe_ff {
+        let v = silu(gate_out[r]) * up_out[r];
+        if !v.is_finite() {
+            return Err("non-finite SwiGLU intermediate on FPGA".to_owned());
+        }
+        hidden_f32[r] = v;
+    }
+    for sb in 0..nb_ff {
+        hidden_q8k[sb] = Q8KBlock::quantize(&hidden_f32[sb * QK_K..(sb + 1) * QK_K])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_fpga_claimed_slots(
     fpga: &mut FpgaUramOffload,
     il_u32: u32,
-    claimed: &[FpgaClaimedSlot],
+    local_claimed: Option<FpgaClaimedSlot>,
+    remote_claimed: Option<FpgaClaimedSlot>,
     q8k_in: &[Q8KBlock],
     nb_h: usize,
     nb_ff: usize,
     moe_ff: usize,
     h: usize,
 ) -> Result<(), String> {
-    let m = claimed.len();
-    if m == 0 {
+    if local_claimed.is_none() && remote_claimed.is_none() {
         return Ok(());
     }
-    let mut ddr4_hits = 0u64;
+    let mut local_ddr4_hits = 0u64;
+    let mut remote_ddr4_hits = 0u64;
     let mut p2p_streamed = 0u64;
-    for item in claimed {
-        match *item {
-            FpgaClaimedSlot::Ddr4 { .. } => ddr4_hits += 1,
+
+    fpga.loc_gu_slices.clear();
+    fpga.loc_dn_slices.clear();
+    if let Some(loc) = local_claimed {
+        match loc {
+            FpgaClaimedSlot::Ddr4 { .. } => local_ddr4_hits = 1,
             FpgaClaimedSlot::P2pUram { expert, .. } => {
                 let p2p = fpga
                     .nvme_p2p
@@ -1680,62 +1969,125 @@ fn execute_fpga_claimed_slots(
                         .fence_bar4_p2p_landing(fpga.uram_payload_bytes - 4)
                         .map_err(|e| e.to_string())?;
                 }
-                p2p_streamed += 1;
+                p2p_streamed = 1;
             }
         }
+        let (g, u, d) = loc.slices();
+        fpga.loc_gu_slices.push(g);
+        fpga.loc_gu_slices.push(u);
+        fpga.loc_dn_slices.push(d);
     }
 
-    fpga.gu_slices.clear();
-    fpga.dn_slices.clear();
-    for item in claimed {
-        let (g, u, d) = item.slices();
-        fpga.gu_slices.push(g);
-        fpga.gu_slices.push(u);
-        fpga.dn_slices.push(d);
+    fpga.rem_gu_slices.clear();
+    fpga.rem_dn_slices.clear();
+    if let Some(rem) = remote_claimed {
+        match rem {
+            FpgaClaimedSlot::Ddr4 { .. } => remote_ddr4_hits = 1,
+            FpgaClaimedSlot::P2pUram { .. } => {
+                return Err("remote peer does not accept direct NVMe P2P URAM claims".to_owned());
+            }
+        }
+        let (g, u, d) = rem.slices();
+        fpga.rem_gu_slices.push(g);
+        fpga.rem_gu_slices.push(u);
+        fpga.rem_dn_slices.push(d);
     }
 
-    let gu_floats = 2 * m * moe_ff;
+    let loc_act_gu: &[Q8KBlock] = if local_claimed.is_some() {
+        &q8k_in[..nb_h]
+    } else {
+        &[]
+    };
+    let rem_act_gu: &[Q8KBlock] = if remote_claimed.is_some() {
+        &q8k_in[..nb_h]
+    } else {
+        &[]
+    };
+    let loc_gu_dst: &mut [f32] = if local_claimed.is_some() {
+        &mut fpga.loc_gu_out[..2 * moe_ff]
+    } else {
+        &mut []
+    };
+    let rem_gu_dst: &mut [f32] = if remote_claimed.is_some() {
+        &mut fpga.rem_gu_out[..2 * moe_ff]
+    } else {
+        &mut []
+    };
     fpga.engine
-        .execute_k1_slices(
-            &fpga.gu_slices,
-            &q8k_in[..nb_h],
+        .execute_dual_k1_slices(
+            &fpga.loc_gu_slices,
+            loc_act_gu,
+            &fpga.rem_gu_slices,
+            rem_act_gu,
             nb_h,
             false,
-            &mut fpga.gu_out[..gu_floats],
+            loc_gu_dst,
+            rem_gu_dst,
         )
         .map_err(|e| e.to_string())?;
 
-    for idx in 0..m {
-        let gate_out = &fpga.gu_out[(2 * idx) * moe_ff..(2 * idx + 1) * moe_ff];
-        let up_out = &fpga.gu_out[(2 * idx + 1) * moe_ff..(2 * idx + 2) * moe_ff];
-        let hid_dst = &mut fpga.hidden_f32[idx * moe_ff..(idx + 1) * moe_ff];
-        for r in 0..moe_ff {
-            let v = silu(gate_out[r]) * up_out[r];
-            if !v.is_finite() {
-                return Err("non-finite SwiGLU intermediate on FPGA".to_owned());
-            }
-            hid_dst[r] = v;
-        }
-        for sb in 0..nb_ff {
-            fpga.hidden_q8k[idx * nb_ff + sb] =
-                Q8KBlock::quantize(&hid_dst[sb * QK_K..(sb + 1) * QK_K])
-                    .map_err(|e| e.to_string())?;
-        }
+    if local_claimed.is_some() {
+        swiglu_and_quantize_expert(
+            &fpga.loc_gu_out[..2 * moe_ff],
+            moe_ff,
+            nb_ff,
+            &mut fpga.loc_hidden_f32[..moe_ff],
+            &mut fpga.loc_hidden_q8k[..nb_ff],
+        )?;
+    }
+    if remote_claimed.is_some() {
+        swiglu_and_quantize_expert(
+            &fpga.rem_gu_out[..2 * moe_ff],
+            moe_ff,
+            nb_ff,
+            &mut fpga.rem_hidden_f32[..moe_ff],
+            &mut fpga.rem_hidden_q8k[..nb_ff],
+        )?;
     }
 
-    let dn_floats = m * h;
+    let loc_act_dn: &[Q8KBlock] = if local_claimed.is_some() {
+        &fpga.loc_hidden_q8k[..nb_ff]
+    } else {
+        &[]
+    };
+    let rem_act_dn: &[Q8KBlock] = if remote_claimed.is_some() {
+        &fpga.rem_hidden_q8k[..nb_ff]
+    } else {
+        &[]
+    };
+    let loc_dn_dst: &mut [f32] = if local_claimed.is_some() {
+        &mut fpga.loc_down_out[..h]
+    } else {
+        &mut []
+    };
+    let rem_dn_dst: &mut [f32] = if remote_claimed.is_some() {
+        &mut fpga.rem_down_out[..h]
+    } else {
+        &mut []
+    };
     fpga.engine
-        .execute_k1_slices(
-            &fpga.dn_slices,
-            &fpga.hidden_q8k[..m * nb_ff],
+        .execute_dual_k1_slices(
+            &fpga.loc_dn_slices,
+            loc_act_dn,
+            &fpga.rem_dn_slices,
+            rem_act_dn,
             nb_ff,
             true,
-            &mut fpga.down_out[..dn_floats],
+            loc_dn_dst,
+            rem_dn_dst,
         )
         .map_err(|e| e.to_string())?;
 
-    fpga.engine.increment_ddr4_expert_hits(ddr4_hits);
-    fpga.engine.increment_uram_p2p_experts(p2p_streamed);
+    if local_ddr4_hits > 0 {
+        fpga.engine.increment_ddr4_expert_hits(local_ddr4_hits);
+    }
+    if remote_ddr4_hits > 0 {
+        fpga.engine
+            .increment_remote_ddr4_expert_hits(remote_ddr4_hits);
+    }
+    if p2p_streamed > 0 {
+        fpga.engine.increment_uram_p2p_experts(p2p_streamed);
+    }
     Ok(())
 }
 
@@ -2010,10 +2362,10 @@ fn stage_and_run_cpu_bank_subrun(
     Ok(())
 }
 
-/// Evaluates `K = 1` decode MoE layer concurrently across `UramBarEngine` (`2 GiB` DDR4 resident
-/// hot experts + optional `0000:02:00.0 -> BAR4` UltraRAM P2P miss streaming) and `CpuBackend`
-/// (`StoreBank`), reducing all `top_k` expert outputs in exact router slot order `0..top_k` for
-/// **0-bit difference** against CPU-only execution.
+/// Evaluates `K = 1` decode MoE layer concurrently across `UramBarEngine` (up to `1` local DDR4 /
+/// NVMe-P2P `BAR4` UltraRAM expert on Card #0 + up to `1` `100G` QSFP28 remote DDR4 expert on
+/// Card #1) and `CpuBackend` (`StoreBank`), reducing all `top_k` expert outputs in exact router
+/// slot order `0..top_k` for **0-bit difference** against CPU-only execution.
 #[allow(clippy::too_many_arguments)]
 fn execute_k1_hybrid_fpga_cpu(
     backend: &mut CpuBackend,
@@ -2030,68 +2382,49 @@ fn execute_k1_hybrid_fpga_cpu(
     let nb_h = h / QK_K;
     let nb_ff = moe_ff / QK_K;
 
-    let mut claimed: Vec<FpgaClaimedSlot> = Vec::new();
-    if let Some(fpga) = b.fpga.as_ref()
-        && !fpga.faulted
-    {
-        // 1. Claim any selected expert resident in Card #1's `2 GiB` DDR4 hot-expert cache.
-        for (slot, &exp) in scratch.top_ids[..top_k].iter().enumerate() {
-            if claimed.len() >= fpga.max_experts_per_tok {
-                break;
-            }
-            if let Some(res) = fpga.ddr4_residents[il][exp] {
-                claimed.push(FpgaClaimedSlot::Ddr4 {
-                    slot,
-                    resident: res,
-                });
-            }
-        }
-        // 2. When userspace NVMe P2P (`0000:02:00.0 -> BAR4 UltraRAM`) is active and no DDR4
-        //    hot-expert hit filled the FPGA slot, divert an actual `StoreBank` MISS straight to
-        //    `BAR4` Port A on `QID=2` (never streaming over PCIe when all `top_k` experts are
-        //    already resident in host DDR5!).
-        if claimed.len() < fpga.max_experts_per_tok
-            && fpga.nvme_p2p.is_some()
-            && let (Some(g), Some(u), Some(d)) = (fpga.uram_gate, fpga.uram_up, fpga.uram_down)
-        {
-            let is_claimed =
-                |s: usize, list: &[FpgaClaimedSlot]| list.iter().any(|c| c.slot() == s);
-            let miss_candidate = (0..top_k).find(|&s| {
-                !is_claimed(s, &claimed)
-                    && b.bank
+    let (local_claimed, remote_claimed) = match b.fpga.as_ref() {
+        Some(fpga) if !fpga.faulted => {
+            let p2p_slices = fpga
+                .nvme_p2p
+                .as_ref()
+                .and_then(|_| fpga.uram_gate.zip(fpga.uram_up).zip(fpga.uram_down))
+                .map(|((g, u), d)| (g, u, d));
+            select_dual_card_claimed_slots(
+                &scratch.top_ids[..top_k],
+                &fpga.ddr4_residents[il],
+                p2p_slices,
+                |exp_u32| {
+                    b.bank
                         .expert_bank()
-                        .resident_slot(il_u32, scratch.top_ids[s] as u32)
+                        .resident_slot(il_u32, exp_u32)
                         .ok()
                         .flatten()
                         .is_none()
-            });
-            if let Some(slot) = miss_candidate {
-                claimed.push(FpgaClaimedSlot::P2pUram {
-                    slot,
-                    expert: scratch.top_ids[slot] as u32,
-                    gate: g,
-                    up: u,
-                    down: d,
-                });
-            }
+                },
+            )
         }
-    }
+        _ => (None, None),
+    };
 
-    if claimed.is_empty() {
+    if local_claimed.is_none() && remote_claimed.is_none() {
         stage_and_run_cpu_bank_subrun(
             backend, b, scratch, il_u32, normed_in, 0, 1, top_k, h, moe_ff, ffn_out,
         )?;
         return Ok(0);
     }
 
-    // Disjoint split of `b`: `b.fpga` runs in a scoped background thread while `b.bank` +
-    // `b.backing` + `backend` run the remaining `top_k - claimed.len()` slots on the host P-cores!
+    // Disjoint split of `b`: `b.fpga` runs in a scoped background thread (driving both Card #0
+    // and Card #1 concurrently over `100G` QSFP28 when linked) while `b.bank` + `b.backing` +
+    // `backend` run the remaining `top_k - claimed` slots on the host P-cores!
     let BankedExperts {
         backing,
         bank,
         lookup,
         runs,
         records_read,
+        lookups,
+        hits,
+        bytes_read,
         gate_bytes,
         up_bytes,
         down_bytes,
@@ -2105,21 +2438,23 @@ fn execute_k1_hybrid_fpga_cpu(
         return Err(ModelError::InternalInvariant);
     };
 
-    let cpu_slots: Vec<usize> = (0..top_k)
-        .filter(|&s| !claimed.iter().any(|c| c.slot() == s))
-        .collect();
+    let is_fpga_slot = |s: usize| {
+        local_claimed.is_some_and(|c| c.slot() == s)
+            || remote_claimed.is_some_and(|c| c.slot() == s)
+    };
+    let cpu_slots: Vec<usize> = (0..top_k).filter(|&s| !is_fpga_slot(s)).collect();
     let q8k_in_copy = scratch.q8k_moe_in[..nb_h].to_vec();
 
     let mut fpga_wait_ns = 0u64;
     let fpga_outcome: (Result<(), ModelError>, Result<(), String>) = std::thread::scope(|scope| {
         let fpga_ref = &mut *fpga;
-        let claimed_ref = &claimed;
         let q8k_ref = &q8k_in_copy;
         let fpga_handle = scope.spawn(move || {
             execute_fpga_claimed_slots(
                 fpga_ref,
                 il_u32,
-                claimed_ref,
+                local_claimed,
+                remote_claimed,
                 q8k_ref,
                 nb_h,
                 nb_ff,
@@ -2159,6 +2494,17 @@ fn execute_k1_hybrid_fpga_cpu(
                 .map_err(|_| ModelError::WeightProvider("StoreBank fill failed"))?;
             *runs += 1;
             *records_read += filled.read as u64;
+            *lookups += u64::try_from(lookup.selected()).unwrap_or(u64::MAX);
+            *hits += u64::try_from(lookup.resident().len()).unwrap_or(u64::MAX);
+            let record_bytes = bank
+                .layout()
+                .layer(il_u32)
+                .map_or(0, StoreLayer::record_size);
+            *bytes_read = bytes_read.saturating_add(
+                u64::try_from(filled.read)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(record_bytes),
+            );
 
             let u_len = scratch.unique_experts.len();
             let mut record_slices: Vec<&[u8]> = Vec::with_capacity(u_len);
@@ -2307,10 +2653,13 @@ fn execute_k1_hybrid_fpga_cpu(
     }
     fpga_outcome.0?;
 
-    for (idx, item) in claimed.iter().enumerate() {
-        let slot = item.slot();
-        scratch.slot_down_out[slot * h..(slot + 1) * h]
-            .copy_from_slice(&fpga.down_out[idx * h..(idx + 1) * h]);
+    if let Some(loc) = local_claimed {
+        let slot = loc.slot();
+        scratch.slot_down_out[slot * h..(slot + 1) * h].copy_from_slice(&fpga.loc_down_out[..h]);
+    }
+    if let Some(rem) = remote_claimed {
+        let slot = rem.slot();
+        scratch.slot_down_out[slot * h..(slot + 1) * h].copy_from_slice(&fpga.rem_down_out[..h]);
     }
     for (row, dst) in ffn_out.iter_mut().enumerate().take(h) {
         let mut acc = 0.0_f32;
@@ -2919,9 +3268,12 @@ impl LoadedModel<dyn Qwen35Weights> for Qwen3NextGgufModel {
                 || "none".to_owned(),
                 |f| {
                     format!(
-                        "{}:{}:{}",
+                        "cards={}:{}+{}:{}+{}:{}",
+                        f.engine.card_count(),
                         f.engine.ddr4_used_bytes(),
-                        f.total_ddr4_experts,
+                        f.engine.remote_ddr4_used_bytes(),
+                        f.local_ddr4_experts,
+                        f.remote_ddr4_experts,
                         f.nvme_p2p.is_some(),
                     )
                 },
@@ -2947,14 +3299,29 @@ impl LoadedModel<dyn Qwen35Weights> for Qwen3NextGgufModel {
                     b.backing.mode_label()
                 );
                 if let Some(fpga) = &b.fpga {
-                    s.push_str(&format!(
-                        ", fpga_uram=2.0 MiB ({}, wc={}) + fpga_ddr4={:.1} MiB ({} hot experts, p2p={})",
-                        fpga.engine.pci_bdf(),
-                        fpga.engine.bar4_write_combining(),
-                        fpga.engine.ddr4_used_bytes() as f64 / (1024.0 * 1024.0),
-                        fpga.total_ddr4_experts,
-                        fpga.nvme_p2p.is_some()
-                    ));
+                    if fpga.engine.has_remote_peer() {
+                        s.push_str(&format!(
+                            ", fpga_pool=2xKU5P-100G ({}, wc={}) + fpga_ddr4={:.1} MiB ({:.1}+{:.1} MiB, {}={} local+{} remote hot experts, p2p={})",
+                            fpga.engine.pci_bdf(),
+                            fpga.engine.bar4_write_combining(),
+                            fpga.engine.total_pool_ddr4_used_bytes() as f64 / (1024.0 * 1024.0),
+                            fpga.engine.ddr4_used_bytes() as f64 / (1024.0 * 1024.0),
+                            fpga.engine.remote_ddr4_used_bytes() as f64 / (1024.0 * 1024.0),
+                            fpga.total_ddr4_experts,
+                            fpga.local_ddr4_experts,
+                            fpga.remote_ddr4_experts,
+                            fpga.nvme_p2p.is_some()
+                        ));
+                    } else {
+                        s.push_str(&format!(
+                            ", fpga_uram=2.0 MiB ({}, wc={}) + fpga_ddr4={:.1} MiB ({} hot experts, p2p={})",
+                            fpga.engine.pci_bdf(),
+                            fpga.engine.bar4_write_combining(),
+                            fpga.engine.ddr4_used_bytes() as f64 / (1024.0 * 1024.0),
+                            fpga.total_ddr4_experts,
+                            fpga.nvme_p2p.is_some()
+                        ));
+                    }
                 }
                 s
             }
@@ -2971,19 +3338,45 @@ impl LoadedModel<dyn Qwen35Weights> for Qwen3NextGgufModel {
 
     fn format_accel_summary(&self) -> Option<String> {
         let mut parts = Vec::new();
-        if let Some((st, ddr4_exps, ddr4_bytes, faulted)) = self.fpga_stats() {
-            let eng_secs = (st.engine_cycles as f64) / fwe_backend_fpga::ENGINE_CLOCK_HZ;
-            parts.push(format!(
-                "FPGA BAR4 UltraRAM: {} batches, {} jobs, {} DDR4 hot-expert hits ({:.1} MiB / {} resident), {} P2P UltraRAM experts, {:.2} ms engine ({:.2} ms host), faulted={faulted}",
-                st.batches,
-                st.jobs,
-                st.ddr4_expert_hits,
-                ddr4_bytes as f64 / (1024.0 * 1024.0),
-                ddr4_exps,
-                st.uram_p2p_experts,
-                eng_secs * 1000.0,
-                st.host_ns as f64 / 1e6,
-            ));
+        if let Some(fpga) = self.fpga_stats() {
+            let st = fpga.stats;
+            let loc_ms = (st.engine_cycles as f64 / fwe_backend_fpga::ENGINE_CLOCK_HZ) * 1000.0;
+            if fpga.card_count >= 2 {
+                let rem_ms =
+                    (st.remote_engine_cycles as f64 / fwe_backend_fpga::ENGINE_CLOCK_HZ) * 1000.0;
+                let tot_hits = st
+                    .ddr4_expert_hits
+                    .saturating_add(st.remote_ddr4_expert_hits);
+                parts.push(format!(
+                    "FPGA 100G 2-Card Pool: local={} batches/{} jobs/{} hits ({loc_ms:.2} ms eng), remote={} batches/{} jobs/{} hits ({rem_ms:.2} ms eng, {} retries), total_ddr4_hits={tot_hits} ({:.1} MiB / {}={} local+{} remote resident), {} P2P UltraRAM experts ({:.2} ms host), faulted={}",
+                    st.batches,
+                    st.jobs,
+                    st.ddr4_expert_hits,
+                    st.remote_batches,
+                    st.remote_jobs,
+                    st.remote_ddr4_expert_hits,
+                    st.remote_retries,
+                    fpga.total_ddr4_bytes() as f64 / (1024.0 * 1024.0),
+                    fpga.total_ddr4_experts(),
+                    fpga.local_ddr4_experts,
+                    fpga.remote_ddr4_experts,
+                    st.uram_p2p_experts,
+                    st.host_ns as f64 / 1e6,
+                    fpga.faulted,
+                ));
+            } else {
+                parts.push(format!(
+                    "FPGA BAR4 UltraRAM: {} batches, {} jobs, {} DDR4 hot-expert hits ({:.1} MiB / {} resident), {} P2P UltraRAM experts, {loc_ms:.2} ms engine ({:.2} ms host), faulted={}",
+                    st.batches,
+                    st.jobs,
+                    st.ddr4_expert_hits,
+                    fpga.local_ddr4_bytes as f64 / (1024.0 * 1024.0),
+                    fpga.local_ddr4_experts,
+                    st.uram_p2p_experts,
+                    st.host_ns as f64 / 1e6,
+                    fpga.faulted,
+                ));
+            }
         }
         if let Some((bdf, model, p2p)) = self.nvme_p2p_info() {
             let p2p_gbps = if p2p.p2p_ns > 0 {
@@ -3514,6 +3907,106 @@ pub(crate) mod tests {
         let sharded = ShardedGgufFile::open(&gguf_path)?;
         let res = Qwen3NextGgufModel::load(sharded, 1, None, None);
         assert!(matches!(res, Err(Qwen3NextError::DimensionOverflow)));
+        Ok(())
+    }
+
+    #[test]
+    fn dual_card_qsfp_pool_interleaves_experts_and_claims_disjoint_card_slots()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Verify checkerboard 50/50 load-time placement across all 48 layers.
+        let mut loc_count = 0usize;
+        let mut rem_count = 0usize;
+        for exp in 0u32..54 {
+            for il in 0usize..48 {
+                if prefer_remote_ddr4_card(il, exp) {
+                    rem_count += 1;
+                } else {
+                    loc_count += 1;
+                }
+            }
+        }
+        assert_eq!(loc_count, rem_count);
+
+        // 2. Construct synthetic `Local` and `RemotePeer` resident handles and verify disjoint
+        //    slot claiming across both DDR4 hits and NVMe P2P UltraRAM misses.
+        let loc_exp = Ddr4ResidentExpert {
+            gate: EngineWeightSlice::in_uram(0x00_0000, 512, 8)?,
+            up: EngineWeightSlice::in_uram(0x08_8000, 512, 8)?,
+            down: EngineWeightSlice::in_uram(0x11_0000, 2048, 2)?,
+        };
+        let rem_exp = Ddr4ResidentExpert {
+            gate: EngineWeightSlice::in_remote_uram(0x00_0000, 512, 8)?,
+            up: EngineWeightSlice::in_remote_uram(0x08_8000, 512, 8)?,
+            down: EngineWeightSlice::in_remote_uram(0x11_0000, 2048, 2)?,
+        };
+        let p2p_slices = (loc_exp.gate, loc_exp.up, loc_exp.down);
+
+        let mut layer_res = vec![None; 16];
+        layer_res[2] = Some(loc_exp);
+        layer_res[3] = Some(rem_exp);
+        layer_res[4] = Some(loc_exp);
+        layer_res[5] = Some(rem_exp);
+
+        // Both cards hit in DDR4: claims first Local hit (slot 1 -> exp 2) and first RemotePeer
+        // hit (slot 2 -> exp 3), leaving remaining hits (exp 4, exp 5) and misses to CPU.
+        let (loc, rem) = select_dual_card_claimed_slots(
+            &[9, 2, 3, 4, 5, 11],
+            &layer_res,
+            Some(p2p_slices),
+            |_| true,
+        );
+        assert_eq!(
+            loc,
+            Some(FpgaClaimedSlot::Ddr4 {
+                slot: 1,
+                resident: loc_exp
+            })
+        );
+        assert_eq!(
+            rem,
+            Some(FpgaClaimedSlot::Ddr4 {
+                slot: 2,
+                resident: rem_exp
+            })
+        );
+
+        // RemotePeer hits in DDR4 (slot 0 -> exp 3), Local has NO DDR4 hit, and slot 2 (exp 12)
+        // is a StoreBank miss -> Local claims slot 2 via NVMe P2P UltraRAM while RemotePeer runs
+        // slot 0 in parallel!
+        let (loc_p2p, rem_hit) =
+            select_dual_card_claimed_slots(&[3, 8, 12, 14], &layer_res, Some(p2p_slices), |e| {
+                e == 12
+            });
+        assert_eq!(
+            loc_p2p,
+            Some(FpgaClaimedSlot::P2pUram {
+                slot: 2,
+                expert: 12,
+                gate: p2p_slices.0,
+                up: p2p_slices.1,
+                down: p2p_slices.2,
+            })
+        );
+        assert_eq!(
+            rem_hit,
+            Some(FpgaClaimedSlot::Ddr4 {
+                slot: 0,
+                resident: rem_exp
+            })
+        );
+
+        // When top_k == 1 and slot 0 is already claimed by RemotePeer, Local P2P never double-claims
+        // slot 0.
+        let (loc_none, rem_only) =
+            select_dual_card_claimed_slots(&[3], &layer_res, Some(p2p_slices), |_| true);
+        assert_eq!(loc_none, None);
+        assert_eq!(
+            rem_only,
+            Some(FpgaClaimedSlot::Ddr4 {
+                slot: 0,
+                resident: rem_exp
+            })
+        );
         Ok(())
     }
 }

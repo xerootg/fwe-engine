@@ -1,27 +1,48 @@
-//! `BAR4` Dual-Port UltraRAM (`2.00 MiB`, `64 x URAM288`) queue executor and `2 GiB` DDR4
-//! hot-expert cache driver for the `FWE1` shell.
+//! `BAR4` Dual-Port UltraRAM (`2.00 MiB`, `64 x URAM288`) queue executor, `2 GiB` local DDR4
+//! hot-expert cache driver, and `100G` QSFP28 remote-worker pool bridge (`M9`) for the `FWE1`
+//! shell.
 //!
-//! Hardware memory map (`p2p_uram_bar_build.tcl`):
-//! - `BAR0` (`32 KiB`, `<xdma>_user`): `FWE1` CSRs + `RECORDS` at `0x6000..0x7FFF`;
-//!   `PARAMS2[31:16]` reports `URAM_KIB` (`2048` KiB = `2.00 MiB`).
+//! Hardware memory map (`p2p_uram_bar_build.tcl` and `m7_qsfp_100g_build.tcl`):
+//! - `BAR0` (`32 KiB`, `<xdma>_user`):
+//!   - `0x5000..0x5FFF`: `fwe_qsfp_0` (`CORE_ID = "QSFP"`, `103.125 Gbps` 4-lane GTY Quad 227 link
+//!     and `M9` hardware-retried Remote Worker Bridge `REM_CAP = 0x5242_0001`).
+//!   - `0x6000..0x7FFF`: local `FWE1` CSRs and `RECORDS`; `PARAMS2[31:16]` reports `URAM_KIB`
+//!     (`2048` KiB = `2.00 MiB`).
 //! - `BAR4` (`2.00 MiB`, `/sys/bus/pci/devices/<bdf>/resource4_wc` Write-Combining with
 //!   `resource4` fallback): wired to **Port A** of `fwe_uram_0` (`0x00_0000..0x1F_FFFF`), visible
-//!   to `fwe_0/m_axi` on **Port B** at `0x8000_0000..0x801F_FFFF` with zero MIG/DDR4 contention:
-//!     * `0x00_0000..0x19_8000` (`1,632 KiB`, engine `0x8000_0000..0x8019_7FFF`): streamed
-//!       4-row-burst `IQ4_XS` expert window (e.g. NVMe Peer-to-Peer target).
-//!     * `0x19_8000..0x1C_0000` (`160 KiB`, engine `0x8019_8000..0x801B_FFFF`): descriptor queue
-//!       + packed `Q8_K` activation staging (`URAM_STAGE_BAR4_OFFSET`), written via `BAR4` MMIO.
-//!     * `0x1C_0000..0x20_0000` (`256 KiB`, engine `0x801C_0000..0x801F_FFFF`): 4 KiB-aligned
-//!       row-major `f32` result arena (`URAM_RES_BAR4_OFFSET`), read back in one 256-bit XDMA
-//!       `C2H` DMA burst (`pread` on `<xdma>_c2h_0`).
-//! - `DDR4` (`0x0000_0000..0x7EF0_0000`, `~1.983 GiB`): read-only resident hot-expert cache
-//!   populated once at load time via `<xdma>_h2c_0`.
+//!   to `fwe_0/m_axi` and `fwe_qsfp_0/m_axi` on **Port B** at `0x8000_0000..0x801F_FFFF` with zero
+//!   MIG/DDR4 contention:
+//!   - `0x00_0000..0x19_8000` (`1,632 KiB`, engine `0x8000_0000..0x8019_7FFF`): streamed
+//!     4-row-burst `IQ4_XS` expert window (e.g. NVMe Peer-to-Peer target).
+//!   - `0x19_8000..0x1C_0000` (`160 KiB`, engine `0x8019_8000..0x801B_FFFF`): descriptor queue
+//!     and packed `Q8_K` activation staging (`URAM_STAGE_BAR4_OFFSET`), written via `BAR4` MMIO.
+//!     In dual-card `100G` mode, `[0x19_8000..0x1A_C000)` (`80 KiB`) stages Card #0 (local) and
+//!     `[0x1A_C000..0x1C_0000)` (`80 KiB`) mirrors Card #1 (remote peer) before a single `100G`
+//!     `REMOTE_AXI_WRITE` DMA bursts it into Card #1's `0x8019_8000`.
+//!   - `0x1C_0000..0x20_0000` (`256 KiB`, engine `0x801C_0000..0x801F_FFFF`): 4 KiB-aligned
+//!     row-major `f32` result arena (`URAM_RES_BAR4_OFFSET`). In dual-card `100G` mode,
+//!     `[0x1C_0000..0x1E_0000)` (`128 KiB`) holds Card #0 results and `[0x1E_0000..0x20_0000)`
+//!     (`128 KiB`) receives Card #1 results over `100G` `REMOTE_AXI_READ` DMA.
+//! - `DDR4` (`0x0000_0000..0x7EF0_0000`, `~1.983 GiB` per card = `~3.966 GiB` across a 2-card
+//!   `100G` pool): read-only resident hot-expert cache populated once at load time (`H2C` direct
+//!   on Card #0; `H2C -> 0x7EF0_0000 -> 100G REMOTE_AXI_WRITE -> Card #1 DDR4` on Card #1).
 
 use core::fmt;
 
 use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
 
 use crate::format::{FormatError, burst_weight_byte_len};
+// Only the stage encoder uses these; it is compiled where its callers are (Linux 64-bit) and in
+// tests.
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+use crate::format::{
+    FPGA_AXI_BEAT_BYTES, FPGA_MAX_SUPER_BLOCKS, FPGA_ROWS_PER_GROUP, activation_blob_len,
+    pack_q8_k_activation_region,
+};
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+use crate::queue::{QUEUE_DESC_BYTES, QueueDescriptor};
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+use crate::xdma::DDR4_WEIGHT_REGION_END;
 
 /// Engine AXI base address of Port B of the `2.00 MiB` UltraRAM slave.
 pub const URAM_AXI_BASE: u32 = 0x8000_0000;
@@ -34,12 +55,41 @@ pub const URAM_STREAM_WEIGHT_BYTES: usize = 0x0019_8000;
 pub const URAM_STAGE_BAR4_OFFSET: usize = 0x0019_8000;
 /// Capacity of the UltraRAM descriptor + activation staging region (`160 KiB`).
 pub const URAM_STAGE_BYTES: usize = 0x0002_8000;
+/// Per-card staging capacity when `URAM_STAGE_BYTES` is partitioned across local + remote cards (`80 KiB`).
+pub const URAM_DUAL_STAGE_HALF_BYTES: usize = URAM_STAGE_BYTES / 2;
+/// `BAR4` byte offset of the remote-peer staging mirror (`0x1A_C000`).
+pub const URAM_REMOTE_STAGE_BAR4_OFFSET: usize =
+    URAM_STAGE_BAR4_OFFSET + URAM_DUAL_STAGE_HALF_BYTES;
 /// `BAR4` byte offset of the 4 KiB-aligned float result arena (`256 KiB`).
 pub const URAM_RES_BAR4_OFFSET: usize = 0x001C_0000;
 /// Capacity of the UltraRAM float result arena (`256 KiB`).
 pub const URAM_RES_BYTES: usize = 0x0004_0000;
+/// Per-card result arena capacity in dual-card `100G` mode (`128 KiB`).
+pub const URAM_DUAL_RES_HALF_BYTES: usize = URAM_RES_BYTES / 2;
+/// `BAR4` byte offset of the remote-peer result mirror on Card #0 (`0x1E_0000`).
+pub const URAM_REMOTE_RES_BAR4_OFFSET: usize = URAM_RES_BAR4_OFFSET + URAM_DUAL_RES_HALF_BYTES;
+
+/// `BAR0` byte offset of the `fwe_qsfp_0` `100G` QSFP28 + Remote Worker Bridge CSR bank.
+pub const BAR0_QSFP_BASE: usize = 0x5000;
+/// Expected 32-bit `fwe_qsfp_0` core magic (`"QSFP"`).
+pub const QSFP_CORE_ID_MAGIC: u32 = 0x5153_4650;
+/// Expected 32-bit `M9` Remote Worker Bridge capability magic (`"RB\x00\x01"`).
+pub const REM_BRIDGE_CAP_MAGIC: u32 = 0x5242_0001;
 
 const RES_ALIGN: usize = 4096;
+
+/// Physical FPGA card in a single-card or `100G` QSFP28 two-card pool that owns a resident DDR4 or
+/// UltraRAM weight slice.
+///
+/// Embedded inside [`EngineWeightSlice`] so a slice uploaded to `RemotePeer` DDR4 can never be
+/// dispatched to `Local`'s descriptor queue (or vice versa).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FpgaCardId {
+    /// PCIe-attached master card (`BAR0` + `BAR4` + XDMA `H2C`/`C2H`).
+    Local,
+    /// Off-PCIe remote worker card attached to [`Self::Local`] over the `103.125 Gbps` QSFP28 link.
+    RemotePeer,
+}
 
 /// Extracts the UltraRAM size in KiB advertised by `PARAMS2[31:16]` (`0` on bitstreams without
 /// `BAR4` UltraRAM).
@@ -49,9 +99,11 @@ pub const fn uram_kib_from_params2(params2: u32) -> usize {
 }
 
 /// Validated 32-bit engine address slice (either in `[0, DDR4_WEIGHT_REGION_END)` or in
-/// `[URAM_AXI_BASE, URAM_AXI_BASE + URAM_STREAM_WEIGHT_BYTES)`).
+/// `[URAM_AXI_BASE, URAM_AXI_BASE + URAM_STREAM_WEIGHT_BYTES)`) tagged with its owning
+/// [`FpgaCardId`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineWeightSlice {
+    card: FpgaCardId,
     axi_base: u32,
     byte_len: u32,
     rows: usize,
@@ -59,31 +111,56 @@ pub struct EngineWeightSlice {
 }
 
 impl EngineWeightSlice {
-    /// Constructs a validated slice inside the UltraRAM streamed weight window (`bar4_offset` in
-    /// `[0, URAM_STREAM_WEIGHT_BYTES)`).
+    /// Constructs a validated slice inside the local PCIe card's UltraRAM streamed weight window
+    /// (`bar4_offset` in `[0, URAM_STREAM_WEIGHT_BYTES)`).
     pub fn in_uram(
         bar4_offset: usize,
         rows: usize,
         sb_per_row: usize,
     ) -> Result<Self, UramBarError> {
+        Self::in_card_uram(FpgaCardId::Local, bar4_offset, rows, sb_per_row)
+    }
+
+    /// Constructs a validated slice inside the `100G`-attached remote peer card's UltraRAM
+    /// streamed weight window (`uram_offset` in `[0, URAM_STREAM_WEIGHT_BYTES)`).
+    pub fn in_remote_uram(
+        uram_offset: usize,
+        rows: usize,
+        sb_per_row: usize,
+    ) -> Result<Self, UramBarError> {
+        Self::in_card_uram(FpgaCardId::RemotePeer, uram_offset, rows, sb_per_row)
+    }
+
+    fn in_card_uram(
+        card: FpgaCardId,
+        uram_offset: usize,
+        rows: usize,
+        sb_per_row: usize,
+    ) -> Result<Self, UramBarError> {
         let byte_len = burst_weight_byte_len(sb_per_row, rows).map_err(UramBarError::Format)?;
-        if !bar4_offset.is_multiple_of(RES_ALIGN)
-            || bar4_offset
+        if !uram_offset.is_multiple_of(RES_ALIGN)
+            || uram_offset
                 .checked_add(byte_len)
                 .is_none_or(|end| end > URAM_STREAM_WEIGHT_BYTES)
         {
             return Err(UramBarError::InvalidWeightRegion {
                 axi_base: URAM_AXI_BASE
-                    .saturating_add(u32::try_from(bar4_offset).unwrap_or(u32::MAX)),
+                    .saturating_add(u32::try_from(uram_offset).unwrap_or(u32::MAX)),
                 byte_len,
             });
         }
         Ok(Self {
-            axi_base: URAM_AXI_BASE + bar4_offset as u32,
+            card,
+            axi_base: URAM_AXI_BASE + uram_offset as u32,
             byte_len: byte_len as u32,
             rows,
             sb_per_row,
         })
+    }
+
+    #[must_use]
+    pub const fn card(self) -> FpgaCardId {
+        self.card
     }
 
     #[must_use]
@@ -107,12 +184,21 @@ impl EngineWeightSlice {
     }
 }
 
-/// Resident 3-matrix MoE expert uploaded into the card's `2 GiB` DDR4.
+/// Resident 3-matrix MoE expert uploaded into either the local card's or the `100G` remote peer
+/// card's `2 GiB` DDR4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ddr4ResidentExpert {
     pub gate: EngineWeightSlice,
     pub up: EngineWeightSlice,
     pub down: EngineWeightSlice,
+}
+
+impl Ddr4ResidentExpert {
+    /// Returns the physical FPGA card that holds all three matrices of this resident expert.
+    #[must_use]
+    pub const fn card(&self) -> FpgaCardId {
+        self.gate.card()
+    }
 }
 
 /// Errors produced by [`UramBarEngine`].
@@ -139,8 +225,14 @@ pub enum UramBarError {
         byte_len: usize,
     },
     InvalidBatchGeometry(&'static str),
-    StageOverflow(usize),
-    ResultOverflow(usize),
+    StageOverflow {
+        needed: usize,
+        capacity: usize,
+    },
+    ResultOverflow {
+        needed: usize,
+        capacity: usize,
+    },
     QueueFault {
         q_status: u32,
         status: u32,
@@ -159,6 +251,12 @@ pub enum UramBarError {
     },
     QueueTimeout {
         q_status: u32,
+    },
+    RemotePeerUnavailable,
+    RemoteBridgeFault {
+        op: &'static str,
+        rem_status: u32,
+        link_status: u32,
     },
     Format(FormatError),
 }
@@ -196,17 +294,11 @@ impl fmt::Display for UramBarError {
                 "invalid engine weight slice at 0x{axi_base:08x} ({byte_len} bytes)"
             ),
             Self::InvalidBatchGeometry(why) => write!(f, "invalid UltraRAM batch geometry: {why}"),
-            Self::StageOverflow(bytes) => {
-                write!(
-                    f,
-                    "UltraRAM staging overflow ({bytes} > {URAM_STAGE_BYTES} bytes)"
-                )
+            Self::StageOverflow { needed, capacity } => {
+                write!(f, "UltraRAM staging overflow ({needed} > {capacity} bytes)")
             }
-            Self::ResultOverflow(bytes) => {
-                write!(
-                    f,
-                    "UltraRAM result overflow ({bytes} > {URAM_RES_BYTES} bytes)"
-                )
+            Self::ResultOverflow { needed, capacity } => {
+                write!(f, "UltraRAM result overflow ({needed} > {capacity} bytes)")
             }
             Self::QueueFault {
                 q_status,
@@ -218,7 +310,7 @@ impl fmt::Display for UramBarError {
             ),
             Self::QueueRecordFault { job_index, record } => write!(
                 f,
-                "FPGA queue job {job_index} faulted: record=0x{record:0x}"
+                "FPGA queue job {job_index} faulted: record=0x{record:08x}"
             ),
             Self::QueueCountMismatch {
                 q_status,
@@ -233,6 +325,17 @@ impl fmt::Display for UramBarError {
             Self::QueueTimeout { q_status } => {
                 write!(f, "FPGA queue batch timed out: Q_STATUS=0x{q_status:08x}")
             }
+            Self::RemotePeerUnavailable => {
+                write!(f, "100G QSFP28 remote peer FPGA card is not linked")
+            }
+            Self::RemoteBridgeFault {
+                op,
+                rem_status,
+                link_status,
+            } => write!(
+                f,
+                "100G QSFP28 remote bridge fault during {op}: REM_STATUS=0x{rem_status:08x} LINK_STATUS=0x{link_status:08x}"
+            ),
             Self::Format(err) => write!(f, "{err}"),
         }
     }
@@ -240,7 +343,8 @@ impl fmt::Display for UramBarError {
 
 impl std::error::Error for UramBarError {}
 
-/// Cumulative hardware execution telemetry for [`UramBarEngine`].
+/// Cumulative hardware execution telemetry for [`UramBarEngine`] (covering both local Card #0
+/// and, when linked over `100G` QSFP28, remote peer Card #1).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UramBarStats {
     pub batches: u64,
@@ -249,6 +353,162 @@ pub struct UramBarStats {
     pub uram_p2p_experts: u64,
     pub engine_cycles: u64,
     pub host_ns: u64,
+    pub remote_batches: u64,
+    pub remote_jobs: u64,
+    pub remote_ddr4_expert_hits: u64,
+    pub remote_engine_cycles: u64,
+    pub remote_retries: u64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+#[derive(Debug)]
+struct EncodedStagePlan {
+    stage_len: usize,
+    res_readback_end: usize,
+    expected_weight_bytes: u64,
+    total_out_floats: usize,
+    res_offsets: Vec<usize>,
+}
+
+/// Validates and encodes a `K = 1` descriptor + `Q8_K` activation batch for `expected_card` into
+/// `stage_buf[..stage_cap]`, targeting engine `stage_axi_base` (`0x8019_8000`) and `res_axi_base`
+/// (`0x801C_0000`) within `res_cap` bytes.
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+#[allow(clippy::too_many_arguments)]
+fn encode_k1_stage_buffer(
+    expected_card: FpgaCardId,
+    slices: &[EngineWeightSlice],
+    act_blocks: &[Q8KBlock],
+    nb: usize,
+    per_job_act: bool,
+    queue_depth: usize,
+    seq_base: u16,
+    stage_axi_base: u32,
+    stage_cap: usize,
+    res_axi_base: u32,
+    res_cap: usize,
+    results_len: usize,
+    stage_buf: &mut [u8],
+) -> Result<EncodedStagePlan, UramBarError> {
+    if slices.len() > queue_depth {
+        return Err(UramBarError::InvalidBatchGeometry(
+            "slice count exceeds FPGA queue_depth",
+        ));
+    }
+    if nb == 0 || nb > FPGA_MAX_SUPER_BLOCKS {
+        return Err(UramBarError::Format(FormatError::InvalidSuperBlockCount {
+            nb,
+        }));
+    }
+    let expected_act_blocks = if per_job_act {
+        slices.len().saturating_mul(nb)
+    } else {
+        nb
+    };
+    if act_blocks.len() < expected_act_blocks {
+        return Err(UramBarError::InvalidBatchGeometry(
+            "act_blocks shorter than required super-blocks",
+        ));
+    }
+    let total_out_floats: usize = slices.iter().map(|s| s.rows).sum();
+    if results_len != total_out_floats {
+        return Err(UramBarError::InvalidBatchGeometry(
+            "results_out length does not equal sum of slice rows",
+        ));
+    }
+
+    let desc_bytes = slices.len() * QUEUE_DESC_BYTES;
+    let blob_len = activation_blob_len(nb).map_err(UramBarError::Format)?;
+    let n_blobs = if per_job_act { slices.len() } else { 1 };
+    let act_start = desc_bytes.next_multiple_of(FPGA_AXI_BEAT_BYTES);
+    let stage_len = (act_start + n_blobs * blob_len).next_multiple_of(FPGA_AXI_BEAT_BYTES);
+    let eff_stage_cap = stage_cap.min(stage_buf.len());
+    if stage_len > eff_stage_cap {
+        return Err(UramBarError::StageOverflow {
+            needed: stage_len,
+            capacity: eff_stage_cap,
+        });
+    }
+
+    stage_buf[desc_bytes..act_start].fill(0);
+    let used_end = act_start + n_blobs * blob_len;
+    stage_buf[used_end..stage_len].fill(0);
+
+    for b in 0..n_blobs {
+        let src = &act_blocks[b * nb..(b + 1) * nb];
+        let dst_off = act_start + b * blob_len;
+        pack_q8_k_activation_region(src, nb, &mut stage_buf[dst_off..dst_off + blob_len])
+            .map_err(UramBarError::Format)?;
+    }
+
+    let mut res_offsets = Vec::with_capacity(slices.len());
+    let mut res_cursor = 0usize;
+    let mut res_readback_end = 0usize;
+    let mut expected_weight_bytes = 0u64;
+
+    for (i, slice) in slices.iter().enumerate() {
+        if slice.card != expected_card {
+            return Err(UramBarError::InvalidBatchGeometry(
+                "weight slice FpgaCardId does not match target FPGA card queue",
+            ));
+        }
+        if slice.sb_per_row != nb || !slice.rows.is_multiple_of(FPGA_ROWS_PER_GROUP) {
+            return Err(UramBarError::InvalidBatchGeometry(
+                "slice super-block count or 4-row alignment mismatch",
+            ));
+        }
+        let w_end = u64::from(slice.axi_base) + u64::from(slice.byte_len);
+        let in_ddr4 = w_end <= DDR4_WEIGHT_REGION_END;
+        let in_uram = slice.axi_base >= URAM_AXI_BASE
+            && w_end <= u64::from(URAM_AXI_BASE) + URAM_STREAM_WEIGHT_BYTES as u64;
+        if !in_ddr4 && !in_uram {
+            return Err(UramBarError::InvalidWeightRegion {
+                axi_base: slice.axi_base,
+                byte_len: slice.byte_len as usize,
+            });
+        }
+        expected_weight_bytes += u64::from(slice.byte_len);
+
+        let res_bytes = (slice.rows * 4).next_multiple_of(FPGA_AXI_BEAT_BYTES);
+        let res_off = res_cursor;
+        res_readback_end = res_off + res_bytes;
+        res_cursor = (res_cursor + res_bytes).next_multiple_of(RES_ALIGN);
+        if res_cursor > res_cap {
+            return Err(UramBarError::ResultOverflow {
+                needed: res_cursor,
+                capacity: res_cap,
+            });
+        }
+        res_offsets.push(res_off);
+
+        let (act_off, load, sel) = if per_job_act {
+            (act_start + i * blob_len, true, (i & 1) == 1)
+        } else {
+            (act_start, i == 0, false)
+        };
+        let desc = QueueDescriptor {
+            w_base: slice.axi_base,
+            w_len: slice.byte_len,
+            act_base: stage_axi_base + act_off as u32,
+            res_base: res_axi_base + res_off as u32,
+            nb: nb as u8,
+            act_nb: nb as u8,
+            k: 1,
+            sel,
+            load,
+            groups: (slice.rows / FPGA_ROWS_PER_GROUP) as u16,
+            seq: seq_base.wrapping_add(i as u16),
+        };
+        stage_buf[i * QUEUE_DESC_BYTES..(i + 1) * QUEUE_DESC_BYTES].copy_from_slice(&desc.encode());
+    }
+
+    Ok(EncodedStagePlan {
+        stage_len,
+        res_readback_end,
+        expected_weight_bytes,
+        total_out_floats,
+        res_offsets,
+    })
 }
 
 #[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
@@ -336,22 +596,66 @@ mod linux {
     use std::time::{Duration, Instant};
 
     use crate::FPGA_DDR4_ALIGNMENT;
-    use crate::format::{
-        FPGA_AXI_BEAT_BYTES, FPGA_MAX_SUPER_BLOCKS, FPGA_ROWS_PER_GROUP, activation_blob_len,
-        pack_q8_k_activation_region, repack_iq4_xs_burst_4row,
-    };
+    use crate::format::repack_iq4_xs_burst_4row;
     use crate::job::job_columns_from_params2;
     use crate::queue::{
         Q_CTRL_START, Q_STATUS_BUSY, Q_STATUS_DONE, Q_STATUS_DONE_SHIFT, Q_STATUS_ERR,
-        Q_STATUS_FETCH_ERR, QUEUE_DESC_BYTES, QUEUE_ERR_STRAY, QUEUE_TIMEOUT_FLOOR_BYTES_PER_SEC,
-        QUEUE_TIMEOUT_PER_JOB, QueueDescriptor, QueueParams, QueueRecord, qreg,
+        Q_STATUS_FETCH_ERR, QUEUE_ERR_STRAY, QUEUE_TIMEOUT_FLOOR_BYTES_PER_SEC,
+        QUEUE_TIMEOUT_PER_JOB, QueueParams, QueueRecord, qreg,
     };
     use crate::xdma::{
-        AlignedBuffer, BAR0_ENGINE_BASE, BAR0_MAP_BYTES, CTRL_CLEAR, DDR4_WEIGHT_REGION_END,
-        ENGINE_ID_FWE1, STATUS_BUSY, STATUS_SEQ_SHIFT, reg, status_error_bits,
+        AlignedBuffer, BAR0_ENGINE_BASE, BAR0_MAP_BYTES, CTRL_CLEAR, ENGINE_ID_FWE1, STATUS_BUSY,
+        STATUS_SEQ_SHIFT, reg, status_error_bits,
     };
 
     const DEFAULT_BATCH_TIMEOUT: Duration = Duration::from_secs(2);
+    const DEFAULT_REMOTE_RPC_TIMEOUT: Duration = Duration::from_millis(500);
+
+    /// Card #0 DDR4 bounce window (`4 MiB` right above `DDR4_WEIGHT_REGION_END = 0x7EF0_0000`)
+    /// used at load time to stream `H2C -> Card #0 DDR4 -> 100G REMOTE_AXI_WRITE -> Card #1 DDR4`.
+    const REMOTE_UPLOAD_STAGE_DDR4_ADDR: u64 = DDR4_WEIGHT_REGION_END;
+    const REMOTE_UPLOAD_STAGE_DDR4_BYTES: usize = 0x0040_0000;
+
+    mod qsfp_reg {
+        pub const CORE_ID: usize = 0x000;
+        pub const CTRL: usize = 0x004;
+        pub const LINK_STATUS: usize = 0x008;
+        pub const LANE_MAP: usize = 0x010;
+        pub const REM_CAP: usize = 0x058;
+        pub const REM_LOC_ADDR: usize = 0x05C;
+        pub const REM_REM_ADDR: usize = 0x060;
+        pub const REM_BYTE_LEN: usize = 0x064;
+        pub const REM_AXIL_WDATA: usize = 0x068;
+        pub const REM_AXIL_RDATA: usize = 0x06C;
+        pub const REM_CTRL: usize = 0x070;
+        pub const REM_STATUS: usize = 0x074;
+    }
+
+    const QSFP_CTRL_RUN_FROZEN_POL: u32 = 0x0002_0005;
+    const QSFP_CTRL_GT_RESET: u32 = 0x0002_000D;
+    const QSFP_CTRL_MOD_RESET_LOW: u32 = 0x0002_0007;
+    const QSFP_LINK_UP_MASK: u32 = 0x03FF_F00F;
+    const QSFP_LINK_MOD_PRSN_L_BIT: u32 = 1 << 26;
+
+    const REM_CTRL_START: u32 = 1 << 31;
+    const REM_OP_AXI_WRITE: u32 = 1;
+    const REM_OP_AXI_READ: u32 = 2;
+    const REM_OP_AXIL_READ: u32 = 3;
+    const REM_OP_AXIL_WRITE: u32 = 4;
+    const REM_OP_ABORT_CLR: u32 = 7;
+
+    const REM_STATUS_BUSY: u32 = 1 << 0;
+    const REM_STATUS_DONE: u32 = 1 << 1;
+    const REM_STATUS_ERR_MASK: u32 = 0x3C;
+
+    #[derive(Debug)]
+    struct RemotePeerState {
+        queue_depth: usize,
+        job_columns: usize,
+        ddr4_cursor: u64,
+        seq_next: u16,
+        poisoned_in_flight: bool,
+    }
 
     unsafe extern "C" {
         fn mmap(
@@ -416,7 +720,8 @@ mod linux {
     }
 
     /// `BAR0` + `BAR4` (`resource4_wc` Write-Combining MMIO staging) + Port-B `C2H` Dual-Port
-    /// UltraRAM engine handle.
+    /// UltraRAM engine handle, with automatic discovery and pooling of an `M9` `100G` QSFP28
+    /// remote peer FPGA card when linked.
     pub struct UramBarEngine {
         bar0: MmapWindow,
         bar4: MmapWindow,
@@ -430,8 +735,12 @@ mod linux {
         ddr4_cursor: u64,
         seq_next: u16,
         poisoned_in_flight: bool,
+        bridge_poisoned_in_flight: bool,
+        remote_peer: Option<RemotePeerState>,
         stage_scratch: Vec<u8>,
+        remote_stage_scratch: Vec<u8>,
         res_scratch: AlignedBuffer,
+        remote_res_scratch: AlignedBuffer,
         repack_scratch: Vec<u8>,
         stats: UramBarStats,
     }
@@ -445,8 +754,27 @@ mod linux {
                 .field("queue_depth", &self.queue_depth)
                 .field("job_columns", &self.job_columns)
                 .field("ddr4_used_bytes", &self.ddr4_cursor)
+                .field("remote_peer", &self.remote_peer)
                 .field("stats", &self.stats)
                 .finish()
+        }
+    }
+
+    impl Drop for UramBarEngine {
+        fn drop(&mut self) {
+            if self.bridge_poisoned_in_flight {
+                let _ = self.abort_and_drain_remote_bridge();
+            }
+            if self.poisoned_in_flight {
+                let _ = self.ensure_idle();
+            }
+            if self
+                .remote_peer
+                .as_ref()
+                .is_some_and(|p| p.poisoned_in_flight)
+            {
+                let _ = self.ensure_remote_idle();
+            }
         }
     }
 
@@ -454,13 +782,8 @@ mod linux {
         /// Opens `<xdma_prefix>_user` (`BAR0`), `<xdma_prefix>_h2c_0` (load-time DDR4 upload),
         /// `<xdma_prefix>_c2h_0` (256-bit burst result readback from UltraRAM Port B), and
         /// `/sys/bus/pci/devices/<pci_bdf>/resource4_wc` (falling back to `resource4` only if
-        /// Write-Combining sysfs is unavailable).
-        ///
-        /// Note on Linux x86 PAT: `resource4_wc` MUST be mapped without a pre-existing `UC-`
-        /// mapping on `[bar4_bus_addr, bar4_bus_addr + 2M)`, otherwise `track_pfn_remap` rejects
-        /// the `WC` request with `-EINVAL`. Because WC/NC mappings never cache reads on x86-64 or
-        /// AArch64, `_mm_sfence()`/`dsb sy` followed by `read_volatile` on the single `BAR4`
-        /// mapping both drains WC fill buffers and issues a non-posted PCIe `MRd` fence.
+        /// Write-Combining sysfs is unavailable), then probes `BAR0 + 0x5000` for a linked `100G`
+        /// QSFP28 remote peer FPGA card.
         pub fn open(xdma_prefix: &str, pci_bdf: &str) -> Result<Self, UramBarError> {
             let user_path = format!("{xdma_prefix}_user");
             let h2c_path = format!("{xdma_prefix}_h2c_0");
@@ -530,6 +853,16 @@ mod linux {
                         "AlignedBuffer::new_zeroed failed",
                     ),
                 })?;
+            let remote_res_scratch =
+                AlignedBuffer::new_zeroed(URAM_DUAL_RES_HALF_BYTES).map_err(|_| {
+                    UramBarError::Io {
+                        context: "allocate 4 KiB-aligned remote peer UltraRAM C2H result buffer",
+                        source: std::io::Error::new(
+                            std::io::ErrorKind::OutOfMemory,
+                            "AlignedBuffer::new_zeroed failed",
+                        ),
+                    }
+                })?;
 
             let mut eng = Self {
                 bar0,
@@ -544,8 +877,12 @@ mod linux {
                 ddr4_cursor: 0,
                 seq_next: 1,
                 poisoned_in_flight: false,
+                bridge_poisoned_in_flight: false,
+                remote_peer: None,
                 stage_scratch: vec![0u8; URAM_STAGE_BYTES],
+                remote_stage_scratch: vec![0u8; URAM_DUAL_STAGE_HALF_BYTES],
                 res_scratch,
+                remote_res_scratch,
                 repack_scratch: Vec::new(),
                 stats: UramBarStats::default(),
             };
@@ -578,7 +915,130 @@ mod linux {
                 .ok_or(UramBarError::MissingQueueCapability(q_params_raw))?;
             eng.queue_depth = q_params.depth();
             eng.job_columns = job_columns_from_params2(params2);
+
+            eng.try_discover_remote_peer();
             Ok(eng)
+        }
+
+        /// Probes `BAR0 + 0x5000` for an `M9` `100G` QSFP28 remote worker bridge and linked peer
+        /// `FWE1` card. When the link is not yet `0xA3FF_FFFF`, first pulses `gt_reset_all`
+        /// without dropping optical `RESET_L` so the GTY RX Async Gearbox aligns onto already-lit
+        /// CWDM4 light without disturbing the peer; only falls back to a full SFF-8679 `RESET_L`
+        /// reboot (followed by post-boot `gt_reset_all` RX gearbox alignment) if TX squelch is
+        /// latched.
+        fn try_discover_remote_peer(&mut self) {
+            if self.read_qsfp_reg(qsfp_reg::CORE_ID) != QSFP_CORE_ID_MAGIC
+                || self.read_qsfp_reg(qsfp_reg::REM_CAP) != REM_BRIDGE_CAP_MAGIC
+            {
+                return;
+            }
+            // A bridge transfer left running by a previous process may still touch local BAR4
+            // staging/result buffers. Record it before any link-dependent early return, so
+            // `ensure_idle` and `Drop` drain it even when no peer is attached.
+            if (self.read_qsfp_reg(qsfp_reg::REM_STATUS) & REM_STATUS_BUSY) != 0 {
+                self.bridge_poisoned_in_flight = true;
+            }
+            let mut link_st = self.read_qsfp_reg(qsfp_reg::LINK_STATUS);
+            let mod_present = (link_st & QSFP_LINK_MOD_PRSN_L_BIT) == 0;
+            if !mod_present {
+                return;
+            }
+            let mut rem_mig = (self.read_qsfp_reg(qsfp_reg::LANE_MAP) >> 16) & 0xFF01;
+            if (link_st & QSFP_LINK_UP_MASK) != QSFP_LINK_UP_MASK || rem_mig != 0xA501 {
+                // Phase 1: non-disruptive GTY RX Async Gearbox re-sync onto already-lit CWDM4
+                // optical light (never drops RESET_L unless lasers are actually squelched).
+                for _ in 0..4 {
+                    self.write_qsfp_reg(qsfp_reg::CTRL, QSFP_CTRL_GT_RESET);
+                    std::thread::sleep(Duration::from_millis(25));
+                    self.write_qsfp_reg(qsfp_reg::CTRL, QSFP_CTRL_RUN_FROZEN_POL);
+                    let poll_until = Instant::now() + Duration::from_millis(250);
+                    while Instant::now() < poll_until {
+                        link_st = self.read_qsfp_reg(qsfp_reg::LINK_STATUS);
+                        rem_mig = (self.read_qsfp_reg(qsfp_reg::LANE_MAP) >> 16) & 0xFF01;
+                        if (link_st & QSFP_LINK_UP_MASK) == QSFP_LINK_UP_MASK && rem_mig == 0xA501 {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    if (link_st & QSFP_LINK_UP_MASK) == QSFP_LINK_UP_MASK && rem_mig == 0xA501 {
+                        break;
+                    }
+                }
+            }
+            if (link_st & QSFP_LINK_UP_MASK) != QSFP_LINK_UP_MASK || rem_mig != 0xA501 {
+                // Phase 2 fallback: full SFF-8679 optical transceiver reboot (gt_reset_all BEFORE
+                // RESET_L to clear latched TX squelch), followed by post-boot GTY RX gearbox sync.
+                self.write_qsfp_reg(qsfp_reg::CTRL, QSFP_CTRL_GT_RESET);
+                std::thread::sleep(Duration::from_millis(50));
+                self.write_qsfp_reg(qsfp_reg::CTRL, QSFP_CTRL_RUN_FROZEN_POL);
+                std::thread::sleep(Duration::from_millis(200));
+                self.write_qsfp_reg(qsfp_reg::CTRL, QSFP_CTRL_MOD_RESET_LOW);
+                std::thread::sleep(Duration::from_millis(60));
+                self.write_qsfp_reg(qsfp_reg::CTRL, QSFP_CTRL_RUN_FROZEN_POL);
+                std::thread::sleep(Duration::from_millis(2800));
+
+                for _ in 0..4 {
+                    link_st = self.read_qsfp_reg(qsfp_reg::LINK_STATUS);
+                    rem_mig = (self.read_qsfp_reg(qsfp_reg::LANE_MAP) >> 16) & 0xFF01;
+                    if (link_st & QSFP_LINK_UP_MASK) == QSFP_LINK_UP_MASK && rem_mig == 0xA501 {
+                        break;
+                    }
+                    self.write_qsfp_reg(qsfp_reg::CTRL, QSFP_CTRL_GT_RESET);
+                    std::thread::sleep(Duration::from_millis(25));
+                    self.write_qsfp_reg(qsfp_reg::CTRL, QSFP_CTRL_RUN_FROZEN_POL);
+                    let poll_until = Instant::now() + Duration::from_millis(250);
+                    while Instant::now() < poll_until {
+                        link_st = self.read_qsfp_reg(qsfp_reg::LINK_STATUS);
+                        rem_mig = (self.read_qsfp_reg(qsfp_reg::LANE_MAP) >> 16) & 0xFF01;
+                        if (link_st & QSFP_LINK_UP_MASK) == QSFP_LINK_UP_MASK && rem_mig == 0xA501 {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+
+            link_st = self.read_qsfp_reg(qsfp_reg::LINK_STATUS);
+            let lane_map = self.read_qsfp_reg(qsfp_reg::LANE_MAP);
+            let rem_mig = (lane_map >> 16) & 0xFF01;
+            if (link_st & QSFP_LINK_UP_MASK) != QSFP_LINK_UP_MASK || rem_mig != 0xA501 {
+                return;
+            }
+
+            if self.abort_and_drain_remote_bridge().is_err() {
+                return;
+            }
+            let Ok(rem_id) = self.remote_read_engine_reg(reg::ID) else {
+                return;
+            };
+            if rem_id != ENGINE_ID_FWE1 {
+                return;
+            }
+            let (Ok(rem_st), Ok(rem_qs), Ok(rem_p2), Ok(rem_qp_raw)) = (
+                self.remote_read_engine_reg(reg::STATUS),
+                self.remote_read_engine_reg(qreg::Q_STATUS),
+                self.remote_read_engine_reg(reg::PARAMS2),
+                self.remote_read_engine_reg(qreg::Q_PARAMS),
+            ) else {
+                return;
+            };
+            if (rem_st & STATUS_BUSY) != 0 || (rem_qs & Q_STATUS_BUSY) != 0 {
+                return;
+            }
+            let required_kib = URAM_TOTAL_BYTES / 1024;
+            if uram_kib_from_params2(rem_p2) < required_kib {
+                return;
+            }
+            let Some(rem_qp) = QueueParams::from_register(rem_qp_raw) else {
+                return;
+            };
+            self.remote_peer = Some(RemotePeerState {
+                queue_depth: rem_qp.depth(),
+                job_columns: job_columns_from_params2(rem_p2),
+                ddr4_cursor: 0,
+                seq_next: ((rem_st >> STATUS_SEQ_SHIFT) as u16).wrapping_add(1),
+                poisoned_in_flight: false,
+            });
         }
 
         #[must_use]
@@ -598,9 +1058,43 @@ mod linux {
             self.bar4_is_wc
         }
 
+        /// Returns `true` when an off-PCIe `100G` QSFP28 remote peer FPGA card is linked and
+        /// calibrated (`LINK_STATUS` all 4 lanes up + remote `MIG_STATUS = 0xA501` + `FWE1` ready).
+        #[must_use]
+        pub const fn has_remote_peer(&self) -> bool {
+            self.remote_peer.is_some()
+        }
+
+        /// Number of pooled FPGA cards driven by this handle (`2` when `100G` remote peer is
+        /// linked, `1` otherwise).
+        #[must_use]
+        pub const fn card_count(&self) -> usize {
+            if self.remote_peer.is_some() { 2 } else { 1 }
+        }
+
+        /// Returns `(link_status, lane_map)` from `BAR0 + 0x5008/0x5010` when the `fwe_qsfp_0`
+        /// core is present on the bitstream.
+        #[must_use]
+        pub fn qsfp_link_status(&self) -> Option<(u32, u32)> {
+            (self.read_qsfp_reg(qsfp_reg::CORE_ID) == QSFP_CORE_ID_MAGIC).then(|| {
+                (
+                    self.read_qsfp_reg(qsfp_reg::LINK_STATUS),
+                    self.read_qsfp_reg(qsfp_reg::LANE_MAP),
+                )
+            })
+        }
+
         #[must_use]
         pub const fn queue_depth(&self) -> usize {
             self.queue_depth
+        }
+
+        #[must_use]
+        pub const fn remote_queue_depth(&self) -> Option<usize> {
+            match &self.remote_peer {
+                Some(p) => Some(p.queue_depth),
+                None => None,
+            }
         }
 
         #[must_use]
@@ -609,8 +1103,32 @@ mod linux {
         }
 
         #[must_use]
+        pub const fn remote_job_columns(&self) -> Option<usize> {
+            match &self.remote_peer {
+                Some(p) => Some(p.job_columns),
+                None => None,
+            }
+        }
+
+        #[must_use]
         pub const fn ddr4_used_bytes(&self) -> u64 {
             self.ddr4_cursor
+        }
+
+        #[must_use]
+        pub const fn remote_ddr4_used_bytes(&self) -> u64 {
+            match &self.remote_peer {
+                Some(p) => p.ddr4_cursor,
+                None => 0,
+            }
+        }
+
+        /// Aggregate DDR4 weight bytes resident across all pooled FPGA cards (up to `~4 GiB` on a
+        /// 2-card `100G` pool).
+        #[must_use]
+        pub const fn total_pool_ddr4_used_bytes(&self) -> u64 {
+            self.ddr4_cursor
+                .saturating_add(self.remote_ddr4_used_bytes())
         }
 
         #[must_use]
@@ -624,6 +1142,11 @@ mod linux {
 
         pub fn increment_ddr4_expert_hits(&mut self, hits: u64) {
             self.stats.ddr4_expert_hits = self.stats.ddr4_expert_hits.saturating_add(hits);
+        }
+
+        pub fn increment_remote_ddr4_expert_hits(&mut self, hits: u64) {
+            self.stats.remote_ddr4_expert_hits =
+                self.stats.remote_ddr4_expert_hits.saturating_add(hits);
         }
 
         pub fn increment_uram_p2p_experts(&mut self, streamed: u64) {
@@ -672,6 +1195,189 @@ mod linux {
             }
         }
 
+        #[inline]
+        fn read_qsfp_reg(&self, offset: usize) -> u32 {
+            debug_assert!(BAR0_QSFP_BASE + offset + 4 <= self.bar0.len);
+            // SAFETY: `BAR0_QSFP_BASE + offset` is word-aligned within `BAR0_MAP_BYTES`.
+            unsafe {
+                core::ptr::read_volatile(self.bar0.ptr.add(BAR0_QSFP_BASE + offset).cast::<u32>())
+            }
+        }
+
+        #[inline]
+        fn write_qsfp_reg(&mut self, offset: usize, val: u32) {
+            debug_assert!(BAR0_QSFP_BASE + offset + 4 <= self.bar0.len);
+            // SAFETY: `BAR0_QSFP_BASE + offset` is word-aligned within `BAR0_MAP_BYTES`.
+            unsafe {
+                core::ptr::write_volatile(
+                    self.bar0.ptr.add(BAR0_QSFP_BASE + offset).cast::<u32>(),
+                    val,
+                );
+            }
+        }
+
+        fn abort_and_drain_remote_bridge(&mut self) -> Result<(), UramBarError> {
+            self.write_qsfp_reg(qsfp_reg::REM_CTRL, REM_OP_ABORT_CLR);
+            let deadline = Instant::now() + Duration::from_millis(20);
+            loop {
+                let st = self.read_qsfp_reg(qsfp_reg::REM_STATUS);
+                if (st & REM_STATUS_BUSY) == 0 {
+                    self.bridge_poisoned_in_flight = false;
+                    return Ok(());
+                }
+                if Instant::now() >= deadline {
+                    // The bridge may still be moving data through local BAR4 staging/result
+                    // mirrors. Keep it poisoned so buffer reuse checks and `Drop` keep draining it,
+                    // including when discovery found it busy and left `remote_peer` unset.
+                    self.bridge_poisoned_in_flight = true;
+                    let link_status = self.read_qsfp_reg(qsfp_reg::LINK_STATUS);
+                    return Err(UramBarError::RemoteBridgeFault {
+                        op: "REM_OP_ABORT_CLR_DRAIN",
+                        rem_status: st,
+                        link_status,
+                    });
+                }
+                core::hint::spin_loop();
+            }
+        }
+
+        fn ensure_remote_bridge_idle(
+            &mut self,
+            op_label: &'static str,
+        ) -> Result<(), UramBarError> {
+            let st = self.read_qsfp_reg(qsfp_reg::REM_STATUS);
+            if !self.bridge_poisoned_in_flight && (st & REM_STATUS_BUSY) == 0 {
+                return Ok(());
+            }
+            self.abort_and_drain_remote_bridge().map_err(|_| {
+                let link_status = self.read_qsfp_reg(qsfp_reg::LINK_STATUS);
+                UramBarError::RemoteBridgeFault {
+                    op: op_label,
+                    rem_status: self.read_qsfp_reg(qsfp_reg::REM_STATUS),
+                    link_status,
+                }
+            })
+        }
+
+        fn wait_remote_bridge_cmd(
+            &mut self,
+            op_label: &'static str,
+            timeout: Duration,
+        ) -> Result<u32, UramBarError> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                let st = self.read_qsfp_reg(qsfp_reg::REM_STATUS);
+                if (st & REM_STATUS_BUSY) == 0 {
+                    self.bridge_poisoned_in_flight = false;
+                    let retries = u64::from((st >> 8) & 0xFF);
+                    self.stats.remote_retries = self.stats.remote_retries.saturating_add(retries);
+                    if (st & REM_STATUS_DONE) != 0 && (st & REM_STATUS_ERR_MASK) == 0 {
+                        return Ok(st);
+                    }
+                    let link_status = self.read_qsfp_reg(qsfp_reg::LINK_STATUS);
+                    return Err(UramBarError::RemoteBridgeFault {
+                        op: op_label,
+                        rem_status: st,
+                        link_status,
+                    });
+                }
+                if Instant::now() >= deadline {
+                    let link_status = self.read_qsfp_reg(qsfp_reg::LINK_STATUS);
+                    let _ = self.abort_and_drain_remote_bridge();
+                    return Err(UramBarError::RemoteBridgeFault {
+                        op: op_label,
+                        rem_status: st,
+                        link_status,
+                    });
+                }
+                core::hint::spin_loop();
+            }
+        }
+
+        fn remote_read_engine_reg(&mut self, engine_offset: usize) -> Result<u32, UramBarError> {
+            self.ensure_remote_bridge_idle("REMOTE_AXIL_READ")?;
+            let addr = (BAR0_ENGINE_BASE + engine_offset) as u32;
+            self.write_qsfp_reg(qsfp_reg::REM_REM_ADDR, addr);
+            self.bridge_poisoned_in_flight = true;
+            self.write_qsfp_reg(qsfp_reg::REM_CTRL, REM_CTRL_START | REM_OP_AXIL_READ);
+            self.wait_remote_bridge_cmd("REMOTE_AXIL_READ", DEFAULT_REMOTE_RPC_TIMEOUT)?;
+            Ok(self.read_qsfp_reg(qsfp_reg::REM_AXIL_RDATA))
+        }
+
+        fn remote_write_engine_reg(
+            &mut self,
+            engine_offset: usize,
+            val: u32,
+        ) -> Result<(), UramBarError> {
+            self.ensure_remote_bridge_idle("REMOTE_AXIL_WRITE")?;
+            let addr = (BAR0_ENGINE_BASE + engine_offset) as u32;
+            self.write_qsfp_reg(qsfp_reg::REM_REM_ADDR, addr);
+            self.write_qsfp_reg(qsfp_reg::REM_AXIL_WDATA, val);
+            self.bridge_poisoned_in_flight = true;
+            self.write_qsfp_reg(qsfp_reg::REM_CTRL, REM_CTRL_START | REM_OP_AXIL_WRITE);
+            self.wait_remote_bridge_cmd("REMOTE_AXIL_WRITE", DEFAULT_REMOTE_RPC_TIMEOUT)?;
+            Ok(())
+        }
+
+        fn remote_axi_write(
+            &mut self,
+            local_axi_addr: u32,
+            remote_axi_addr: u32,
+            byte_len: u32,
+        ) -> Result<(), UramBarError> {
+            if byte_len == 0 {
+                return Ok(());
+            }
+            self.ensure_remote_bridge_idle("REMOTE_AXI_WRITE")?;
+            self.write_qsfp_reg(qsfp_reg::REM_LOC_ADDR, local_axi_addr);
+            self.write_qsfp_reg(qsfp_reg::REM_REM_ADDR, remote_axi_addr);
+            self.write_qsfp_reg(qsfp_reg::REM_BYTE_LEN, byte_len);
+            self.bridge_poisoned_in_flight = true;
+            self.write_qsfp_reg(qsfp_reg::REM_CTRL, REM_CTRL_START | REM_OP_AXI_WRITE);
+            self.wait_remote_bridge_cmd("REMOTE_AXI_WRITE", DEFAULT_BATCH_TIMEOUT)?;
+            Ok(())
+        }
+
+        fn remote_axi_read(
+            &mut self,
+            local_axi_addr: u32,
+            remote_axi_addr: u32,
+            byte_len: u32,
+        ) -> Result<(), UramBarError> {
+            if byte_len == 0 {
+                return Ok(());
+            }
+            self.ensure_remote_bridge_idle("REMOTE_AXI_READ")?;
+            self.write_qsfp_reg(qsfp_reg::REM_LOC_ADDR, local_axi_addr);
+            self.write_qsfp_reg(qsfp_reg::REM_REM_ADDR, remote_axi_addr);
+            self.write_qsfp_reg(qsfp_reg::REM_BYTE_LEN, byte_len);
+            self.bridge_poisoned_in_flight = true;
+            self.write_qsfp_reg(qsfp_reg::REM_CTRL, REM_CTRL_START | REM_OP_AXI_READ);
+            self.wait_remote_bridge_cmd("REMOTE_AXI_READ", DEFAULT_BATCH_TIMEOUT)?;
+            Ok(())
+        }
+
+        /// Forwards `byte_len` (`32`-byte aligned, `<= URAM_STREAM_WEIGHT_BYTES`) from Card #0's
+        /// `BAR4` UltraRAM (`0x8000_0000`) across the `100G` fiber into Card #1's UltraRAM
+        /// (`0x8000_0000`) with zero DDR4/MIG traffic on either card.
+        pub fn forward_bar4_uram_to_remote(&mut self, byte_len: usize) -> Result<(), UramBarError> {
+            if self.remote_peer.is_none() {
+                return Err(UramBarError::RemotePeerUnavailable);
+            }
+            if byte_len == 0 {
+                return Ok(());
+            }
+            if !byte_len.is_multiple_of(FPGA_AXI_BEAT_BYTES) || byte_len > URAM_STREAM_WEIGHT_BYTES
+            {
+                return Err(UramBarError::InvalidBatchGeometry(
+                    "remote URAM forward length must be 32-byte aligned within URAM_STREAM_WEIGHT_BYTES",
+                ));
+            }
+            self.ensure_idle()?;
+            self.ensure_remote_idle()?;
+            self.remote_axi_write(URAM_AXI_BASE, URAM_AXI_BASE, byte_len as u32)
+        }
+
         fn ensure_idle(&mut self) -> Result<(), UramBarError> {
             if self.poisoned_in_flight {
                 let deadline = Instant::now() + DEFAULT_BATCH_TIMEOUT;
@@ -700,6 +1406,50 @@ mod linux {
                     q_status: qs,
                 });
             }
+            if self.bridge_poisoned_in_flight
+                || (self.remote_peer.is_some()
+                    && (self.read_qsfp_reg(qsfp_reg::REM_STATUS) & REM_STATUS_BUSY) != 0)
+            {
+                self.ensure_remote_bridge_idle("LOCAL_BUFFER_REUSE")?;
+            }
+            Ok(())
+        }
+
+        fn ensure_remote_idle(&mut self) -> Result<(), UramBarError> {
+            let poisoned = self
+                .remote_peer
+                .as_ref()
+                .ok_or(UramBarError::RemotePeerUnavailable)?
+                .poisoned_in_flight;
+            if poisoned {
+                let deadline = Instant::now() + DEFAULT_BATCH_TIMEOUT;
+                loop {
+                    let st = self.remote_read_engine_reg(reg::STATUS)?;
+                    let qs = self.remote_read_engine_reg(qreg::Q_STATUS)?;
+                    if (st & STATUS_BUSY) == 0 && (qs & Q_STATUS_BUSY) == 0 {
+                        if let Some(peer) = self.remote_peer.as_mut() {
+                            peer.poisoned_in_flight = false;
+                            peer.seq_next = ((st >> STATUS_SEQ_SHIFT) as u16).wrapping_add(1);
+                        }
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(UramBarError::EngineBusy {
+                            status: st,
+                            q_status: qs,
+                        });
+                    }
+                    std::thread::sleep(Duration::from_micros(10));
+                }
+            }
+            let st = self.remote_read_engine_reg(reg::STATUS)?;
+            let qs = self.remote_read_engine_reg(qreg::Q_STATUS)?;
+            if (st & STATUS_BUSY) != 0 || (qs & Q_STATUS_BUSY) != 0 {
+                return Err(UramBarError::EngineBusy {
+                    status: st,
+                    q_status: qs,
+                });
+            }
             Ok(())
         }
 
@@ -715,7 +1465,7 @@ mod linux {
             write_aligned_mmio_window(self.bar4.ptr, self.bar4.len, bar4_offset, bytes)
         }
 
-        /// Uploads one 3-matrix `IQ4_XS` expert (`gate`, `up`, `down`) into the card's `2 GiB`
+        /// Uploads one 3-matrix `IQ4_XS` expert (`gate`, `up`, `down`) into local Card #0's `2 GiB`
         /// DDR4 read-only hot-expert region (`0x0000_0000..0x7EF0_0000`), returning `Ok(None)`
         /// when insufficient DDR4 capacity remains.
         #[allow(clippy::too_many_arguments)]
@@ -751,8 +1501,83 @@ mod linux {
             }))
         }
 
+        /// Uploads one 3-matrix `IQ4_XS` expert (`gate`, `up`, `down`) into the `100G`-attached
+        /// remote peer Card #1's `2 GiB` DDR4 (`0x0000_0000..0x7EF0_0000`), returning `Ok(None)`
+        /// when no remote peer is linked or when Card #1's DDR4 is full.
+        #[allow(clippy::too_many_arguments)]
+        pub fn try_upload_remote_ddr4_expert(
+            &mut self,
+            gate_blocks: &[Iq4XsBlock],
+            up_blocks: &[Iq4XsBlock],
+            down_blocks: &[Iq4XsBlock],
+            hidden: usize,
+            inter: usize,
+        ) -> Result<Option<Ddr4ResidentExpert>, UramBarError> {
+            let Some(rem_cursor) = self.remote_peer.as_ref().map(|p| p.ddr4_cursor) else {
+                return Ok(None);
+            };
+            let nb_gu = hidden / 256;
+            let nb_dn = inter / 256;
+            let len_gu = burst_weight_byte_len(nb_gu, inter).map_err(UramBarError::Format)?;
+            let len_dn = burst_weight_byte_len(nb_dn, hidden).map_err(UramBarError::Format)?;
+            let stride_gu = (len_gu as u64).next_multiple_of(FPGA_DDR4_ALIGNMENT);
+            let stride_dn = (len_dn as u64).next_multiple_of(FPGA_DDR4_ALIGNMENT);
+            let total_need = stride_gu.saturating_mul(2).saturating_add(stride_dn);
+            if rem_cursor.saturating_add(total_need) > DDR4_WEIGHT_REGION_END {
+                return Ok(None);
+            }
+
+            let gate_slice =
+                self.repack_and_upload_remote_ddr4(gate_blocks, nb_gu, inter, len_gu, stride_gu)?;
+            let up_slice =
+                self.repack_and_upload_remote_ddr4(up_blocks, nb_gu, inter, len_gu, stride_gu)?;
+            let down_slice =
+                self.repack_and_upload_remote_ddr4(down_blocks, nb_dn, hidden, len_dn, stride_dn)?;
+            Ok(Some(Ddr4ResidentExpert {
+                gate: gate_slice,
+                up: up_slice,
+                down: down_slice,
+            }))
+        }
+
+        /// Uploads one single `IQ4_XS` matrix slice into local Card #0's DDR4 (`verify-fpga` /
+        /// microbench helper).
+        pub fn try_upload_ddr4_slice(
+            &mut self,
+            blocks: &[Iq4XsBlock],
+            nb: usize,
+            rows: usize,
+        ) -> Result<Option<EngineWeightSlice>, UramBarError> {
+            let len = burst_weight_byte_len(nb, rows).map_err(UramBarError::Format)?;
+            let stride = (len as u64).next_multiple_of(FPGA_DDR4_ALIGNMENT);
+            if self.ddr4_cursor.saturating_add(stride) > DDR4_WEIGHT_REGION_END {
+                return Ok(None);
+            }
+            self.repack_and_pwrite_ddr4(blocks, nb, rows, len, stride)
+                .map(Some)
+        }
+
+        /// Uploads one single `IQ4_XS` matrix slice into `100G` remote peer Card #1's DDR4.
+        pub fn try_upload_remote_ddr4_slice(
+            &mut self,
+            blocks: &[Iq4XsBlock],
+            nb: usize,
+            rows: usize,
+        ) -> Result<Option<EngineWeightSlice>, UramBarError> {
+            let Some(rem_cursor) = self.remote_peer.as_ref().map(|p| p.ddr4_cursor) else {
+                return Ok(None);
+            };
+            let len = burst_weight_byte_len(nb, rows).map_err(UramBarError::Format)?;
+            let stride = (len as u64).next_multiple_of(FPGA_DDR4_ALIGNMENT);
+            if rem_cursor.saturating_add(stride) > DDR4_WEIGHT_REGION_END {
+                return Ok(None);
+            }
+            self.repack_and_upload_remote_ddr4(blocks, nb, rows, len, stride)
+                .map(Some)
+        }
+
         /// Uploads an already-burst-repacked 3-matrix expert record (`gate || up || down`) into
-        /// the card's `2 GiB` DDR4, returning `Ok(None)` when DDR4 is full.
+        /// local Card #0's `2 GiB` DDR4, returning `Ok(None)` when DDR4 is full.
         pub fn try_upload_prepacked_ddr4_expert(
             &mut self,
             burst_record: &[u8],
@@ -786,6 +1611,50 @@ mod linux {
             Ok(Some(Ddr4ResidentExpert { gate, up, down }))
         }
 
+        /// Uploads an already-burst-repacked 3-matrix expert record (`gate || up || down`) into
+        /// `100G` remote peer Card #1's `2 GiB` DDR4, returning `Ok(None)` when no peer is linked
+        /// or when Card #1's DDR4 is full.
+        pub fn try_upload_remote_prepacked_ddr4_expert(
+            &mut self,
+            burst_record: &[u8],
+            hidden: usize,
+            inter: usize,
+        ) -> Result<Option<Ddr4ResidentExpert>, UramBarError> {
+            let Some(rem_cursor) = self.remote_peer.as_ref().map(|p| p.ddr4_cursor) else {
+                return Ok(None);
+            };
+            let nb_gu = hidden / 256;
+            let nb_dn = inter / 256;
+            let len_gu = burst_weight_byte_len(nb_gu, inter).map_err(UramBarError::Format)?;
+            let len_dn = burst_weight_byte_len(nb_dn, hidden).map_err(UramBarError::Format)?;
+            if burst_record.len() < 2 * len_gu + len_dn {
+                return Err(UramBarError::InvalidBatchGeometry(
+                    "prepacked burst record shorter than gate+up+down",
+                ));
+            }
+            let stride_gu = (len_gu as u64).next_multiple_of(FPGA_DDR4_ALIGNMENT);
+            let stride_dn = (len_dn as u64).next_multiple_of(FPGA_DDR4_ALIGNMENT);
+            let total_need = stride_gu.saturating_mul(2).saturating_add(stride_dn);
+            if rem_cursor.saturating_add(total_need) > DDR4_WEIGHT_REGION_END {
+                return Ok(None);
+            }
+            let gate =
+                self.upload_raw_remote_ddr4(&burst_record[..len_gu], nb_gu, inter, stride_gu)?;
+            let up = self.upload_raw_remote_ddr4(
+                &burst_record[len_gu..2 * len_gu],
+                nb_gu,
+                inter,
+                stride_gu,
+            )?;
+            let down = self.upload_raw_remote_ddr4(
+                &burst_record[2 * len_gu..2 * len_gu + len_dn],
+                nb_dn,
+                hidden,
+                stride_dn,
+            )?;
+            Ok(Some(Ddr4ResidentExpert { gate, up, down }))
+        }
+
         fn repack_and_pwrite_ddr4(
             &mut self,
             blocks: &[Iq4XsBlock],
@@ -808,6 +1677,7 @@ mod linux {
                 })?;
             self.ddr4_cursor += aligned_stride;
             Ok(EngineWeightSlice {
+                card: FpgaCardId::Local,
                 axi_base: base as u32,
                 byte_len: byte_len as u32,
                 rows,
@@ -836,6 +1706,7 @@ mod linux {
                 })?;
             self.ddr4_cursor += aligned_stride;
             Ok(EngineWeightSlice {
+                card: FpgaCardId::Local,
                 axi_base: base as u32,
                 byte_len: byte_len as u32,
                 rows,
@@ -843,11 +1714,83 @@ mod linux {
             })
         }
 
-        /// Executes a batch of single-column (`K = 1`) matrix-vector slices sharing one `Q8_K`
-        /// activation vector (or one distinct `Q8_K` activation vector per job when `per_job_act`
-        /// is `true`), staging descriptors and activations via `BAR4` Write-Combining MMIO,
-        /// driving the hardware descriptor queue via `BAR0`, and reading row-major `f32` results
-        /// back from UltraRAM Port B in one 256-bit XDMA `C2H` burst.
+        fn repack_and_upload_remote_ddr4(
+            &mut self,
+            blocks: &[Iq4XsBlock],
+            nb: usize,
+            rows: usize,
+            byte_len: usize,
+            aligned_stride: u64,
+        ) -> Result<EngineWeightSlice, UramBarError> {
+            let aligned_len = usize::try_from(aligned_stride).unwrap_or(byte_len);
+            self.repack_scratch.clear();
+            self.repack_scratch.resize(aligned_len, 0);
+            repack_iq4_xs_burst_4row(blocks, nb, rows, &mut self.repack_scratch[..byte_len])
+                .map_err(UramBarError::Format)?;
+            self.bounce_scratch_to_remote_ddr4(nb, rows, byte_len, aligned_stride)
+        }
+
+        fn upload_raw_remote_ddr4(
+            &mut self,
+            raw_burst: &[u8],
+            nb: usize,
+            rows: usize,
+            aligned_stride: u64,
+        ) -> Result<EngineWeightSlice, UramBarError> {
+            let byte_len = raw_burst.len();
+            let aligned_len = usize::try_from(aligned_stride).unwrap_or(byte_len);
+            self.repack_scratch.clear();
+            self.repack_scratch.resize(aligned_len, 0);
+            self.repack_scratch[..byte_len].copy_from_slice(raw_burst);
+            self.bounce_scratch_to_remote_ddr4(nb, rows, byte_len, aligned_stride)
+        }
+
+        fn bounce_scratch_to_remote_ddr4(
+            &mut self,
+            nb: usize,
+            rows: usize,
+            byte_len: usize,
+            aligned_stride: u64,
+        ) -> Result<EngineWeightSlice, UramBarError> {
+            let aligned_len = usize::try_from(aligned_stride).unwrap_or(byte_len);
+            let rem_base = self
+                .remote_peer
+                .as_ref()
+                .ok_or(UramBarError::RemotePeerUnavailable)?
+                .ddr4_cursor;
+            let mut off = 0usize;
+            while off < aligned_len {
+                self.ensure_remote_bridge_idle("REMOTE_AXI_WRITE")?;
+                let chunk = (aligned_len - off).min(REMOTE_UPLOAD_STAGE_DDR4_BYTES);
+                self.h2c
+                    .write_all_at(
+                        &self.repack_scratch[off..off + chunk],
+                        REMOTE_UPLOAD_STAGE_DDR4_ADDR,
+                    )
+                    .map_err(|source| UramBarError::Io {
+                        context: "pwrite remote bounce chunk to Card #0 DDR4",
+                        source,
+                    })?;
+                self.remote_axi_write(
+                    REMOTE_UPLOAD_STAGE_DDR4_ADDR as u32,
+                    (rem_base + off as u64) as u32,
+                    chunk as u32,
+                )?;
+                off += chunk;
+            }
+            if let Some(peer) = self.remote_peer.as_mut() {
+                peer.ddr4_cursor += aligned_stride;
+            }
+            Ok(EngineWeightSlice {
+                card: FpgaCardId::RemotePeer,
+                axi_base: rem_base as u32,
+                byte_len: byte_len as u32,
+                rows,
+                sb_per_row: nb,
+            })
+        }
+
+        /// Executes a batch of single-column (`K = 1`) matrix-vector slices on local Card #0.
         pub fn execute_k1_slices(
             &mut self,
             slices: &[EngineWeightSlice],
@@ -860,125 +1803,231 @@ mod linux {
             if slices.is_empty() {
                 return Ok(());
             }
-            if slices.len() > self.queue_depth {
-                return Err(UramBarError::InvalidBatchGeometry(
-                    "slice count exceeds FPGA queue_depth",
-                ));
-            }
-            if nb == 0 || nb > FPGA_MAX_SUPER_BLOCKS {
-                return Err(UramBarError::Format(FormatError::InvalidSuperBlockCount {
-                    nb,
-                }));
-            }
-            let expected_act_blocks = if per_job_act {
-                slices.len().saturating_mul(nb)
-            } else {
-                nb
-            };
-            if act_blocks.len() < expected_act_blocks {
-                return Err(UramBarError::InvalidBatchGeometry(
-                    "act_blocks shorter than required super-blocks",
-                ));
-            }
-            let total_out_floats: usize = slices.iter().map(|s| s.rows).sum();
-            if results_out.len() != total_out_floats {
-                return Err(UramBarError::InvalidBatchGeometry(
-                    "results_out length does not equal sum of slice rows",
-                ));
-            }
-
-            // Refuse to overwrite `URAM_STAGE_BAR4_OFFSET` if an earlier batch is still busy.
             self.ensure_idle()?;
-
-            let desc_bytes = slices.len() * QUEUE_DESC_BYTES;
-            let blob_len = activation_blob_len(nb).map_err(UramBarError::Format)?;
-            let n_blobs = if per_job_act { slices.len() } else { 1 };
-            let act_start = desc_bytes.next_multiple_of(FPGA_AXI_BEAT_BYTES);
-            let stage_len = (act_start + n_blobs * blob_len).next_multiple_of(FPGA_AXI_BEAT_BYTES);
-            if stage_len > URAM_STAGE_BYTES {
-                return Err(UramBarError::StageOverflow(stage_len));
-            }
-
-            // Pack activation blob(s) into `stage_scratch`.
-            for b in 0..n_blobs {
-                let src = &act_blocks[b * nb..(b + 1) * nb];
-                let dst_off = act_start + b * blob_len;
-                pack_q8_k_activation_region(
-                    src,
-                    nb,
-                    &mut self.stage_scratch[dst_off..dst_off + blob_len],
-                )
-                .map_err(UramBarError::Format)?;
-            }
 
             let stage_axi_base = URAM_AXI_BASE + URAM_STAGE_BAR4_OFFSET as u32;
             let res_axi_base = URAM_AXI_BASE + URAM_RES_BAR4_OFFSET as u32;
-            let mut res_offsets = Vec::with_capacity(slices.len());
-            let mut res_cursor = 0usize;
-            let mut res_readback_end = 0usize;
-            let mut expected_weight_bytes = 0u64;
             let seq_base = self.seq_next;
+            let plan = encode_k1_stage_buffer(
+                FpgaCardId::Local,
+                slices,
+                act_blocks,
+                nb,
+                per_job_act,
+                self.queue_depth,
+                seq_base,
+                stage_axi_base,
+                URAM_STAGE_BYTES,
+                res_axi_base,
+                URAM_RES_BYTES,
+                results_out.len(),
+                &mut self.stage_scratch,
+            )?;
 
-            for (i, slice) in slices.iter().enumerate() {
-                if slice.sb_per_row != nb || !slice.rows.is_multiple_of(FPGA_ROWS_PER_GROUP) {
-                    return Err(UramBarError::InvalidBatchGeometry(
-                        "slice super-block count or 4-row alignment mismatch",
-                    ));
-                }
-                let w_end = u64::from(slice.axi_base) + u64::from(slice.byte_len);
-                let in_ddr4 = w_end <= DDR4_WEIGHT_REGION_END;
-                let in_uram = slice.axi_base >= URAM_AXI_BASE
-                    && w_end <= u64::from(URAM_AXI_BASE) + URAM_STREAM_WEIGHT_BYTES as u64;
-                if !in_ddr4 && !in_uram {
-                    return Err(UramBarError::InvalidWeightRegion {
-                        axi_base: slice.axi_base,
-                        byte_len: slice.byte_len as usize,
-                    });
-                }
-                expected_weight_bytes += u64::from(slice.byte_len);
-
-                let res_bytes = (slice.rows * 4).next_multiple_of(FPGA_AXI_BEAT_BYTES);
-                let res_off = res_cursor;
-                res_readback_end = res_off + res_bytes;
-                res_cursor = (res_cursor + res_bytes).next_multiple_of(RES_ALIGN);
-                if res_cursor > URAM_RES_BYTES {
-                    return Err(UramBarError::ResultOverflow(res_cursor));
-                }
-                res_offsets.push(res_off);
-
-                let (act_off, load, sel) = if per_job_act {
-                    (act_start + i * blob_len, true, (i & 1) == 1)
-                } else {
-                    (act_start, i == 0, false)
-                };
-                let desc = QueueDescriptor {
-                    w_base: slice.axi_base,
-                    w_len: slice.byte_len,
-                    act_base: stage_axi_base + act_off as u32,
-                    res_base: res_axi_base + res_off as u32,
-                    nb: nb as u8,
-                    act_nb: nb as u8,
-                    k: 1,
-                    sel,
-                    load,
-                    groups: (slice.rows / FPGA_ROWS_PER_GROUP) as u16,
-                    seq: seq_base.wrapping_add(i as u16),
-                };
-                self.stage_scratch[i * QUEUE_DESC_BYTES..(i + 1) * QUEUE_DESC_BYTES]
-                    .copy_from_slice(&desc.encode());
-            }
-
-            // Copy descriptors + packed Q8_K activations to BAR4 UltraRAM with WC burst + MRd fence.
             write_aligned_mmio_window(
                 self.bar4.ptr,
                 self.bar4.len,
                 URAM_STAGE_BAR4_OFFSET,
-                &self.stage_scratch[..stage_len],
+                &self.stage_scratch[..plan.stage_len],
             )?;
 
-            // Check for any stray AXI response accumulated while idle BEFORE `CTRL_CLEAR` wipes it,
-            // then issue `CTRL_CLEAR` to reset sticky `DONE`, record count, `e_stray`, and
-            // `h_poison[0..1]` prior to `Q_CTRL_START`.
+            self.launch_local_queue(stage_axi_base, slices.len())?;
+            let cyc =
+                self.complete_local_queue(slices, seq_base, &plan, res_axi_base, results_out)?;
+
+            self.stats.batches += 1;
+            self.stats.jobs += slices.len() as u64;
+            self.stats.engine_cycles += cyc;
+            self.stats.host_ns += t0.elapsed().as_nanos() as u64;
+            Ok(())
+        }
+
+        /// Executes `K = 1` matrix-vector slices concurrently across **both** local Card #0
+        /// (`local_slices`) and `100G`-attached remote peer Card #1 (`remote_slices`), overlapping
+        /// Card #0's DDR4/URAM stream with Card #1's DDR4/URAM stream across the `103.125 Gbps`
+        /// optical link and verifying full `QueueRecord`, `Q_STATUS`, `ROWS_WR`, and `BEATS_W`
+        /// integrity on both cards.
+        #[allow(clippy::too_many_arguments)]
+        pub fn execute_dual_k1_slices(
+            &mut self,
+            local_slices: &[EngineWeightSlice],
+            local_act_blocks: &[Q8KBlock],
+            remote_slices: &[EngineWeightSlice],
+            remote_act_blocks: &[Q8KBlock],
+            nb: usize,
+            per_job_act: bool,
+            local_results_out: &mut [f32],
+            remote_results_out: &mut [f32],
+        ) -> Result<(), UramBarError> {
+            if local_slices.is_empty() && !local_results_out.is_empty() {
+                return Err(UramBarError::InvalidBatchGeometry(
+                    "local_results_out non-empty when local_slices is empty",
+                ));
+            }
+            if remote_slices.is_empty() {
+                if !remote_results_out.is_empty() {
+                    return Err(UramBarError::InvalidBatchGeometry(
+                        "remote_results_out non-empty when remote_slices is empty",
+                    ));
+                }
+                return self.execute_k1_slices(
+                    local_slices,
+                    local_act_blocks,
+                    nb,
+                    per_job_act,
+                    local_results_out,
+                );
+            }
+
+            let t0 = Instant::now();
+            // Always drain local engine + 100G bridge even when `local_slices` is empty, because
+            // remote batches stage descriptors/activations and receive results via local BAR4
+            // mirror halves that overlap a single-card batch's full staging/result arenas.
+            self.ensure_idle()?;
+            self.ensure_remote_idle()?;
+            let (rem_q_depth, rem_seq_base) = {
+                let peer = self
+                    .remote_peer
+                    .as_ref()
+                    .ok_or(UramBarError::RemotePeerUnavailable)?;
+                (peer.queue_depth, peer.seq_next)
+            };
+
+            let engine_stage_axi = URAM_AXI_BASE + URAM_STAGE_BAR4_OFFSET as u32;
+            let engine_res_axi = URAM_AXI_BASE + URAM_RES_BAR4_OFFSET as u32;
+            let mirror_stage_axi = URAM_AXI_BASE + URAM_REMOTE_STAGE_BAR4_OFFSET as u32;
+            let mirror_res_axi = URAM_AXI_BASE + URAM_REMOTE_RES_BAR4_OFFSET as u32;
+
+            let loc_seq_base = self.seq_next;
+            let loc_plan = if !local_slices.is_empty() {
+                let p = encode_k1_stage_buffer(
+                    FpgaCardId::Local,
+                    local_slices,
+                    local_act_blocks,
+                    nb,
+                    per_job_act,
+                    self.queue_depth,
+                    loc_seq_base,
+                    engine_stage_axi,
+                    URAM_DUAL_STAGE_HALF_BYTES,
+                    engine_res_axi,
+                    URAM_DUAL_RES_HALF_BYTES,
+                    local_results_out.len(),
+                    &mut self.stage_scratch[..URAM_DUAL_STAGE_HALF_BYTES],
+                )?;
+                write_aligned_mmio_window(
+                    self.bar4.ptr,
+                    self.bar4.len,
+                    URAM_STAGE_BAR4_OFFSET,
+                    &self.stage_scratch[..p.stage_len],
+                )?;
+                Some(p)
+            } else {
+                None
+            };
+
+            let rem_plan = encode_k1_stage_buffer(
+                FpgaCardId::RemotePeer,
+                remote_slices,
+                remote_act_blocks,
+                nb,
+                per_job_act,
+                rem_q_depth,
+                rem_seq_base,
+                engine_stage_axi,
+                URAM_DUAL_STAGE_HALF_BYTES,
+                engine_res_axi,
+                URAM_DUAL_RES_HALF_BYTES,
+                remote_results_out.len(),
+                &mut self.remote_stage_scratch,
+            )?;
+            write_aligned_mmio_window(
+                self.bar4.ptr,
+                self.bar4.len,
+                URAM_REMOTE_STAGE_BAR4_OFFSET,
+                &self.remote_stage_scratch[..rem_plan.stage_len],
+            )?;
+
+            // 1. Launch Card #0 local queue FIRST so Card #0 DDR4 starts streaming immediately
+            //    while Card #1's ~2.4 KiB stage packet crosses the 100G fiber from UltraRAM!
+            if loc_plan.is_some() {
+                self.launch_local_queue(engine_stage_axi, local_slices.len())?;
+            }
+
+            // 2. DMA Card #1 stage mirror (`0x801A_C000 -> 100G -> Card #1 0x8019_8000`) and
+            //    launch Card #1's hardware queue in parallel!
+            let remote_launch_res: Result<(), UramBarError> = (|| {
+                self.remote_axi_write(
+                    mirror_stage_axi,
+                    engine_stage_axi,
+                    rem_plan.stage_len as u32,
+                )?;
+                let rem_idle_st = self.remote_read_engine_reg(reg::STATUS)?;
+                if (status_error_bits(rem_idle_st) & QUEUE_ERR_STRAY) != 0 {
+                    let q_status = self.remote_read_engine_reg(qreg::Q_STATUS)?;
+                    let q_errs = self.remote_read_engine_reg(qreg::Q_ERRS)?;
+                    let _ = self.remote_write_engine_reg(reg::CTRL, CTRL_CLEAR);
+                    return Err(UramBarError::QueueFault {
+                        q_status,
+                        status: rem_idle_st,
+                        q_errs,
+                    });
+                }
+                self.remote_write_engine_reg(reg::CTRL, CTRL_CLEAR)?;
+                self.remote_write_engine_reg(qreg::Q_BASE, engine_stage_axi)?;
+                self.remote_write_engine_reg(qreg::Q_COUNT, remote_slices.len() as u32)?;
+                // Mark remote queue in-flight BEFORE sending Q_CTRL_START so even if the return
+                // ACK times out after Card #1 already started executing, ensure_remote_idle / Drop
+                // drains Card #1 and resynchronizes peer.seq_next.
+                if let Some(peer) = self.remote_peer.as_mut() {
+                    peer.poisoned_in_flight = true;
+                }
+                self.remote_write_engine_reg(qreg::Q_CTRL, Q_CTRL_START)?;
+                Ok(())
+            })();
+
+            remote_launch_res?;
+
+            // 3. Complete Card #0 local queue first (zero fiber traffic while Card #1 runs!).
+            let mut loc_cyc = 0u64;
+            if let Some(lp) = &loc_plan {
+                loc_cyc = self.complete_local_queue(
+                    local_slices,
+                    loc_seq_base,
+                    lp,
+                    engine_res_axi,
+                    local_results_out,
+                )?;
+            }
+
+            // 4. Complete Card #1 remote queue, DMA results (`Card #1 0x801C_0000 -> 100G ->
+            //    Card #0 0x801E_0000`), and C2H burst readback!
+            let rem_cyc = self.complete_remote_queue(
+                remote_slices,
+                rem_seq_base,
+                &rem_plan,
+                engine_res_axi,
+                mirror_res_axi,
+                remote_results_out,
+            )?;
+
+            if !local_slices.is_empty() {
+                self.stats.batches += 1;
+                self.stats.jobs += local_slices.len() as u64;
+                self.stats.engine_cycles += loc_cyc;
+            }
+            self.stats.remote_batches += 1;
+            self.stats.remote_jobs += remote_slices.len() as u64;
+            self.stats.remote_engine_cycles += rem_cyc;
+            self.stats.host_ns += t0.elapsed().as_nanos() as u64;
+            Ok(())
+        }
+
+        fn launch_local_queue(
+            &mut self,
+            stage_axi_base: u32,
+            n_slices: usize,
+        ) -> Result<(), UramBarError> {
             let idle_status = self.read_reg(reg::STATUS);
             if (status_error_bits(idle_status) & QUEUE_ERR_STRAY) != 0 {
                 let q_status = self.read_reg(qreg::Q_STATUS);
@@ -991,14 +2040,24 @@ mod linux {
                 });
             }
             self.write_reg(reg::CTRL, CTRL_CLEAR);
-
-            // Launch hardware descriptor queue from UltraRAM.
             self.write_reg(qreg::Q_BASE, stage_axi_base);
-            self.write_reg(qreg::Q_COUNT, slices.len() as u32);
+            self.write_reg(qreg::Q_COUNT, n_slices as u32);
+            self.poisoned_in_flight = true;
             self.write_reg(qreg::Q_CTRL, Q_CTRL_START);
+            Ok(())
+        }
 
-            let stream_secs = (expected_weight_bytes + stage_len as u64 + res_readback_end as u64)
-                as f64
+        fn complete_local_queue(
+            &mut self,
+            slices: &[EngineWeightSlice],
+            seq_base: u16,
+            plan: &EncodedStagePlan,
+            res_axi_base: u32,
+            results_out: &mut [f32],
+        ) -> Result<u64, UramBarError> {
+            let stream_secs = (plan.expected_weight_bytes
+                + plan.stage_len as u64
+                + plan.res_readback_end as u64) as f64
                 / QUEUE_TIMEOUT_FLOOR_BYTES_PER_SEC;
             let batch_timeout = DEFAULT_BATCH_TIMEOUT
                 + Duration::from_secs_f64(stream_secs)
@@ -1018,6 +2077,7 @@ mod linux {
 
             let status = self.read_reg(reg::STATUS);
             self.seq_next = ((status >> STATUS_SEQ_SHIFT) as u16).wrapping_add(1);
+            self.poisoned_in_flight = false;
             let q_errs = self.read_reg(qreg::Q_ERRS);
             let n_done = (q_status >> Q_STATUS_DONE_SHIFT) as usize;
             if (q_status & Q_STATUS_FETCH_ERR) != 0 {
@@ -1053,8 +2113,8 @@ mod linux {
 
             let rows_written = self.read_reg(reg::ROWS_WR);
             let beats_written = self.read_reg(reg::BEATS_W);
-            let expected_rows = total_out_floats as u64;
-            let expected_beats = expected_weight_bytes / (FPGA_AXI_BEAT_BYTES as u64);
+            let expected_rows = plan.total_out_floats as u64;
+            let expected_beats = plan.expected_weight_bytes / (FPGA_AXI_BEAT_BYTES as u64);
             if u64::from(rows_written) != expected_rows
                 || u64::from(beats_written) != expected_beats
             {
@@ -1067,11 +2127,9 @@ mod linux {
                 });
             }
 
-            // Read row-major f32 results from UltraRAM Port B (`res_axi_base`) in one 256-bit
-            // XDMA C2H DMA burst instead of thousands of 4-byte uncached PCIe MRd round-trips.
             self.c2h
                 .read_exact_at(
-                    &mut self.res_scratch.as_mut_slice()[..res_readback_end],
+                    &mut self.res_scratch.as_mut_slice()[..plan.res_readback_end],
                     u64::from(res_axi_base),
                 )
                 .map_err(|source| UramBarError::Io {
@@ -1080,7 +2138,7 @@ mod linux {
                 })?;
             let res_buf = self.res_scratch.as_slice();
             let mut out_cursor = 0usize;
-            for (slice, &res_off) in slices.iter().zip(&res_offsets) {
+            for (slice, &res_off) in slices.iter().zip(&plan.res_offsets) {
                 let raw_words = &res_buf[res_off..res_off + slice.rows * 4];
                 for (r, chunk) in raw_words.as_chunks::<4>().0.iter().enumerate() {
                     results_out[out_cursor + r] = f32::from_le_bytes(*chunk);
@@ -1088,12 +2146,131 @@ mod linux {
                 out_cursor += slice.rows;
             }
 
-            let cyc = u64::from(self.read_reg(reg::CYC_TOTAL));
-            self.stats.batches += 1;
-            self.stats.jobs += slices.len() as u64;
-            self.stats.engine_cycles += cyc;
-            self.stats.host_ns += t0.elapsed().as_nanos() as u64;
-            Ok(())
+            Ok(u64::from(self.read_reg(reg::CYC_TOTAL)))
+        }
+
+        fn complete_remote_queue(
+            &mut self,
+            slices: &[EngineWeightSlice],
+            seq_base: u16,
+            plan: &EncodedStagePlan,
+            remote_res_axi: u32,
+            local_mirror_res_axi: u32,
+            results_out: &mut [f32],
+        ) -> Result<u64, UramBarError> {
+            let stream_secs = (plan.expected_weight_bytes
+                + plan.stage_len as u64
+                + plan.res_readback_end as u64) as f64
+                / QUEUE_TIMEOUT_FLOOR_BYTES_PER_SEC;
+            let batch_timeout = DEFAULT_BATCH_TIMEOUT
+                + Duration::from_secs_f64(stream_secs)
+                + QUEUE_TIMEOUT_PER_JOB.saturating_mul(slices.len() as u32);
+            let deadline = Instant::now() + batch_timeout;
+            let q_status = loop {
+                let qs = match self.remote_read_engine_reg(qreg::Q_STATUS) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        if let Some(peer) = self.remote_peer.as_mut() {
+                            peer.poisoned_in_flight = true;
+                        }
+                        return Err(err);
+                    }
+                };
+                if (qs & Q_STATUS_DONE) != 0 && (qs & Q_STATUS_BUSY) == 0 {
+                    break qs;
+                }
+                if Instant::now() >= deadline {
+                    if let Some(peer) = self.remote_peer.as_mut() {
+                        peer.poisoned_in_flight = true;
+                    }
+                    return Err(UramBarError::QueueTimeout { q_status: qs });
+                }
+                for _ in 0..32 {
+                    core::hint::spin_loop();
+                }
+            };
+
+            let status = self.remote_read_engine_reg(reg::STATUS)?;
+            if let Some(peer) = self.remote_peer.as_mut() {
+                peer.seq_next = ((status >> STATUS_SEQ_SHIFT) as u16).wrapping_add(1);
+                peer.poisoned_in_flight = false;
+            }
+            let q_errs = self.remote_read_engine_reg(qreg::Q_ERRS)?;
+            let n_done = (q_status >> Q_STATUS_DONE_SHIFT) as usize;
+            if (q_status & Q_STATUS_FETCH_ERR) != 0 {
+                return Err(UramBarError::QueueFault {
+                    q_status,
+                    status,
+                    q_errs,
+                });
+            }
+            for i in 0..n_done.min(slices.len()) {
+                let rec = QueueRecord(self.remote_read_engine_reg(qreg::RECORDS + 4 * i)?);
+                if !rec.done()
+                    || rec.error_bits() != 0
+                    || rec.seq() != seq_base.wrapping_add(i as u16)
+                {
+                    return Err(UramBarError::QueueRecordFault {
+                        job_index: i,
+                        record: rec.0,
+                    });
+                }
+            }
+            if (q_status & Q_STATUS_ERR) != 0
+                || n_done != slices.len()
+                || status_error_bits(status) != 0
+                || ((q_errs >> 2) & 0x3f) != 0
+            {
+                return Err(UramBarError::QueueFault {
+                    q_status,
+                    status,
+                    q_errs,
+                });
+            }
+
+            let rows_written = self.remote_read_engine_reg(reg::ROWS_WR)?;
+            let beats_written = self.remote_read_engine_reg(reg::BEATS_W)?;
+            let expected_rows = plan.total_out_floats as u64;
+            let expected_beats = plan.expected_weight_bytes / (FPGA_AXI_BEAT_BYTES as u64);
+            if u64::from(rows_written) != expected_rows
+                || u64::from(beats_written) != expected_beats
+            {
+                return Err(UramBarError::QueueCountMismatch {
+                    q_status,
+                    rows_written,
+                    expected_rows,
+                    beats_written,
+                    expected_beats,
+                });
+            }
+
+            // Pull Card #1's float result arena (`0x801C_0000`) across the 100G fiber into
+            // Card #0's mirror half (`0x801E_0000`) and read back via XDMA C2H!
+            self.remote_axi_read(
+                local_mirror_res_axi,
+                remote_res_axi,
+                plan.res_readback_end as u32,
+            )?;
+            self.c2h
+                .read_exact_at(
+                    &mut self.remote_res_scratch.as_mut_slice()[..plan.res_readback_end],
+                    u64::from(local_mirror_res_axi),
+                )
+                .map_err(|source| UramBarError::Io {
+                    context: "pread remote peer results from XDMA C2H UltraRAM Port B",
+                    source,
+                })?;
+            let res_buf = self.remote_res_scratch.as_slice();
+            let mut out_cursor = 0usize;
+            for (slice, &res_off) in slices.iter().zip(&plan.res_offsets) {
+                let raw_words = &res_buf[res_off..res_off + slice.rows * 4];
+                for (r, chunk) in raw_words.as_chunks::<4>().0.iter().enumerate() {
+                    results_out[out_cursor + r] = f32::from_le_bytes(*chunk);
+                }
+                out_cursor += slice.rows;
+            }
+
+            Ok(u64::from(self.remote_read_engine_reg(reg::CYC_TOTAL)?))
         }
     }
 
@@ -1186,7 +2363,27 @@ impl UramBarEngine {
     }
 
     #[must_use]
+    pub const fn has_remote_peer(&self) -> bool {
+        match self.0 {}
+    }
+
+    #[must_use]
+    pub const fn card_count(&self) -> usize {
+        match self.0 {}
+    }
+
+    #[must_use]
+    pub fn qsfp_link_status(&self) -> Option<(u32, u32)> {
+        match self.0 {}
+    }
+
+    #[must_use]
     pub const fn queue_depth(&self) -> usize {
+        match self.0 {}
+    }
+
+    #[must_use]
+    pub const fn remote_queue_depth(&self) -> Option<usize> {
         match self.0 {}
     }
 
@@ -1196,7 +2393,22 @@ impl UramBarEngine {
     }
 
     #[must_use]
+    pub const fn remote_job_columns(&self) -> Option<usize> {
+        match self.0 {}
+    }
+
+    #[must_use]
     pub const fn ddr4_used_bytes(&self) -> u64 {
+        match self.0 {}
+    }
+
+    #[must_use]
+    pub const fn remote_ddr4_used_bytes(&self) -> u64 {
+        match self.0 {}
+    }
+
+    #[must_use]
+    pub const fn total_pool_ddr4_used_bytes(&self) -> u64 {
         match self.0 {}
     }
 
@@ -1213,11 +2425,19 @@ impl UramBarEngine {
         match self.0 {}
     }
 
+    pub fn increment_remote_ddr4_expert_hits(&mut self, _hits: u64) {
+        match self.0 {}
+    }
+
     pub fn increment_uram_p2p_experts(&mut self, _streamed: u64) {
         match self.0 {}
     }
 
     pub fn fence_bar4_p2p_landing(&self, _word_offset: usize) -> Result<u32, UramBarError> {
+        match self.0 {}
+    }
+
+    pub fn forward_bar4_uram_to_remote(&mut self, _byte_len: usize) -> Result<(), UramBarError> {
         match self.0 {}
     }
 
@@ -1241,7 +2461,46 @@ impl UramBarEngine {
         match self.0 {}
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_upload_remote_ddr4_expert(
+        &mut self,
+        _gate_blocks: &[Iq4XsBlock],
+        _up_blocks: &[Iq4XsBlock],
+        _down_blocks: &[Iq4XsBlock],
+        _hidden: usize,
+        _inter: usize,
+    ) -> Result<Option<Ddr4ResidentExpert>, UramBarError> {
+        match self.0 {}
+    }
+
+    pub fn try_upload_ddr4_slice(
+        &mut self,
+        _blocks: &[Iq4XsBlock],
+        _nb: usize,
+        _rows: usize,
+    ) -> Result<Option<EngineWeightSlice>, UramBarError> {
+        match self.0 {}
+    }
+
+    pub fn try_upload_remote_ddr4_slice(
+        &mut self,
+        _blocks: &[Iq4XsBlock],
+        _nb: usize,
+        _rows: usize,
+    ) -> Result<Option<EngineWeightSlice>, UramBarError> {
+        match self.0 {}
+    }
+
     pub fn try_upload_prepacked_ddr4_expert(
+        &mut self,
+        _burst_record: &[u8],
+        _hidden: usize,
+        _inter: usize,
+    ) -> Result<Option<Ddr4ResidentExpert>, UramBarError> {
+        match self.0 {}
+    }
+
+    pub fn try_upload_remote_prepacked_ddr4_expert(
         &mut self,
         _burst_record: &[u8],
         _hidden: usize,
@@ -1260,6 +2519,21 @@ impl UramBarEngine {
     ) -> Result<(), UramBarError> {
         match self.0 {}
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_dual_k1_slices(
+        &mut self,
+        _local_slices: &[EngineWeightSlice],
+        _local_act_blocks: &[Q8KBlock],
+        _remote_slices: &[EngineWeightSlice],
+        _remote_act_blocks: &[Q8KBlock],
+        _nb: usize,
+        _per_job_act: bool,
+        _local_results_out: &mut [f32],
+        _remote_results_out: &mut [f32],
+    ) -> Result<(), UramBarError> {
+        match self.0 {}
+    }
 }
 
 #[cfg(test)]
@@ -1273,16 +2547,117 @@ mod tests {
     }
 
     #[test]
-    fn uram_slice_fits_three_544kib_expert_matrices() -> Result<(), UramBarError> {
+    fn uram_slice_fits_three_544kib_expert_matrices_per_card() -> Result<(), UramBarError> {
         let gate = EngineWeightSlice::in_uram(0x00_0000, 512, 8)?;
         let up = EngineWeightSlice::in_uram(0x08_8000, 512, 8)?;
         let down = EngineWeightSlice::in_uram(0x11_0000, 2048, 2)?;
+        assert_eq!(gate.card(), FpgaCardId::Local);
         assert_eq!(gate.axi_base(), 0x8000_0000);
         assert_eq!(up.axi_base(), 0x8008_8000);
         assert_eq!(down.axi_base(), 0x8011_0000);
         assert_eq!(down.byte_len(), 557_056);
-        // Overflowing into the staging region at 0x19_8000 is rejected.
+
+        let rgate = EngineWeightSlice::in_remote_uram(0x00_0000, 512, 8)?;
+        assert_eq!(rgate.card(), FpgaCardId::RemotePeer);
+        assert_eq!(rgate.axi_base(), 0x8000_0000);
+
+        // Overflowing into the staging region at 0x19_8000 is rejected on both cards.
         assert!(EngineWeightSlice::in_uram(0x11_1000, 2048, 2).is_err());
+        assert!(EngineWeightSlice::in_remote_uram(0x11_1000, 2048, 2).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dual_card_stage_encoder_enforces_card_firewall_and_partition_bounds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Dual-card BAR4 partition invariants: zero overlap between stream, local/remote stage,
+        // and local/remote result arenas.
+        assert_eq!(
+            URAM_STAGE_BAR4_OFFSET + URAM_DUAL_STAGE_HALF_BYTES,
+            URAM_REMOTE_STAGE_BAR4_OFFSET
+        );
+        assert_eq!(
+            URAM_REMOTE_STAGE_BAR4_OFFSET + URAM_DUAL_STAGE_HALF_BYTES,
+            URAM_RES_BAR4_OFFSET
+        );
+        assert_eq!(
+            URAM_RES_BAR4_OFFSET + URAM_DUAL_RES_HALF_BYTES,
+            URAM_REMOTE_RES_BAR4_OFFSET
+        );
+        assert_eq!(
+            URAM_REMOTE_RES_BAR4_OFFSET + URAM_DUAL_RES_HALF_BYTES,
+            URAM_TOTAL_BYTES
+        );
+        assert!(URAM_REMOTE_STAGE_BAR4_OFFSET.is_multiple_of(RES_ALIGN));
+        assert!(URAM_REMOTE_RES_BAR4_OFFSET.is_multiple_of(RES_ALIGN));
+
+        let loc_gate = EngineWeightSlice::in_uram(0x00_0000, 512, 8)?;
+        let loc_up = EngineWeightSlice::in_uram(0x08_8000, 512, 8)?;
+        let rem_gate = EngineWeightSlice::in_remote_uram(0x00_0000, 512, 8)?;
+        let rem_up = EngineWeightSlice::in_remote_uram(0x08_8000, 512, 8)?;
+
+        let zero_q8 = Q8KBlock::from_parts(0.25, [1; 256])?;
+        let acts = vec![zero_q8; 8];
+        let mut loc_stage = vec![0u8; URAM_DUAL_STAGE_HALF_BYTES];
+        let mut rem_stage = vec![0u8; URAM_DUAL_STAGE_HALF_BYTES];
+
+        let stage_axi = URAM_AXI_BASE + URAM_STAGE_BAR4_OFFSET as u32;
+        let res_axi = URAM_AXI_BASE + URAM_RES_BAR4_OFFSET as u32;
+
+        let loc_plan = encode_k1_stage_buffer(
+            FpgaCardId::Local,
+            &[loc_gate, loc_up],
+            &acts,
+            8,
+            false,
+            512,
+            10,
+            stage_axi,
+            URAM_DUAL_STAGE_HALF_BYTES,
+            res_axi,
+            URAM_DUAL_RES_HALF_BYTES,
+            1024,
+            &mut loc_stage,
+        )?;
+        let rem_plan = encode_k1_stage_buffer(
+            FpgaCardId::RemotePeer,
+            &[rem_gate, rem_up],
+            &acts,
+            8,
+            false,
+            512,
+            20,
+            stage_axi,
+            URAM_DUAL_STAGE_HALF_BYTES,
+            res_axi,
+            URAM_DUAL_RES_HALF_BYTES,
+            1024,
+            &mut rem_stage,
+        )?;
+        assert_eq!(loc_plan.stage_len, rem_plan.stage_len);
+        assert_eq!(loc_plan.res_offsets, vec![0, 4096]);
+        assert_eq!(loc_plan.res_readback_end, 4096 + 2048);
+
+        // Passing a RemotePeer weight slice to the Local queue encoder (or vice versa) MUST fail.
+        let cross_err = encode_k1_stage_buffer(
+            FpgaCardId::Local,
+            &[loc_gate, rem_up],
+            &acts,
+            8,
+            false,
+            512,
+            10,
+            stage_axi,
+            URAM_DUAL_STAGE_HALF_BYTES,
+            res_axi,
+            URAM_DUAL_RES_HALF_BYTES,
+            1024,
+            &mut loc_stage,
+        );
+        assert!(matches!(
+            cross_err,
+            Err(UramBarError::InvalidBatchGeometry(_))
+        ));
         Ok(())
     }
 
