@@ -181,8 +181,13 @@ impl GptPartition {
 
 #[cfg(any(test, target_pointer_width = "64"))]
 const fn doorbell_window_fits_bar0(db_stride: usize) -> bool {
-    // Queue IDs 0..=2 use doorbells 0..=5 at `0x1000 + idx * db_stride` (4 bytes each).
-    match db_stride.checked_mul(6) {
+    doorbell_window_fits_queues(db_stride, 2)
+}
+
+#[cfg(any(test, target_pointer_width = "64"))]
+const fn doorbell_window_fits_queues(db_stride: usize, max_qid: u16) -> bool {
+    let doorbells = 2 * (max_qid as usize + 1);
+    match db_stride.checked_mul(doorbells) {
         Some(span) => match 0x1000usize.checked_add(span) {
             Some(end) => end <= BAR0_MAP_BYTES,
             None => false,
@@ -296,7 +301,7 @@ mod linux64 {
     use std::os::unix::fs::FileExt;
     use std::path::Path;
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -643,9 +648,19 @@ mod linux64 {
         }
     }
 
-    /// Userspace NVMe controller owning an unbound PCIe NVMe endpoint with dual I/O queues:
-    /// `QID=1` for `StoreBank` host [`RecordSource`] reads and `QID=2` for zero-copy
-    /// Peer-to-Peer `BAR4` UltraRAM expert streaming.
+    const MAX_EXTRA_HOST_QUEUES: u16 = 3;
+
+    struct ExtraHostQueue {
+        qid: u16,
+        huge: RawMmap,
+        huge_phys: u64,
+        queue: Mutex<NvmeQueue>,
+    }
+
+    /// Userspace NVMe controller owning an unbound PCIe NVMe endpoint with multi-queue host I/O
+    /// (`QID=1` plus up to three extra mlocked hugepage queues `QID=3..=5` for parallel
+    /// `StoreBank` [`RecordSource`] fills) and dedicated `QID=2` for zero-copy Peer-to-Peer
+    /// `BAR4` UltraRAM expert streaming.
     pub struct NvmeP2pController {
         bdf: String,
         model_name: String,
@@ -660,6 +675,8 @@ mod linux64 {
         fbxs_layout: StoreLayout,
         admin_q: Mutex<NvmeQueue>,
         host_q1: Mutex<NvmeQueue>,
+        extra_host_queues: Vec<ExtraHostQueue>,
+        host_rr: AtomicUsize,
         p2p_q2: Mutex<NvmeQueue>,
         host_records: AtomicU64,
         host_bytes: AtomicU64,
@@ -676,6 +693,7 @@ mod linux64 {
                 .field("model", &self.model_name)
                 .field("lba_bytes", &self.lba_bytes)
                 .field("max_transfer_bytes", &self.max_transfer_bytes)
+                .field("host_queues", &self.host_queue_count())
                 .field("stats", &self.stats())
                 .finish()
         }
@@ -865,9 +883,13 @@ mod linux64 {
             }
             let lba_bytes = 1usize << lbads;
 
-            // 3. Request >= 2 I/O SQs and >= 2 I/O CQs (Feature 0x07 = Number of Queues), best-effort.
-            let _ =
-                submit_admin_set_num_queues(&mut admin, disarm_guard.bar0, disarm_guard.huge, 2);
+            // 3. Request up to 5 I/O SQs and 5 I/O CQs (QID=1,3,4,5 host + QID=2 P2P), best-effort.
+            let _ = submit_admin_set_num_queues(
+                &mut admin,
+                disarm_guard.bar0,
+                disarm_guard.huge,
+                2 + MAX_EXTRA_HOST_QUEUES,
+            );
 
             // 4. Create I/O CQ 1 + SQ 1 (host reads) and I/O CQ 2 + SQ 2 (BAR4 P2P reads).
             submit_admin_create_io_cq(
@@ -950,6 +972,60 @@ mod linux64 {
                 max_transfer_bytes,
             )?;
             first_layout_difference(&k3xs_layout, &fbxs_layout).map_err(NvmeP2pError::Store)?;
+
+            // 7. Best-effort bring up extra independent host I/O queues (`QID=3..=5`), each with
+            //    its own mlocked 2 MiB hugepage so multi-threaded `StoreBank` fills issue parallel
+            //    NVMe bursts and parallel copies without contending on `QID=1`.
+            let mut extra_host_queues = Vec::with_capacity(usize::from(MAX_EXTRA_HOST_QUEUES));
+            for idx in 0..MAX_EXTRA_HOST_QUEUES {
+                let qid = 3 + idx;
+                if !doorbell_window_fits_queues(db_stride, qid) {
+                    break;
+                }
+                let Ok((ex_huge, ex_phys)) = RawMmap::map_hugepage_2m() else {
+                    break;
+                };
+                if submit_admin_create_io_cq(
+                    &mut admin,
+                    disarm_guard.bar0,
+                    disarm_guard.huge,
+                    qid,
+                    QUEUE_DEPTH,
+                    ex_phys + OFF_IOCQ1 as u64,
+                )
+                .is_err()
+                {
+                    break;
+                }
+                if submit_admin_create_io_sq(
+                    &mut admin,
+                    disarm_guard.bar0,
+                    disarm_guard.huge,
+                    qid,
+                    qid,
+                    QUEUE_DEPTH,
+                    ex_phys + OFF_IOSQ1 as u64,
+                )
+                .is_err()
+                {
+                    let _ = submit_admin_delete_io_queue(
+                        &mut admin,
+                        disarm_guard.bar0,
+                        disarm_guard.huge,
+                        ADMIN_DELETE_IO_CQ,
+                        qid,
+                    );
+                    break;
+                }
+                let q = NvmeQueue::new(qid, OFF_IOSQ1, OFF_IOCQ1, OFF_PRP_Q1, db_stride);
+                extra_host_queues.push(ExtraHostQueue {
+                    qid,
+                    huge: ex_huge,
+                    huge_phys: ex_phys,
+                    queue: Mutex::new(q),
+                });
+            }
+
             disarm_guard.armed = false;
             drop(disarm_guard);
 
@@ -967,6 +1043,8 @@ mod linux64 {
                 fbxs_layout,
                 admin_q: Mutex::new(admin),
                 host_q1: Mutex::new(host_q1),
+                extra_host_queues,
+                host_rr: AtomicUsize::new(0),
                 p2p_q2: Mutex::new(p2p_q2),
                 host_records: AtomicU64::new(0),
                 host_bytes: AtomicU64::new(0),
@@ -985,6 +1063,17 @@ mod linux64 {
         #[must_use]
         pub fn model_name(&self) -> &str {
             &self.model_name
+        }
+
+        /// Number of active parallel host `StoreBank` I/O queues (`1..=4`).
+        #[must_use]
+        pub fn host_queue_count(&self) -> usize {
+            1 + self.extra_host_queues.len()
+        }
+
+        #[must_use]
+        pub const fn lba_bytes(&self) -> usize {
+            self.lba_bytes
         }
 
         #[must_use]
@@ -1072,16 +1161,56 @@ mod linux64 {
             bar4_offset: usize,
             bar4_window_bytes: usize,
         ) -> Result<usize, NvmeP2pError> {
-            let t0 = Instant::now();
             let rec = self
                 .fbxs_layout
                 .record(layer, expert)
                 .map_err(NvmeP2pError::Store)?;
             let len = usize::try_from(rec.bytes())
                 .map_err(|_| NvmeP2pError::Store(StoreError::SizeOverflow))?;
-            if !bar4_offset.is_multiple_of(PAGE_4K)
+            self.stream_expert_span_to_bar4(
+                layer,
+                expert,
+                0,
+                len,
+                bar4_bus_addr,
+                bar4_offset,
+                bar4_window_bytes,
+                true,
+            )
+        }
+
+        /// Streams an LBA- and 4 KiB-aligned sub-span `[record_byte_offset .. record_byte_offset +
+        /// span_bytes)` of expert `(layer, expert)` from `"fwe-fpga-burst"` directly Peer-to-Peer
+        /// into `bar4_bus_addr + bar4_offset` on `QID=2`, enabling sub-expert matrix pipelining
+        /// across dual-port UltraRAM and `100G` optical forwarding.
+        #[allow(clippy::too_many_arguments)]
+        pub fn stream_expert_span_to_bar4(
+            &self,
+            layer: u32,
+            expert: u32,
+            record_byte_offset: usize,
+            span_bytes: usize,
+            bar4_bus_addr: u64,
+            bar4_offset: usize,
+            bar4_window_bytes: usize,
+            count_expert: bool,
+        ) -> Result<usize, NvmeP2pError> {
+            let t0 = Instant::now();
+            let rec = self
+                .fbxs_layout
+                .record(layer, expert)
+                .map_err(NvmeP2pError::Store)?;
+            let rec_len = usize::try_from(rec.bytes())
+                .map_err(|_| NvmeP2pError::Store(StoreError::SizeOverflow))?;
+            if span_bytes == 0
+                || !record_byte_offset.is_multiple_of(self.lba_bytes)
+                || !span_bytes.is_multiple_of(self.lba_bytes)
+                || record_byte_offset
+                    .checked_add(span_bytes)
+                    .is_none_or(|end| end > rec_len)
+                || !bar4_offset.is_multiple_of(PAGE_4K)
                 || bar4_offset
-                    .checked_add(len)
+                    .checked_add(span_bytes)
                     .is_none_or(|end| end > bar4_window_bytes)
             {
                 return Err(NvmeP2pError::Store(StoreError::BadRequest {
@@ -1089,7 +1218,8 @@ mod linux64 {
                     expert,
                 }));
             }
-            let start_lba = self.fbxs_part.first_lba + rec.offset() / (self.lba_bytes as u64);
+            let start_lba = self.fbxs_part.first_lba
+                + (rec.offset() + record_byte_offset as u64) / (self.lba_bytes as u64);
             let dst_bus = bar4_bus_addr + (bar4_offset as u64);
             {
                 let mut q2 = self.p2p_q2.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1099,7 +1229,7 @@ mod linux64 {
                     &self.huge,
                     self.huge_phys,
                     start_lba,
-                    len,
+                    span_bytes,
                     dst_bus,
                     self.lba_bytes,
                     self.max_transfer_bytes,
@@ -1107,32 +1237,73 @@ mod linux64 {
                 )?;
             }
             let elapsed_ns = t0.elapsed().as_nanos() as u64;
-            self.p2p_experts.fetch_add(1, Ordering::Relaxed);
-            self.p2p_bytes.fetch_add(len as u64, Ordering::Relaxed);
-            self.p2p_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
-            Ok(len)
-        }
-    }
-
-    impl RecordSource for NvmeP2pController {
-        fn read_record(
-            &self,
-            layer: u32,
-            expert: u32,
-            dst: &mut [u8],
-        ) -> Result<(), ExpertStoreIoError> {
-            let t0 = Instant::now();
-            let rec = self.k3xs_layout.record(layer, expert)?;
-            let len = usize::try_from(rec.bytes())?;
-            if dst.len() != len || len > STAGE_BUF_BYTES {
-                return Err(ExpertStoreIoError::Store(StoreError::BadRequest {
-                    layer,
-                    expert,
-                }));
+            if count_expert {
+                self.p2p_experts.fetch_add(1, Ordering::Relaxed);
             }
-            let start_lba = self.k3xs_part.first_lba + rec.offset() / (self.lba_bytes as u64);
-            {
+            self.p2p_bytes
+                .fetch_add(span_bytes as u64, Ordering::Relaxed);
+            self.p2p_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+            Ok(span_bytes)
+        }
+
+        fn read_host_lba_span(&self, start_lba: u64, dst: &mut [u8]) -> Result<u64, NvmeP2pError> {
+            let len = dst.len();
+            let n_host = 1 + self.extra_host_queues.len();
+            let start_slot = self.host_rr.fetch_add(1, Ordering::Relaxed) % n_host;
+
+            for step in 0..n_host {
+                let slot = (start_slot + step) % n_host;
+                if slot == 0 {
+                    if let Ok(mut q1) = self.host_q1.try_lock() {
+                        let t0 = Instant::now();
+                        read_lba_span_pipelined(
+                            &mut q1,
+                            &self.bar0,
+                            &self.huge,
+                            self.huge_phys,
+                            start_lba,
+                            len,
+                            self.huge_phys + OFF_STAGE_BUF as u64,
+                            self.lba_bytes,
+                            self.max_transfer_bytes,
+                            "NVMe host K3XS RecordSource read",
+                        )?;
+                        // SAFETY: `OFF_STAGE_BUF + len <= HUGEPAGE_BYTES` and `q1` lock is held.
+                        let staged = unsafe {
+                            core::slice::from_raw_parts(self.huge.ptr.add(OFF_STAGE_BUF), len)
+                        };
+                        dst.copy_from_slice(staged);
+                        return Ok(t0.elapsed().as_nanos() as u64);
+                    }
+                } else {
+                    let ex = &self.extra_host_queues[slot - 1];
+                    if let Ok(mut qx) = ex.queue.try_lock() {
+                        let t0 = Instant::now();
+                        read_lba_span_pipelined(
+                            &mut qx,
+                            &self.bar0,
+                            &ex.huge,
+                            ex.huge_phys,
+                            start_lba,
+                            len,
+                            ex.huge_phys + OFF_STAGE_BUF as u64,
+                            self.lba_bytes,
+                            self.max_transfer_bytes,
+                            "NVMe host K3XS RecordSource read",
+                        )?;
+                        // SAFETY: `OFF_STAGE_BUF + len <= HUGEPAGE_BYTES` and `qx` lock is held.
+                        let staged = unsafe {
+                            core::slice::from_raw_parts(ex.huge.ptr.add(OFF_STAGE_BUF), len)
+                        };
+                        dst.copy_from_slice(staged);
+                        return Ok(t0.elapsed().as_nanos() as u64);
+                    }
+                }
+            }
+
+            if start_slot == 0 {
                 let mut q1 = self.host_q1.lock().unwrap_or_else(PoisonError::into_inner);
+                let t0 = Instant::now();
                 read_lba_span_pipelined(
                     &mut q1,
                     &self.bar0,
@@ -1143,31 +1314,94 @@ mod linux64 {
                     self.huge_phys + OFF_STAGE_BUF as u64,
                     self.lba_bytes,
                     self.max_transfer_bytes,
-                    "NVMe QID=1 K3XS RecordSource read",
-                )
-                .map_err(|err| ExpertStoreIoError::Io(std::io::Error::other(err.to_string())))?;
+                    "NVMe host K3XS RecordSource read",
+                )?;
                 // SAFETY: `OFF_STAGE_BUF + len <= HUGEPAGE_BYTES` and `q1` lock is held.
                 let staged =
                     unsafe { core::slice::from_raw_parts(self.huge.ptr.add(OFF_STAGE_BUF), len) };
                 dst.copy_from_slice(staged);
+                Ok(t0.elapsed().as_nanos() as u64)
+            } else {
+                let ex = &self.extra_host_queues[start_slot - 1];
+                let mut qx = ex.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                let t0 = Instant::now();
+                read_lba_span_pipelined(
+                    &mut qx,
+                    &self.bar0,
+                    &ex.huge,
+                    ex.huge_phys,
+                    start_lba,
+                    len,
+                    ex.huge_phys + OFF_STAGE_BUF as u64,
+                    self.lba_bytes,
+                    self.max_transfer_bytes,
+                    "NVMe host K3XS RecordSource read",
+                )?;
+                // SAFETY: `OFF_STAGE_BUF + len <= HUGEPAGE_BYTES` and `qx` lock is held.
+                let staged =
+                    unsafe { core::slice::from_raw_parts(ex.huge.ptr.add(OFF_STAGE_BUF), len) };
+                dst.copy_from_slice(staged);
+                Ok(t0.elapsed().as_nanos() as u64)
             }
-            let elapsed_ns = t0.elapsed().as_nanos() as u64;
+        }
+    }
+
+    impl RecordSource for NvmeP2pController {
+        fn read_record(
+            &self,
+            layer: u32,
+            expert: u32,
+            dst: &mut [u8],
+        ) -> Result<(), ExpertStoreIoError> {
+            let rec = self.k3xs_layout.record(layer, expert)?;
+            let len = usize::try_from(rec.bytes())?;
+            if dst.len() != len || len > STAGE_BUF_BYTES {
+                return Err(ExpertStoreIoError::Store(StoreError::BadRequest {
+                    layer,
+                    expert,
+                }));
+            }
+            let start_lba = self.k3xs_part.first_lba + rec.offset() / (self.lba_bytes as u64);
+            let active_ns = self
+                .read_host_lba_span(start_lba, dst)
+                .map_err(|err| ExpertStoreIoError::Io(std::io::Error::other(err.to_string())))?;
             self.host_records.fetch_add(1, Ordering::Relaxed);
             self.host_bytes.fetch_add(len as u64, Ordering::Relaxed);
-            self.host_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
+            self.host_ns.fetch_add(active_ns, Ordering::Relaxed);
             Ok(())
         }
     }
 
     impl Drop for NvmeP2pController {
         fn drop(&mut self) {
-            // 1. Delete I/O SQs and CQs cleanly via Admin Queue if neither I/O queue was poisoned.
+            // 1. Delete I/O SQs and CQs cleanly via Admin Queue if no I/O queue was poisoned.
             let q1_poisoned = self.host_q1.lock().map(|q| q.poisoned).unwrap_or(true);
             let q2_poisoned = self.p2p_q2.lock().map(|q| q.poisoned).unwrap_or(true);
+            let extra_poisoned = self
+                .extra_host_queues
+                .iter()
+                .any(|ex| ex.queue.lock().map(|q| q.poisoned).unwrap_or(true));
             if !q1_poisoned
                 && !q2_poisoned
+                && !extra_poisoned
                 && let Ok(mut admin) = self.admin_q.lock()
             {
+                for ex in self.extra_host_queues.iter().rev() {
+                    let _ = submit_admin_delete_io_queue(
+                        &mut admin,
+                        &self.bar0,
+                        &self.huge,
+                        ADMIN_DELETE_IO_SQ,
+                        ex.qid,
+                    );
+                    let _ = submit_admin_delete_io_queue(
+                        &mut admin,
+                        &self.bar0,
+                        &self.huge,
+                        ADMIN_DELETE_IO_CQ,
+                        ex.qid,
+                    );
+                }
                 let _ = submit_admin_delete_io_queue(
                     &mut admin,
                     &self.bar0,
@@ -1211,9 +1445,14 @@ mod linux64 {
             }
 
             // 3. Disable `CC.EN = 0`, wait for `CSTS.RDY == 0`, and clear PCI Bus Master Enable
-            //    BEFORE `self.huge` is unmapped (leaking `self.huge` if hardware cannot be fenced).
+            //    BEFORE any hugepage is unmapped (leaking every hugepage if hardware cannot be fenced).
             let safe_to_rebind =
                 disarm_controller_before_huge_munmap(&self.bdf, &self.bar0, &mut self.huge);
+            if !safe_to_rebind {
+                for ex in &mut self.extra_host_queues {
+                    ex.huge.leak();
+                }
+            }
 
             // 4. Unmap BAR0 before rebinding `nvme.ko` so the kernel driver owns BAR0 cleanly.
             if !self.bar0.ptr.is_null() && self.bar0.len > 0 {
@@ -1740,7 +1979,17 @@ impl NvmeP2pController {
     }
 
     #[must_use]
+    pub fn host_queue_count(&self) -> usize {
+        match self.0 {}
+    }
+
+    #[must_use]
     pub const fn k3xs_layout(&self) -> &StoreLayout {
+        match self.0 {}
+    }
+
+    #[must_use]
+    pub const fn lba_bytes(&self) -> usize {
         match self.0 {}
     }
 
@@ -1774,6 +2023,21 @@ impl NvmeP2pController {
         _bar4_bus_addr: u64,
         _bar4_offset: usize,
         _bar4_window_bytes: usize,
+    ) -> Result<usize, NvmeP2pError> {
+        match self.0 {}
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_expert_span_to_bar4(
+        &self,
+        _layer: u32,
+        _expert: u32,
+        _record_byte_offset: usize,
+        _span_bytes: usize,
+        _bar4_bus_addr: u64,
+        _bar4_offset: usize,
+        _bar4_window_bytes: usize,
+        _count_expert: bool,
     ) -> Result<usize, NvmeP2pError> {
         match self.0 {}
     }

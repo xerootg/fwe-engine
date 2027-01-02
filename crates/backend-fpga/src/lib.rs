@@ -23,6 +23,7 @@ use fwe_core::quant::{Iq4XsBlock, Q8KBlock};
 use fwe_core::tensor::{ColumnBatch, DeviceKind, MAX_BATCH_COLUMNS, WeightFormat};
 
 use crate::job::{BatchLayout, run_column_chunks, scatter_batch, simulate_job};
+pub use crate::worker::pin_current_thread_to_cpu;
 use crate::worker::{AsyncFpgaWorker, WorkerExecutor};
 
 pub use format::{

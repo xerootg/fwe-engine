@@ -30,6 +30,11 @@ pub const KVALUES_IQ4NL: [i8; 16] = [
 ];
 
 /// Validated IQ4_XS super-block (256 weights, 136 bytes).
+///
+/// `#[repr(C)]` matches the canonical 136-byte GGML little-endian wire layout (`d_f16` at `0..2`,
+/// `scales_h` at `2..4`, `scales_l` at `4..8`, `qs` at `8..136`, alignment `2`), allowing
+/// zero-copy aligned record views on little-endian hosts.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Iq4XsBlock {
     d_f16: u16,
@@ -37,6 +42,9 @@ pub struct Iq4XsBlock {
     scales_l: [u8; 4],
     qs: [u8; 128],
 }
+
+const _: () = assert!(core::mem::size_of::<Iq4XsBlock>() == IQ4_XS_BLOCK_BYTES);
+const _: () = assert!(core::mem::align_of::<Iq4XsBlock>() <= 2);
 
 impl Iq4XsBlock {
     /// Constructs a super-block from its exact wire components.

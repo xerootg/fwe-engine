@@ -56,15 +56,30 @@ pub fn active_cpu_kernel_label() -> &'static str {
 /// Quantized 3D MoE expert projection (`[in_dim, out_dim, num_experts]`) slice view.
 #[derive(Debug, Clone, Copy)]
 pub enum MoeExpertMatrix<'a> {
-    /// IQ4_XS super-block stream paired with pre-quantized Q8_K activations.
+    /// Contiguous IQ4_XS super-block stream paired with pre-quantized Q8_K activations.
     Iq4Xs {
         blocks: &'a [Iq4XsBlock],
         sb_per_row: usize,
     },
-    /// Raw GGML mixed-quantized byte stream paired with F32 activations.
+    /// Zero-copy per-expert byte-record slices containing 2-byte-aligned little-endian IQ4_XS
+    /// super-blocks starting at `byte_offset` inside each record.
+    Iq4XsRecords {
+        records: &'a [&'a [u8]],
+        byte_offset: usize,
+        sb_per_row: usize,
+    },
+    /// Contiguous raw GGML mixed-quantized byte stream paired with F32 activations.
     Mixed {
         qtype: QuantType,
         raw: &'a [u8],
+        row_bytes: usize,
+    },
+    /// Zero-copy per-expert byte-record slices containing raw GGML mixed-quantized rows starting
+    /// at `byte_offset` inside each record.
+    MixedRecords {
+        qtype: QuantType,
+        records: &'a [&'a [u8]],
+        byte_offset: usize,
         row_bytes: usize,
     },
 }
@@ -481,6 +496,93 @@ impl CpuBackend {
             hidden_q8k,
             self.use_avx2,
             out,
+        )
+    }
+
+    /// Executes K-column expert-grouped MoE `gate + up + SwiGLU` across a subset of routed slots
+    /// (`group_slots.len() <= k * top_k`), writing only those slots of `hidden_out[slot * ff + r]`
+    /// while another accelerator computes the remaining slots concurrently.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_moe_subset_gate_up_swiglu(
+        &mut self,
+        gate_mat: MoeExpertMatrix<'_>,
+        gate_expert_rows: usize,
+        gate_row_offset: usize,
+        up_mat: MoeExpertMatrix<'_>,
+        up_expert_rows: usize,
+        up_row_offset: usize,
+        in_dim: usize,
+        ff: usize,
+        num_experts: usize,
+        k: usize,
+        top_k: usize,
+        unique_experts: &[usize],
+        group_offsets: &[usize],
+        group_slots: &[usize],
+        slot_cols: &[u32],
+        x_f32: &[f32],
+        x_q8k: Option<&[Q8KBlock]>,
+        hidden_out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        self.pool.execute_moe_subset_gate_up_swiglu(
+            gate_mat,
+            gate_expert_rows,
+            gate_row_offset,
+            up_mat,
+            up_expert_rows,
+            up_row_offset,
+            in_dim,
+            ff,
+            num_experts,
+            k,
+            top_k,
+            unique_experts,
+            group_offsets,
+            group_slots,
+            slot_cols,
+            x_f32,
+            x_q8k,
+            self.use_avx2,
+            hidden_out,
+        )
+    }
+
+    /// Executes K-column expert-grouped MoE `down` projection across a subset of routed slots
+    /// (`group_slots.len() <= k * top_k`), writing unweighted `slot_down_out[slot * out_dim + row]`
+    /// for each slot in `group_slots` so the caller can reduce all `0..top_k` slots per column in
+    /// exact router order after co-scheduled FPGA slots complete.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_moe_subset_down_slots(
+        &mut self,
+        down_mat: MoeExpertMatrix<'_>,
+        ff: usize,
+        out_dim: usize,
+        num_experts: usize,
+        k: usize,
+        top_k: usize,
+        unique_experts: &[usize],
+        group_offsets: &[usize],
+        group_slots: &[usize],
+        slot_ids: &[u32],
+        hidden_f32: &[f32],
+        hidden_q8k: Option<&[Q8KBlock]>,
+        slot_down_out: &mut [f32],
+    ) -> Result<(), BackendError> {
+        self.pool.execute_moe_subset_down_slots(
+            down_mat,
+            ff,
+            out_dim,
+            num_experts,
+            k,
+            top_k,
+            unique_experts,
+            group_offsets,
+            group_slots,
+            slot_ids,
+            hidden_f32,
+            hidden_q8k,
+            self.use_avx2,
+            slot_down_out,
         )
     }
     /// Calls `f(i, &mut items[i])` once per item, spreading items over the worker pool.

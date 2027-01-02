@@ -197,7 +197,7 @@ fn print_usage() {
     );
     println!("  generate <path.gguf|bundle-dir> {GENERATE_ARGS}");
     println!(
-        "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [(-cram | --cache-ram) MIB] [--cache-disk DIR [--cache-disk-mib MIB] [--cache-disk-min-free-pct PCT] [--cache-disk-queue N] [--cache-disk-stream-mib MIB]] [--parallel N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
+        "  serve <path.gguf|bundle-dir> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--fpga-dev /dev/xdma0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--fpga-sram-only] [--use-mtp] [--no-cuda-qsa] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [(-cram | --cache-ram) MIB] [--cache-disk DIR [--cache-disk-mib MIB] [--cache-disk-min-free-pct PCT] [--cache-disk-queue N] [--cache-disk-stream-mib MIB]] [--parallel N] [--api-key-env VAR] [--static-dir DIR] [--default-max-tokens N]"
     );
     println!(
         "  --fpga-share: Qwen3.8, share of each dense FFN matrix's rows (default 0.08); Qwen4, share of each routed expert's gate and up rows (default 0.06)"
@@ -1133,7 +1133,7 @@ pub(crate) fn cmd_generate(args: &[String]) -> Result<(), Box<dyn std::error::Er
 /// text. `print_usage` prints it as the tail of the `generate` line (whose positional part
 /// also advertises model bundles), and `generate_usage` prints it in the errors that refuse
 /// the subcommand's arguments (where the checkpoint has not been opened yet).
-const GENERATE_ARGS: &str = "(--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru] [--expert-lfu-half-life N] [--expert-second-chance N] [--expert-snapshot <bank.k3sn> [--expert-snapshot-every SECS]] [--expert-reserve-mib N [--expert-valve-floor 0..=100] [--expert-valve-interval-ms MS] [--expert-valve-regrow-secs S]]]";
+const GENERATE_ARGS: &str = "(--prompt <text> | --prompt-ids <id,...>) [--max-tokens N] [--threads N] [--max-seq-len N] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--fpga-sram-only] [--use-mtp] [--no-cuda-qsa] [--spec-draft-max N] [--spec-ngram N] [--ignore-eos] [--print-ids] [--logits-fnv] [--stage-digests] [--profile] [--call-trace calls.csv] [--mmap-release-after-use] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru] [--expert-lfu-half-life N] [--expert-second-chance N] [--expert-snapshot <bank.k3sn> [--expert-snapshot-every SECS]] [--expert-reserve-mib N [--expert-valve-floor 0..=100] [--expert-valve-interval-ms MS] [--expert-valve-regrow-secs S]]]";
 
 /// How `fwe generate` is called, for the errors that refuse its arguments.
 fn generate_usage() -> String {
@@ -1160,6 +1160,7 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     let mut fpga_cpu: Option<usize> = None;
     let mut fpga_max_k: Option<usize> = None;
     let mut fpga_prefill = true;
+    let mut fpga_sram_only = false;
     let mut use_mtp = false;
     let mut no_cuda_qsa = false;
     let mut spec_draft_max: Option<usize> = None;
@@ -1273,6 +1274,9 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
             }
             "--no-fpga-prefill" => {
                 fpga_prefill = false;
+            }
+            "--fpga-sram-only" => {
+                fpga_sram_only = true;
             }
             "--use-mtp" => {
                 use_mtp = true;
@@ -1482,9 +1486,15 @@ pub(crate) fn run_generate(args: &[String]) -> Result<GenerateReport, Box<dyn st
     if fpga_bdf.is_some() && fpga_dev.is_none() {
         return Err("`--fpga-bdf` requires `--fpga-dev`".into());
     }
-    let fpga_cfg =
-        FpgaSplitConfig::from_cli_args(fpga_dev, fpga_share, fpga_cpu, fpga_max_k, fpga_prefill)?
-            .map(|cfg| cfg.with_pci_bdf(fpga_bdf));
+    let fpga_cfg = FpgaSplitConfig::from_cli_args(
+        fpga_dev,
+        fpga_share,
+        fpga_cpu,
+        fpga_max_k,
+        fpga_prefill,
+        fpga_sram_only,
+    )?
+    .map(|cfg| cfg.with_pci_bdf(fpga_bdf));
     if nvme_p2p_model.is_some() && nvme_p2p.is_none() {
         return Err("`--nvme-p2p-model` requires `--nvme-p2p <bdf>`".into());
     }
@@ -3848,6 +3858,70 @@ fn cmd_verify_fpga(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                                         rem_uram_out[r].to_bits()
                                     )
                                     .into());
+                                }
+                            }
+                        }
+
+                        // Also verify asynchronous span forwarding + multi-column (`K = 1..=K_MAX`)
+                        // dual-card UltraRAM execution with distinct weights on Local (`fpga_w`)
+                        // and RemotePeer (`cpu_w`, when `rem_n == fpga_n`).
+                        if rem_n == fpga_n {
+                            let mut rem_burst = vec![0u8; uram_burst_len];
+                            fwe_backend_fpga::repack_iq4_xs_burst_4row(
+                                cpu_w,
+                                sb,
+                                rem_n,
+                                &mut rem_burst,
+                            )?;
+                            uram_eng.write_bar4_fenced(0, &rem_burst)?;
+                            uram_eng.start_forward_bar4_uram_span_to_remote(
+                                0,
+                                0,
+                                uram_burst_len,
+                            )?;
+                            uram_eng.finish_forward_bar4_uram_to_remote()?;
+                            uram_eng.write_bar4_fenced(0, &burst_bytes)?;
+
+                            let dual_k_max = uram_eng
+                                .job_columns()
+                                .min(uram_eng.remote_job_columns().unwrap_or(1))
+                                .min(MAX_VERIFY_COLUMNS);
+                            let mut loc_k_out = vec![0.0_f32; fpga_n * dual_k_max];
+                            let mut rem_k_out = vec![0.0_f32; rem_n * dual_k_max];
+                            for k_cols in 1..=dual_k_max {
+                                loc_k_out[..fpga_n * k_cols].fill(f32::NAN);
+                                rem_k_out[..rem_n * k_cols].fill(f32::NAN);
+                                uram_eng.execute_dual_slices(
+                                    &[loc_uram_slice],
+                                    &acts[..k_cols * sb],
+                                    k_cols,
+                                    &[rem_uram_slice],
+                                    &acts[..k_cols * sb],
+                                    k_cols,
+                                    sb,
+                                    false,
+                                    &mut loc_k_out[..fpga_n * k_cols],
+                                    &mut rem_k_out[..rem_n * k_cols],
+                                )?;
+                                for r in 0..fpga_n {
+                                    for c in 0..k_cols {
+                                        let e_loc = expected[c * rows + r];
+                                        let a_loc = loc_k_out[r * k_cols + c];
+                                        let e_rem = expected[c * rows + fpga_n + r];
+                                        let a_rem = rem_k_out[r * k_cols + c];
+                                        if a_loc.to_bits() != e_loc.to_bits()
+                                            || a_rem.to_bits() != e_rem.to_bits()
+                                        {
+                                            return Err(format!(
+                                                "Dual-FPGA 100G UltraRAM K={k_cols} mismatch at row={r}, col={c}: loc=0x{:08x} (want 0x{:08x}), rem=0x{:08x} (want 0x{:08x})",
+                                                a_loc.to_bits(),
+                                                e_loc.to_bits(),
+                                                a_rem.to_bits(),
+                                                e_rem.to_bits(),
+                                            )
+                                            .into());
+                                        }
+                                    }
                                 }
                             }
                         }

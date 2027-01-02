@@ -58,6 +58,7 @@ pub enum Qwen4GgufError {
     NonFiniteTensor(String),
     DimensionOverflow,
     Fpga(MoeFpgaError),
+    UnsupportedFpgaSramOnly,
 }
 
 impl fmt::Display for Qwen4GgufError {
@@ -82,6 +83,10 @@ impl fmt::Display for Qwen4GgufError {
             }
             Self::DimensionOverflow => write!(f, "Qwen4 dimension arithmetic overflow"),
             Self::Fpga(err) => write!(f, "{err}"),
+            Self::UnsupportedFpgaSramOnly => write!(
+                f,
+                "`--fpga-sram-only` requires `qwen3next` BAR4 UltraRAM streaming (`--nvme-p2p`)"
+            ),
         }
     }
 }
@@ -1364,6 +1369,9 @@ impl Qwen4GgufModel {
         cuda_state: Option<CudaStateConfig>,
         fpga_cfg: Option<&FpgaSplitConfig>,
     ) -> Result<Self, Qwen4GgufError> {
+        if fpga_cfg.is_some_and(FpgaSplitConfig::sram_only) {
+            return Err(Qwen4GgufError::UnsupportedFpgaSramOnly);
+        }
         let config = gguf.extract_qwen4_config().map_err(Qwen4GgufError::Gguf)?;
         let h = config.hidden_size();
         let hc = config.hyper_connection().count();
