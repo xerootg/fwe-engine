@@ -1354,7 +1354,6 @@ int main(int argc, char** argv) {
                     "-std=c++20",
                     "-O2",
                     "-ffp-contract=off",
-                    "-pthread",
                     "-Wall",
                     "-Wextra",
                     "-Wno-unknown-pragmas",
@@ -2029,7 +2028,6 @@ int main(int argc, char** argv) {
                     "-std=c++20",
                     "-O2",
                     "-ffp-contract=off",
-                    "-pthread",
                     "-Wall",
                     "-Wextra",
                     "-Wno-unknown-pragmas",
@@ -2584,7 +2582,6 @@ int main(int argc, char** argv) {
                     "-std=c++20",
                     "-O2",
                     "-ffp-contract=off",
-                    "-pthread",
                     "-Wall",
                     "-Wextra",
                     "-Wno-unknown-pragmas",
@@ -3469,7 +3466,6 @@ int main(int argc, char** argv) {
                     "-std=c++20",
                     "-O2",
                     "-ffp-contract=off",
-                    "-pthread",
                     "-Wall",
                     "-Wextra",
                     "-Wno-unknown-pragmas",
@@ -5393,7 +5389,6 @@ int main(int argc, char** argv) {
                     "-std=c++20",
                     "-O2",
                     "-ffp-contract=off",
-                    "-pthread",
                     "-Wall",
                     "-Wextra",
                     "-Wno-unknown-pragmas",
@@ -6181,7 +6176,6 @@ int main(int argc, char** argv) {
                     "-std=c++20",
                     "-O2",
                     "-ffp-contract=off",
-                    "-pthread",
                     "-Wall",
                     "-Wextra",
                     "-Wno-unknown-pragmas",
@@ -7067,13 +7061,13 @@ int main(int argc, char** argv) {
 
         let cta512_stub = r#"
 #include <atomic>
-#include <barrier>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <math.h>
-#include <thread>
+#include <ucontext.h>
 #include <vector>
 
 #define __global__
@@ -7089,32 +7083,41 @@ int main(int argc, char** argv) {
 #define __restrict__
 
 struct dim3 { unsigned int x, y, z; };
+static constexpr unsigned int MAX_FIBERS = 512u;
 static dim3 blockIdx = {0, 0, 0};
 static dim3 blockDim = {32, 16, 1};
-static thread_local dim3 threadIdx = {0, 0, 0};
+static dim3 g_threadIdx[MAX_FIBERS];
+static unsigned int g_cur_tid = 0u;
+#define threadIdx (g_threadIdx[g_cur_tid])
 struct alignas(16) float4 { float x, y, z, w; };
 float sm_collapsed[65536];
 
-static std::atomic<int> g_active_threads{512};
-static std::barrier<> g_bar_512(512);
-static std::barrier<> g_bar_256(256);
-static std::barrier<> g_bar_128(128);
-static std::barrier<> g_bar_32(32);
-static std::barrier<> g_warp_sync[16] = {
-    std::barrier<>(32), std::barrier<>(32), std::barrier<>(32), std::barrier<>(32),
-    std::barrier<>(32), std::barrier<>(32), std::barrier<>(32), std::barrier<>(32),
-    std::barrier<>(32), std::barrier<>(32), std::barrier<>(32), std::barrier<>(32),
-    std::barrier<>(32), std::barrier<>(32), std::barrier<>(32), std::barrier<>(32)
+enum FiberWait : unsigned char {
+    WAIT_NONE = 0,
+    WAIT_WARP = 1,
+    WAIT_CTA = 2,
+    WAIT_DONE = 3,
 };
-static uint32_t g_shfl_bits[16][32];
-static uint32_t g_ballot_bits[16][32];
+
+static ucontext_t g_sched_ctx;
+static ucontext_t g_ctx[MAX_FIBERS];
+alignas(16) static unsigned char g_stacks[MAX_FIBERS][65536];
+static FiberWait g_wait[MAX_FIBERS];
+static unsigned int g_shfl_phase[MAX_FIBERS];
+static unsigned int g_ballot_phase[MAX_FIBERS];
+static uint32_t g_shfl_bits[16][2][32];
+static uint32_t g_ballot_bits[16][2][32];
+
+static inline void warp_barrier_wait() {
+    const unsigned int cur = g_cur_tid;
+    g_wait[cur] = WAIT_WARP;
+    swapcontext(&g_ctx[cur], &g_sched_ctx);
+}
 
 inline void __syncthreads() {
-    const int n = g_active_threads.load(std::memory_order_relaxed);
-    if (n == 512) g_bar_512.arrive_and_wait();
-    else if (n == 256) g_bar_256.arrive_and_wait();
-    else if (n == 128) g_bar_128.arrive_and_wait();
-    else g_bar_32.arrive_and_wait();
+    const unsigned int cur = g_cur_tid;
+    g_wait[cur] = WAIT_CTA;
+    swapcontext(&g_ctx[cur], &g_sched_ctx);
 }
 
 inline unsigned int atomicAdd(unsigned int* addr, unsigned int val) {
@@ -7125,14 +7128,15 @@ template <typename MaskT, typename T>
 inline T __shfl_sync(MaskT, T val, int src_lane, int width = 32) {
     uint32_t raw = 0;
     std::memcpy(&raw, &val, sizeof(T));
-    const unsigned int lin = threadIdx.y * blockDim.x + threadIdx.x;
+    const unsigned int lin = g_cur_tid;
     const unsigned int w = lin >> 5u;
     const unsigned int lane = lin & 31u;
-    g_shfl_bits[w][lane] = raw;
-    g_warp_sync[w].arrive_and_wait();
+    const unsigned int p = g_shfl_phase[lin];
+    g_shfl_phase[lin] = p ^ 1u;
+    g_shfl_bits[w][p][lane] = raw;
+    warp_barrier_wait();
     const unsigned int base = lane & ~(unsigned int)(width - 1);
-    const uint32_t out_raw = g_shfl_bits[w][base | ((unsigned int)src_lane & (unsigned int)(width - 1))];
-    g_warp_sync[w].arrive_and_wait();
+    const uint32_t out_raw = g_shfl_bits[w][p][base | ((unsigned int)src_lane & (unsigned int)(width - 1))];
     T out{};
     std::memcpy(&out, &out_raw, sizeof(T));
     return out;
@@ -7142,15 +7146,16 @@ template <typename MaskT, typename T>
 inline T __shfl_down_sync(MaskT, T val, unsigned int delta, int width = 32) {
     uint32_t raw = 0;
     std::memcpy(&raw, &val, sizeof(T));
-    const unsigned int lin = threadIdx.y * blockDim.x + threadIdx.x;
+    const unsigned int lin = g_cur_tid;
     const unsigned int w = lin >> 5u;
     const unsigned int lane = lin & 31u;
-    g_shfl_bits[w][lane] = raw;
-    g_warp_sync[w].arrive_and_wait();
+    const unsigned int p = g_shfl_phase[lin];
+    g_shfl_phase[lin] = p ^ 1u;
+    g_shfl_bits[w][p][lane] = raw;
+    warp_barrier_wait();
     const unsigned int sub = lane & (unsigned int)(width - 1);
     const unsigned int src = (sub + delta < (unsigned int)width) ? (lane + delta) : lane;
-    const uint32_t out_raw = g_shfl_bits[w][src];
-    g_warp_sync[w].arrive_and_wait();
+    const uint32_t out_raw = g_shfl_bits[w][p][src];
     T out{};
     std::memcpy(&out, &out_raw, sizeof(T));
     return out;
@@ -7160,14 +7165,15 @@ template <typename MaskT, typename T>
 inline T __shfl_xor_sync(MaskT, T val, int lane_mask, int width = 32) {
     uint32_t raw = 0;
     std::memcpy(&raw, &val, sizeof(T));
-    const unsigned int lin = threadIdx.y * blockDim.x + threadIdx.x;
+    const unsigned int lin = g_cur_tid;
     const unsigned int w = lin >> 5u;
     const unsigned int lane = lin & 31u;
-    g_shfl_bits[w][lane] = raw;
-    g_warp_sync[w].arrive_and_wait();
+    const unsigned int p = g_shfl_phase[lin];
+    g_shfl_phase[lin] = p ^ 1u;
+    g_shfl_bits[w][p][lane] = raw;
+    warp_barrier_wait();
     const unsigned int partner = lane ^ ((unsigned int)lane_mask & (unsigned int)(width - 1));
-    const uint32_t out_raw = g_shfl_bits[w][partner];
-    g_warp_sync[w].arrive_and_wait();
+    const uint32_t out_raw = g_shfl_bits[w][p][partner];
     T out{};
     std::memcpy(&out, &out_raw, sizeof(T));
     return out;
@@ -7175,37 +7181,103 @@ inline T __shfl_xor_sync(MaskT, T val, int lane_mask, int width = 32) {
 
 template <typename MaskT>
 inline unsigned long long __ballot_sync(MaskT, int pred) {
-    const unsigned int lin = threadIdx.y * blockDim.x + threadIdx.x;
+    const unsigned int lin = g_cur_tid;
     const unsigned int w = lin >> 5u;
     const unsigned int lane = lin & 31u;
-    g_ballot_bits[w][lane] = pred ? 1u : 0u;
-    g_warp_sync[w].arrive_and_wait();
+    const unsigned int p = g_ballot_phase[lin];
+    g_ballot_phase[lin] = p ^ 1u;
+    g_ballot_bits[w][p][lane] = pred ? 1u : 0u;
+    warp_barrier_wait();
     unsigned long long mask = 0ull;
     for (unsigned int i = 0u; i < 32u; ++i) {
-        if (g_ballot_bits[w][i] != 0u) mask |= (1ull << i);
+        if (g_ballot_bits[w][p][i] != 0u) mask |= (1ull << i);
     }
-    g_warp_sync[w].arrive_and_wait();
     return mask;
 }
 "#;
 
         let driver_main = r#"
-static std::barrier<> g_start(513);
-static std::barrier<> g_done(513);
 static std::function<void()> g_fn;
-static std::atomic<bool> g_stop{false};
+
+static void fiber_entry() {
+    const u32 tid = g_cur_tid;
+    if (blockDim.x == 32u) {
+        g_threadIdx[tid] = {tid % 32u, tid / 32u, 0u};
+    } else {
+        g_threadIdx[tid] = {tid, 0u, 0u};
+    }
+    g_fn();
+    g_wait[tid] = WAIT_DONE;
+    swapcontext(&g_ctx[tid], &g_sched_ctx);
+}
 
 template <typename Fn>
 static void launch(u32 gx, u32 gy, u32 gz, u32 bdx, u32 bdy, Fn&& fn) {
     blockDim = {bdx, bdy, 1u};
-    g_active_threads.store((int)(bdx * bdy), std::memory_order_relaxed);
+    const u32 n = bdx * bdy;
+    if (n == 0u || n > MAX_FIBERS) std::abort();
+    g_fn = fn;
     for (u32 bz = 0; bz < gz; ++bz) {
         for (u32 by = 0; by < gy; ++by) {
             for (u32 bx = 0; bx < gx; ++bx) {
                 blockIdx = {bx, by, bz};
-                g_fn = fn;
-                g_start.arrive_and_wait();
-                g_done.arrive_and_wait();
+                for (u32 t = 0; t < n; ++t) {
+                    g_wait[t] = WAIT_NONE;
+                    g_shfl_phase[t] = 0u;
+                    g_ballot_phase[t] = 0u;
+                    getcontext(&g_ctx[t]);
+                    g_ctx[t].uc_stack.ss_sp = g_stacks[t];
+                    g_ctx[t].uc_stack.ss_size = sizeof(g_stacks[t]);
+                    g_ctx[t].uc_link = &g_sched_ctx;
+                    makecontext(&g_ctx[t], fiber_entry, 0);
+                }
+                for (u32 t = 0; t < n; ++t) {
+                    g_cur_tid = t;
+                    swapcontext(&g_sched_ctx, &g_ctx[t]);
+                }
+                for (;;) {
+                    bool progressed = false;
+                    const u32 n_warps = (n + 31u) / 32u;
+                    for (u32 w = 0; w < n_warps; ++w) {
+                        const u32 t0 = w * 32u;
+                        const u32 t1 = (t0 + 32u < n) ? (t0 + 32u) : n;
+                        bool warp_ready = true;
+                        for (u32 t = t0; t < t1; ++t) {
+                            if (g_wait[t] != WAIT_WARP) { warp_ready = false; break; }
+                        }
+                        if (warp_ready) {
+                            progressed = true;
+                            for (u32 t = t0; t < t1; ++t) g_wait[t] = WAIT_NONE;
+                            for (u32 t = t0; t < t1; ++t) {
+                                g_cur_tid = t;
+                                swapcontext(&g_sched_ctx, &g_ctx[t]);
+                            }
+                        }
+                    }
+                    if (progressed) continue;
+
+                    bool all_cta = true;
+                    for (u32 t = 0; t < n; ++t) {
+                        if (g_wait[t] != WAIT_CTA) { all_cta = false; break; }
+                    }
+                    if (all_cta) {
+                        for (u32 t = 0; t < n; ++t) g_wait[t] = WAIT_NONE;
+                        for (u32 t = 0; t < n; ++t) {
+                            g_cur_tid = t;
+                            swapcontext(&g_sched_ctx, &g_ctx[t]);
+                        }
+                        continue;
+                    }
+
+                    bool all_done = true;
+                    for (u32 t = 0; t < n; ++t) {
+                        if (g_wait[t] != WAIT_DONE) { all_done = false; break; }
+                    }
+                    if (all_done) break;
+
+                    std::fprintf(stderr, "fiber scheduler deadlock (n=%u)\n", n);
+                    std::abort();
+                }
             }
         }
     }
@@ -7232,26 +7304,6 @@ int main(int argc, char** argv) {
     FILE* fin = std::fopen(argv[1], "rb");
     FILE* fout = std::fopen(argv[2], "wb");
     if (!fin || !fout) return 3;
-
-    std::thread pool[512];
-    for (u32 tid = 0; tid < 512u; ++tid) {
-        pool[tid] = std::thread([tid]() {
-            for (;;) {
-                g_start.arrive_and_wait();
-                if (g_stop.load(std::memory_order_relaxed)) break;
-                const u32 n = (u32)g_active_threads.load(std::memory_order_relaxed);
-                if (tid < n) {
-                    if (blockDim.x == 32u) {
-                        threadIdx = {tid % 32u, tid / 32u, 0u};
-                    } else {
-                        threadIdx = {tid, 0u, 0u};
-                    }
-                    g_fn();
-                }
-                g_done.arrive_and_wait();
-            }
-        });
-    }
 
     const u32 SM_COLS = 3u, SM_N = 4160u, SM_HID = 64u;
     const u32 HCC_COLS = 2u, HCC_HID = 2080u;
@@ -7742,9 +7794,6 @@ int main(int argc, char** argv) {
         write_u8(fout, fsw_out);
     }
 
-    g_stop.store(true, std::memory_order_relaxed);
-    g_start.arrive_and_wait();
-    for (auto& th : pool) th.join();
     std::fclose(fin);
     std::fclose(fout);
     return 0;
@@ -7791,7 +7840,6 @@ int main(int argc, char** argv) {
                     "-std=c++20",
                     "-O2",
                     "-ffp-contract=off",
-                    "-pthread",
                     "-Wall",
                     "-Wextra",
                     "-Wno-unknown-pragmas",

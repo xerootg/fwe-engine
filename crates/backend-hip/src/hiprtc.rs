@@ -9,8 +9,11 @@
 use core::ffi::CStr;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
+use std::collections::BTreeMap;
+use std::collections::hash_map::RandomState;
 use std::ffi::OsStr;
 use std::fs;
+use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -337,6 +340,10 @@ impl DeviceCodeCompiler for HiprtcCompiler {
 const HIPRTC_ELF_CACHE_MAGIC: &[u8] = b"fwe-hiprtc-elf-cache-v2\0";
 const HIPRTC_CACHE_FILE_MAGIC: &[u8; 4] = b"FWEH";
 const HIPRTC_CACHE_HEADER_BYTES: usize = 4 + 32;
+const CACHE_ENTRY_PREFIX: &str = "fwe-hiprtc-v2-";
+const CACHE_ENTRY_SUFFIX: &str = ".hsaco";
+const CACHE_TEMP_PREFIX: &str = ".fwe-hiprtc-v2.tmp-";
+const CACHE_LOCK_FILE_NAME: &str = ".fwe-hiprtc-v2.lock";
 const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
 const MIN_ELF_BYTES: usize = 64;
 /// Upper bound on one cached code object; larger cache files are treated as corrupt.
@@ -360,6 +367,63 @@ fn is_valid_elf_code_object(bytes: &[u8]) -> bool {
     bytes.len() >= MIN_ELF_BYTES && bytes.starts_with(ELF_MAGIC)
 }
 
+fn is_valid_key_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn cache_entry_file_name(key_hex: &str) -> String {
+    format!("{CACHE_ENTRY_PREFIX}{key_hex}{CACHE_ENTRY_SUFFIX}")
+}
+
+fn is_cache_entry_file_name(name: &str) -> bool {
+    name.strip_prefix(CACHE_ENTRY_PREFIX)
+        .and_then(|rest| rest.strip_suffix(CACHE_ENTRY_SUFFIX))
+        .is_some_and(is_valid_key_hex)
+}
+
+fn is_cache_temp_file_name(name: &str) -> bool {
+    name.starts_with(CACHE_TEMP_PREFIX) && name.ends_with(CACHE_ENTRY_SUFFIX)
+}
+
+fn parse_maps_dev(dev_field: &str) -> Option<(u32, u32)> {
+    let (maj_hex, min_hex) = dev_field.split_once(':')?;
+    if maj_hex.is_empty() || min_hex.is_empty() {
+        return None;
+    }
+    let maj = u32::from_str_radix(maj_hex, 16).ok()?;
+    let min = u32::from_str_radix(min_hex, 16).ok()?;
+    Some((maj, min))
+}
+
+#[cfg(unix)]
+fn mapped_file_matches(
+    meta: &fs::Metadata,
+    mapped_maj: u32,
+    mapped_min: u32,
+    mapped_ino: u64,
+) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    if mapped_ino == 0 || meta.ino() != mapped_ino {
+        return false;
+    }
+    let st_dev = meta.dev() as libc::dev_t;
+    let (st_maj, st_min) = (libc::major(st_dev), libc::minor(st_dev));
+    // Anonymous-device filesystems (major == 0, such as btrfs subvolumes) report the superblock
+    // minor in `/proc/self/maps` and the subvolume minor in `stat(2)`, while sharing the
+    // filesystem's inode namespace. Block-backed filesystems (major != 0) match both exactly.
+    st_maj == mapped_maj && (mapped_maj == 0 || st_min == mapped_min)
+}
+
+#[cfg(not(unix))]
+fn mapped_file_matches(
+    _meta: &fs::Metadata,
+    _mapped_maj: u32,
+    _mapped_min: u32,
+    mapped_ino: u64,
+) -> bool {
+    mapped_ino != 0
+}
+
 /// Identity of the compiler libraries mapped into this process (from `/proc/self/maps` text), or
 /// `None` when hipRTC or comgr is not mapped, or a mapped library was replaced on disk (which
 /// disables the disk cache).
@@ -367,14 +431,24 @@ fn is_valid_elf_code_object(bytes: &[u8]) -> bool {
 /// `hiprtcVersion` reports only `major.minor`, so a patch-level ROCm upgrade would otherwise reuse
 /// stale code objects. comgr is loaded by the HIP runtime through its own library search, so it
 /// is identified from the copy actually mapped, wherever it came from. Every mapped hipRTC,
-/// hipRTC-builtins and comgr library contributes its path, canonical path, length, inode and
-/// modification time.
+/// hipRTC-builtins and comgr library contributes its path, canonical path, length, device, inode
+/// and modification time after verifying that the on-disk metadata still matches the mapped VMA's
+/// device and inode.
 fn compiler_identity_from_maps(maps: &str) -> Option<Vec<u8>> {
-    let mut libs: Vec<PathBuf> = Vec::new();
+    let mut libs: BTreeMap<PathBuf, (u32, u32, u64)> = BTreeMap::new();
     for line in maps.lines() {
-        let mut fields = line.split_ascii_whitespace().skip(5);
-        let Some(path) = fields.next() else { continue };
-        let path = Path::new(path);
+        let mut fields = line.split_ascii_whitespace();
+        let (_range, _perms, _offset) = (fields.next()?, fields.next()?, fields.next()?);
+        let Some(dev_field) = fields.next() else {
+            continue;
+        };
+        let Some(ino_field) = fields.next() else {
+            continue;
+        };
+        let Some(path_str) = fields.next() else {
+            continue;
+        };
+        let path = Path::new(path_str);
         if !COMPILER_LIBRARY_PREFIXES
             .iter()
             .any(|prefix| path_file_name_starts_with(path, prefix))
@@ -382,23 +456,39 @@ fn compiler_identity_from_maps(maps: &str) -> Option<Vec<u8>> {
             continue;
         }
         if fields.next().is_some() {
-            // `(deleted)`: the file on disk is no longer the code that is running.
+            // `(deleted)` or unexpected suffix: the file on disk is no longer the mapped binary.
             return None;
         }
-        libs.push(path.to_path_buf());
+        let (mapped_maj, mapped_min) = parse_maps_dev(dev_field)?;
+        let mapped_ino: u64 = ino_field.parse().ok()?;
+        if mapped_ino == 0 {
+            return None;
+        }
+        if let Some(&prev) = libs.get(path) {
+            if prev != (mapped_maj, mapped_min, mapped_ino) {
+                return None;
+            }
+        } else {
+            libs.insert(path.to_path_buf(), (mapped_maj, mapped_min, mapped_ino));
+        }
     }
-    libs.sort();
-    libs.dedup();
     for required in [COMPILER_LIBRARY_PREFIXES[0], COMPILER_LIBRARY_PREFIXES[2]] {
-        if !libs.iter().any(|p| path_file_name_starts_with(p, required)) {
+        if !libs.keys().any(|p| path_file_name_starts_with(p, required)) {
             return None;
         }
     }
 
     let mut identity = Vec::new();
-    for path in &libs {
+    for (path, &(mapped_maj, mapped_min, mapped_ino)) in &libs {
+        let path_meta = fs::metadata(path).ok()?;
+        if !mapped_file_matches(&path_meta, mapped_maj, mapped_min, mapped_ino) {
+            return None;
+        }
         let canonical = fs::canonicalize(path).ok()?;
         let meta = fs::metadata(&canonical).ok()?;
+        if !mapped_file_matches(&meta, mapped_maj, mapped_min, mapped_ino) {
+            return None;
+        }
         let modified = meta
             .modified()
             .ok()?
@@ -412,6 +502,8 @@ fn compiler_identity_from_maps(maps: &str) -> Option<Vec<u8>> {
             identity.extend_from_slice(field);
         }
         identity.extend_from_slice(&meta.len().to_le_bytes());
+        identity.extend_from_slice(&mapped_maj.to_le_bytes());
+        identity.extend_from_slice(&mapped_min.to_le_bytes());
         identity.extend_from_slice(&file_inode(&meta).to_le_bytes());
         identity.extend_from_slice(&modified.as_secs().to_le_bytes());
         identity.extend_from_slice(&modified.subsec_nanos().to_le_bytes());
@@ -592,27 +684,85 @@ fn open_private_cache_dir(_dir: &Path) -> bool {
     false
 }
 
-/// Removes stale `.tmp-*` files and trims cached code objects to `MAX_CACHE_DIR_BYTES`, oldest
-/// modification time first (cache hits refresh it). Runs once per process per directory.
-fn prune_cache_dir(cache_dir: &Path, now: SystemTime, max_bytes: u64) {
+#[cfg(unix)]
+struct CacheDirLock {
+    _file: fs::File,
+}
+
+#[cfg(unix)]
+impl CacheDirLock {
+    fn acquire(cache_dir: &Path) -> Option<Self> {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let lock_path = cache_dir.join(CACHE_LOCK_FILE_NAME);
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(lock_path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || !private_to_current_user(&meta) {
+            return None;
+        }
+        // SAFETY: `file` owns a valid open file descriptor; `flock` releases automatically when
+        // `_file` drops.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return None;
+        }
+        Some(Self { _file: file })
+    }
+}
+
+#[cfg(not(unix))]
+struct CacheDirLock;
+
+#[cfg(not(unix))]
+impl CacheDirLock {
+    fn acquire(_cache_dir: &Path) -> Option<Self> {
+        Some(Self)
+    }
+}
+
+/// Removes stale cache-owned temporary files and trims cache-owned code objects down to
+/// `max_bytes` (oldest modification time first; cache hits refresh it). Unrelated files in a
+/// user-configured directory are left untouched. Caller must hold [`CacheDirLock`].
+fn prune_cache_dir_unlocked(
+    cache_dir: &Path,
+    now: SystemTime,
+    max_bytes: u64,
+    exclude_entry: Option<&Path>,
+    exclude_temp: Option<&Path>,
+) -> u64 {
     let Ok(entries) = fs::read_dir(cache_dir) else {
-        return;
+        return 0;
     };
     let mut objects: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        let Ok(meta) = entry.metadata() else { continue };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
         if !meta.is_file() {
             continue;
         }
         let modified = meta.modified().unwrap_or(now);
-        if name.starts_with(".tmp-") {
-            if now.duration_since(modified).unwrap_or_default() > STALE_TMP_AGE {
-                let _ = fs::remove_file(entry.path());
+        if is_cache_temp_file_name(name) {
+            if exclude_temp.is_some_and(|skip| skip == path) {
+                continue;
             }
-        } else if name.ends_with(".hsaco") {
-            objects.push((modified, meta.len(), entry.path()));
+            if now.duration_since(modified).unwrap_or_default() > STALE_TMP_AGE {
+                let _ = fs::remove_file(path);
+            }
+        } else if is_cache_entry_file_name(name) {
+            if exclude_entry.is_some_and(|skip| skip == path) {
+                continue;
+            }
+            objects.push((modified, meta.len(), path));
         }
     }
     let mut total: u64 = objects.iter().map(|(_, len, _)| *len).sum();
@@ -625,6 +775,14 @@ fn prune_cache_dir(cache_dir: &Path, now: SystemTime, max_bytes: u64) {
             total = total.saturating_sub(len);
         }
     }
+    total
+}
+
+fn prune_cache_dir(cache_dir: &Path, now: SystemTime, max_bytes: u64) {
+    let Some(_lock) = CacheDirLock::acquire(cache_dir) else {
+        return;
+    };
+    let _ = prune_cache_dir_unlocked(cache_dir, now, max_bytes, None, None);
 }
 
 /// Cache directory ready for use: private to this user and pruned once per process.
@@ -644,7 +802,10 @@ fn usable_cache_dir(dir: PathBuf) -> Option<PathBuf> {
 }
 
 fn read_cached_elf(cache_dir: &Path, key_hex: &str) -> Option<Vec<u8>> {
-    let path = cache_dir.join(format!("{key_hex}.hsaco"));
+    if !is_valid_key_hex(key_hex) {
+        return None;
+    }
+    let path = cache_dir.join(cache_entry_file_name(key_hex));
     let file = fs::File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     #[cfg(unix)]
@@ -681,37 +842,133 @@ fn read_cached_elf(cache_dir: &Path, key_hex: &str) -> Option<Vec<u8>> {
     Some(payload.to_vec())
 }
 
+struct OwnedTempFile {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl OwnedTempFile {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for OwnedTempFile {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn next_temp_nonce(pid: u32, seq: u64) -> u64 {
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(pid);
+    hasher.write_u64(seq);
+    hasher.finish()
+}
+
+fn create_exclusive_temp_file(path: &Path) -> std::io::Result<(fs::File, OwnedTempFile)> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    // Return immediately on `open` failure so a colliding path belonging to another writer is
+    // never unlinked; `OwnedTempFile` arms cleanup only after `create_new` succeeds.
+    let file = options.open(path)?;
+    Ok((
+        file,
+        OwnedTempFile {
+            path: path.to_path_buf(),
+            armed: true,
+        },
+    ))
+}
+
+fn open_unique_temp_file(
+    cache_dir: &Path,
+    short_hex: &str,
+) -> std::io::Result<(fs::File, OwnedTempFile)> {
+    let pid = std::process::id();
+    let mut last_err = None;
+    for _ in 0..4 {
+        let seq = CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nonce = next_temp_nonce(pid, seq);
+        let candidate = cache_dir.join(format!(
+            "{CACHE_TEMP_PREFIX}{pid}-{seq}-{nonce:016x}-{short_hex}{CACHE_ENTRY_SUFFIX}"
+        ));
+        match create_exclusive_temp_file(&candidate) {
+            Ok(pair) => return Ok(pair),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::AlreadyExists)))
+}
+
 fn write_cached_elf(cache_dir: &Path, key_hex: &str, bytes: &[u8]) {
-    if !is_valid_elf_code_object(bytes) || bytes.len() as u64 > MAX_CACHED_ELF_BYTES {
+    write_cached_elf_with_budget(
+        cache_dir,
+        key_hex,
+        bytes,
+        SystemTime::now(),
+        MAX_CACHE_DIR_BYTES,
+    );
+}
+
+fn write_cached_elf_with_budget(
+    cache_dir: &Path,
+    key_hex: &str,
+    bytes: &[u8],
+    now: SystemTime,
+    max_dir_bytes: u64,
+) {
+    if !is_valid_key_hex(key_hex)
+        || !is_valid_elf_code_object(bytes)
+        || bytes.len() as u64 > MAX_CACHED_ELF_BYTES
+    {
+        return;
+    }
+    let entry_bytes = (HIPRTC_CACHE_HEADER_BYTES as u64).saturating_add(bytes.len() as u64);
+    if entry_bytes > max_dir_bytes {
         return;
     }
 
-    let pid = std::process::id();
-    let seq = CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let short_hex = key_hex.get(..16).unwrap_or(key_hex);
-    let tmp_path = cache_dir.join(format!(".tmp-{pid}-{seq}-{short_hex}.hsaco"));
-    let final_path = cache_dir.join(format!("{key_hex}.hsaco"));
+    let Ok((mut file, mut temp_guard)) = open_unique_temp_file(cache_dir, short_hex) else {
+        return;
+    };
     let digest = blake3::hash(bytes);
-
     let write_ok = (|| -> std::io::Result<()> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&tmp_path)?;
         file.write_all(HIPRTC_CACHE_FILE_MAGIC)?;
         file.write_all(digest.as_bytes())?;
         file.write_all(bytes)?;
         file.sync_data()?;
         Ok(())
     })();
-
+    drop(file);
     if write_ok.is_err() {
-        let _ = fs::remove_file(&tmp_path);
         return;
     }
-    if fs::rename(&tmp_path, &final_path).is_err() {
-        let _ = fs::remove_file(&tmp_path);
+
+    let final_path = cache_dir.join(cache_entry_file_name(key_hex));
+    let Some(_lock) = CacheDirLock::acquire(cache_dir) else {
+        return;
+    };
+    let remaining = prune_cache_dir_unlocked(
+        cache_dir,
+        now,
+        max_dir_bytes.saturating_sub(entry_bytes),
+        Some(&final_path),
+        Some(&temp_guard.path),
+    );
+    if remaining.saturating_add(entry_bytes) > max_dir_bytes {
+        return;
+    }
+    if fs::rename(&temp_guard.path, &final_path).is_ok() {
+        temp_guard.disarm();
     }
 }
 
@@ -772,14 +1029,26 @@ fn compile_source_to_code_object(
 mod imp {
     use core::ffi::{CStr, c_char, c_int};
     use std::ffi::CString;
+    use std::sync::OnceLock;
 
     use fwe_core::backend::BackendError;
 
     use super::HipOptions;
     use crate::sys::{HIPRTC_SUCCESS, HiprtcApi, HiprtcProgram, HiprtcResult};
 
+    /// Process-lifetime `HiprtcApi` handle so `libhiprtc.so` and `libamd_comgr.so` stay mapped
+    /// across the identity probe, `/proc/self/maps` inspection, and every subsequent compile.
+    fn shared_hiprtc() -> Result<&'static HiprtcApi, BackendError> {
+        static API: OnceLock<HiprtcApi> = OnceLock::new();
+        if let Some(api) = API.get() {
+            return Ok(api);
+        }
+        let loaded = HiprtcApi::load()?;
+        Ok(API.get_or_init(|| loaded))
+    }
+
     pub(super) fn hiprtc_version() -> Result<(u32, u32), BackendError> {
-        let hiprtc = HiprtcApi::load()?;
+        let hiprtc = shared_hiprtc()?;
         let (mut major, mut minor): (c_int, c_int) = (0, 0);
         // SAFETY: both out pointers are valid for writes.
         if unsafe { (hiprtc.version)(&mut major, &mut minor) } != HIPRTC_SUCCESS {
@@ -843,7 +1112,7 @@ mod imp {
         unit_source: &str,
         options: &HipOptions,
     ) -> Result<Vec<u8>, BackendError> {
-        let hiprtc = HiprtcApi::load()?;
+        let hiprtc = shared_hiprtc()?;
         let src_c = CString::new(unit_source)
             .map_err(|_| BackendError::InvalidCapability("HIP kernel source contains NUL byte"))?;
         let name_c = CString::new(unit_name)
@@ -877,14 +1146,11 @@ mod imp {
             return Err(BackendError::DeviceCodeCompile {
                 unit: unit_name.to_owned(),
                 target: options.arch().to_string(),
-                status: status_text(&hiprtc, rc),
+                status: status_text(hiprtc, rc),
                 log: String::new(),
             });
         }
-        let _guard = ProgGuard {
-            hiprtc: &hiprtc,
-            prog,
-        };
+        let _guard = ProgGuard { hiprtc, prog };
 
         // SAFETY: `opt_ptrs` points into `flag_cstrings`, which outlives `compile_program`.
         let rc = unsafe { (hiprtc.compile_program)(prog, opt_count, opt_ptrs.as_ptr()) };
@@ -892,15 +1158,15 @@ mod imp {
             return Err(BackendError::DeviceCodeCompile {
                 unit: unit_name.to_owned(),
                 target: options.arch().to_string(),
-                status: status_text(&hiprtc, rc),
-                log: program_log(&hiprtc, prog),
+                status: status_text(hiprtc, rc),
+                log: program_log(hiprtc, prog),
             });
         }
 
         let fetch_failed = |call: &str, rc: HiprtcResult| BackendError::DeviceCodeCompile {
             unit: unit_name.to_owned(),
             target: options.arch().to_string(),
-            status: format!("{call}: {}", status_text(&hiprtc, rc)),
+            status: format!("{call}: {}", status_text(hiprtc, rc)),
             log: String::new(),
         };
         let mut code_size: usize = 0;
@@ -1171,14 +1437,29 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    fn path_dev_ino_fields(path: &Path) -> (u32, u32, u64) {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::metadata(path).unwrap_or_else(|_| unreachable!());
+        let st_dev = meta.dev() as libc::dev_t;
+        let (maj, min) = (libc::major(st_dev), libc::minor(st_dev));
+        (maj, min, meta.ino())
+    }
+
+    #[cfg(not(unix))]
+    fn path_dev_ino_fields(_path: &Path) -> (u32, u32, u64) {
+        (8, 1, 12)
+    }
+
     fn fake_maps(libs: &[&Path]) -> String {
         let mut maps = String::from(
             "7f0000000000-7f0000001000 r-xp 00000000 00:00 0 [vdso]\n\
              7f0000001000-7f0000002000 r--p 00000000 08:01 11 /usr/lib/libunrelated.so\n",
         );
         for lib in libs {
+            let (maj, min, ino) = path_dev_ino_fields(lib);
             maps.push_str(&format!(
-                "7f0000002000-7f0000003000 r-xp 00000000 08:01 12 {}\n",
+                "7f0000002000-7f0000003000 r-xp 00000000 {maj:02x}:{min:02x} {ino} {}\n",
                 lib.display()
             ));
         }
@@ -1210,14 +1491,28 @@ mod tests {
             compiler_identity_from_maps(&fake_maps(&[&hiprtc, &builtins])).is_none(),
             "hipRTC before comgr is mapped must disable the cache"
         );
+        let (_, _, comgr_ino) = path_dev_ino_fields(&comgr);
         let deleted = format!(
-            "{}7f0000004000-7f0000005000 r-xp 00000000 08:01 13 {} (deleted)\n",
+            "{}7f0000004000-7f0000005000 r-xp 00000000 08:01 {comgr_ino} {} (deleted)\n",
             fake_maps(&[&hiprtc, &builtins]),
             comgr.display()
         );
         assert!(
             compiler_identity_from_maps(&deleted).is_none(),
             "a compiler library replaced on disk must disable the cache"
+        );
+
+        // Device mismatch between `/proc/self/maps` and `stat` disables the cache.
+        let (real_maj, _, _) = path_dev_ino_fields(&comgr);
+        let wrong_maj = if real_maj == 8 { 9 } else { 8 };
+        let wrong_dev = format!(
+            "{}7f0000004000-7f0000005000 r-xp 00000000 {wrong_maj:02x}:01 {comgr_ino} {}\n",
+            fake_maps(&[&hiprtc, &builtins]),
+            comgr.display()
+        );
+        assert!(
+            compiler_identity_from_maps(&wrong_dev).is_none(),
+            "a mapped device mismatch against on-disk metadata must disable the cache"
         );
 
         // comgr may be loaded from a different directory than hipRTC.
@@ -1249,16 +1544,32 @@ mod tests {
             assert_ne!(
                 before,
                 after,
-                "replacing {} must change the compiler identity",
+                "modifying {} must change the compiler identity",
                 lib.display()
             );
+        }
+
+        // Atomic package-manager replacement swaps the inode under the old path: an already-captured
+        // `maps` snapshot must refuse to bind the old in-memory library to the new file's identity.
+        #[cfg(unix)]
+        {
+            let old_maps = fake_maps(&[&hiprtc, &builtins, &comgr]);
+            let staged = dir.path().join("libamd_comgr.so.3.new");
+            fs::write(&staged, b"atomically replaced comgr")?;
+            fs::rename(&staged, &comgr)?;
+            assert!(
+                compiler_identity_from_maps(&old_maps).is_none(),
+                "atomic inode replacement after reading maps must disable caching for that snapshot"
+            );
+            let new_maps = fake_maps(&[&hiprtc, &builtins, &comgr]);
+            assert!(compiler_identity_from_maps(&new_maps).is_some());
         }
         Ok(())
     }
 
     #[test]
-    fn prune_removes_stale_temp_files_and_oldest_objects() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn prune_removes_only_cache_owned_stale_temps_and_oldest_objects()
+    -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         let now = SystemTime::now();
         let set_age = |name: &str, age_secs: u64| -> std::io::Result<()> {
@@ -1267,12 +1578,19 @@ mod tests {
                 .open(dir.path().join(name))?
                 .set_modified(now - Duration::from_secs(age_secs))
         };
+        let oldest = cache_entry_file_name(&"a".repeat(64));
+        let middle = cache_entry_file_name(&"b".repeat(64));
+        let newest = cache_entry_file_name(&"c".repeat(64));
+        let stale_tmp = format!("{CACHE_TEMP_PREFIX}1-0-stale{CACHE_ENTRY_SUFFIX}");
+        let fresh_tmp = format!("{CACHE_TEMP_PREFIX}1-1-fresh{CACHE_ENTRY_SUFFIX}");
         for (name, len, age) in [
-            (".tmp-1-0-stale.hsaco", 10usize, 2 * 3600u64),
-            (".tmp-1-1-fresh.hsaco", 10, 60),
-            ("oldest.hsaco", 100, 300),
-            ("middle.hsaco", 100, 200),
-            ("newest.hsaco", 100, 100),
+            (stale_tmp.as_str(), 10usize, 2 * 3600u64),
+            (fresh_tmp.as_str(), 10, 60),
+            (oldest.as_str(), 100, 300),
+            (middle.as_str(), 100, 200),
+            (newest.as_str(), 100, 100),
+            ("foreign-tool.hsaco", 500, 500),
+            (".tmp-foreign-tool.hsaco", 500, 3 * 3600),
             ("notes.txt", 1000, 400),
         ] {
             fs::write(dir.path().join(name), vec![0u8; len])?;
@@ -1284,16 +1602,70 @@ mod tests {
         let mut left: Vec<String> = fs::read_dir(dir.path())?
             .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
             .collect::<Result<_, _>>()?;
+        left.retain(|name| name != CACHE_LOCK_FILE_NAME);
         left.sort();
-        assert_eq!(
-            left,
-            [
-                ".tmp-1-1-fresh.hsaco",
-                "middle.hsaco",
-                "newest.hsaco",
-                "notes.txt"
-            ]
-        );
+        let mut expected = vec![
+            fresh_tmp,
+            ".tmp-foreign-tool.hsaco".to_owned(),
+            middle,
+            newest,
+            "foreign-tool.hsaco".to_owned(),
+            "notes.txt".to_owned(),
+        ];
+        expected.sort();
+        assert_eq!(left, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn write_enforces_budget_skips_oversized_and_preserves_colliding_temp()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let now = SystemTime::now();
+        let mut elf = vec![0u8; 100];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        let entry_len = (HIPRTC_CACHE_HEADER_BYTES + elf.len()) as u64;
+
+        let k1 = "1".repeat(64);
+        let k2 = "2".repeat(64);
+        let k3 = "3".repeat(64);
+        // Budget holds at most two entries (`2 * entry_len`).
+        let budget = 2 * entry_len;
+
+        write_cached_elf_with_budget(dir.path(), &k1, &elf, now, budget);
+        fs::File::options()
+            .write(true)
+            .open(dir.path().join(cache_entry_file_name(&k1)))?
+            .set_modified(now - Duration::from_secs(120))?;
+
+        write_cached_elf_with_budget(dir.path(), &k2, &elf, now, budget);
+        fs::File::options()
+            .write(true)
+            .open(dir.path().join(cache_entry_file_name(&k2)))?
+            .set_modified(now - Duration::from_secs(60))?;
+
+        // Writing `k3` must evict `k1` so total cached bytes stay within `budget`.
+        write_cached_elf_with_budget(dir.path(), &k3, &elf, now, budget);
+        assert!(read_cached_elf(dir.path(), &k1).is_none());
+        assert!(read_cached_elf(dir.path(), &k2).is_some());
+        assert!(read_cached_elf(dir.path(), &k3).is_some());
+
+        // An entry larger than `budget` is skipped without evicting existing entries.
+        let mut oversized = vec![0u8; (budget as usize) + 64];
+        oversized[..4].copy_from_slice(b"\x7fELF");
+        let k_big = "4".repeat(64);
+        write_cached_elf_with_budget(dir.path(), &k_big, &oversized, now, budget);
+        assert!(read_cached_elf(dir.path(), &k_big).is_none());
+        assert!(read_cached_elf(dir.path(), &k2).is_some());
+        assert!(read_cached_elf(dir.path(), &k3).is_some());
+
+        // A failed `create_new` on an existing temporary path must never unlink the existing file.
+        let colliding_tmp = dir
+            .path()
+            .join(format!("{CACHE_TEMP_PREFIX}collision{CACHE_ENTRY_SUFFIX}"));
+        fs::write(&colliding_tmp, b"other writer in progress")?;
+        assert!(create_exclusive_temp_file(&colliding_tmp).is_err());
+        assert_eq!(fs::read(&colliding_tmp)?, b"other writer in progress");
         Ok(())
     }
 
@@ -1323,17 +1695,18 @@ mod tests {
     fn cached_entries_writable_by_others_are_ignored() -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir()?;
+        let key = "f".repeat(64);
         let mut valid_elf = vec![0u8; 128];
         valid_elf[..4].copy_from_slice(b"\x7fELF");
-        write_cached_elf(dir.path(), "k", &valid_elf);
-        let path = dir.path().join("k.hsaco");
+        write_cached_elf(dir.path(), &key, &valid_elf);
+        let path = dir.path().join(cache_entry_file_name(&key));
         assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
         assert_eq!(
-            read_cached_elf(dir.path(), "k").as_deref(),
+            read_cached_elf(dir.path(), &key).as_deref(),
             Some(&valid_elf[..])
         );
         fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
-        assert!(read_cached_elf(dir.path(), "k").is_none());
+        assert!(read_cached_elf(dir.path(), &key).is_none());
         Ok(())
     }
 
@@ -1363,7 +1736,7 @@ mod tests {
         assert_eq!(loaded.as_deref(), Some(valid_elf.as_slice()));
 
         // Flipping a single byte inside the cached ELF body must fail BLAKE3 verification.
-        let cached_path = dir.path().join(format!("{key}.hsaco"));
+        let cached_path = dir.path().join(cache_entry_file_name(&key));
         let mut disk_bytes = fs::read(&cached_path)?;
         let last_idx = disk_bytes.len() - 1;
         disk_bytes[last_idx] ^= 0x01;
@@ -1374,13 +1747,16 @@ mod tests {
         for entry in fs::read_dir(dir.path())? {
             let name = entry?.file_name();
             let name_str = name.to_string_lossy();
-            assert!(!name_str.starts_with(".tmp-"), "stale temp file {name_str}");
+            assert!(
+                !is_cache_temp_file_name(&name_str),
+                "stale temp file {name_str}"
+            );
         }
 
         // Corrupt non-ELF file must be rejected as a miss.
         let bad_magic_key = "1111111111111111111111111111111111111111111111111111111111111111";
         fs::write(
-            dir.path().join(format!("{bad_magic_key}.hsaco")),
+            dir.path().join(cache_entry_file_name(bad_magic_key)),
             vec![0xaa; 128],
         )?;
         assert!(read_cached_elf(dir.path(), bad_magic_key).is_none());
@@ -1390,8 +1766,11 @@ mod tests {
         let mut short_elf = vec![0u8; 32];
         short_elf[..4].copy_from_slice(b"\x7fELF");
         write_cached_elf(dir.path(), short_key, &short_elf);
-        assert!(!dir.path().join(format!("{short_key}.hsaco")).exists());
-        fs::write(dir.path().join(format!("{short_key}.hsaco")), &short_elf)?;
+        assert!(!dir.path().join(cache_entry_file_name(short_key)).exists());
+        fs::write(
+            dir.path().join(cache_entry_file_name(short_key)),
+            &short_elf,
+        )?;
         assert!(read_cached_elf(dir.path(), short_key).is_none());
 
         Ok(())
