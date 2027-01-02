@@ -31,6 +31,7 @@ pub const MAX_MMPROJ_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub struct LoadedGlm5Mmproj {
     spec: Glm5MmprojSpec,
     tower: OwnedGlm5VisionTower,
+    weights_digest: [u8; 32],
 }
 
 impl LoadedGlm5Mmproj {
@@ -41,8 +42,8 @@ impl LoadedGlm5Mmproj {
 
     /// Extracts the projector specification from `gguf`, checks every tensor against the
     /// per-tensor and cumulative payload limits before allocating any tensor buffer, reads and
-    /// decodes each payload (`F32` to `f32`, `Bf16` to its bit patterns), and validates the
-    /// vision tower shapes.
+    /// decodes each payload (`F32` to `f32`, `Bf16` to its bit patterns), validates the vision
+    /// tower shapes, and computes the deterministic [`Self::weights_digest`].
     pub fn from_gguf(gguf: &GgufFile) -> Result<Self, GgufError> {
         let spec = gguf.extract_glm5v_mmproj_spec()?;
         check_spec_payload_budget(
@@ -50,42 +51,52 @@ impl LoadedGlm5Mmproj {
             PayloadBudget::new(MAX_MMPROJ_TENSOR_BYTES, MAX_MMPROJ_TOTAL_BYTES),
         )?;
         let mut reader = TensorReader::new(gguf);
+        let mut hasher = blake3::Hasher::new();
+        hash_vision_config(&mut hasher, spec.vision_config());
+        let patch_embd = reader.matrix_hashed(spec.patch_embd(), &mut hasher)?;
+        let patch_embd_alt = reader.matrix_hashed(spec.patch_embd_alt(), &mut hasher)?;
+        let patch_embd_bias = reader.vector_hashed(spec.patch_embd_bias(), &mut hasher)?;
         let mut blocks = Vec::with_capacity(spec.blocks().len());
         for b in spec.blocks() {
             blocks.push(fwe_core::glm5_vision_tower::Glm5VisionBlock {
-                ln1: reader.vector(b.ln1())?,
-                attn_qkv: reader.matrix(b.attn_qkv())?,
-                attn_qkv_bias: reader.vector(b.attn_qkv_bias())?,
-                attn_q_norm: reader.vector(b.attn_q_norm())?,
-                attn_k_norm: reader.vector(b.attn_k_norm())?,
-                attn_out: reader.matrix(b.attn_out())?,
-                attn_out_bias: reader.vector(b.attn_out_bias())?,
-                ln2: reader.vector(b.ln2())?,
-                ffn_gate: reader.matrix(b.ffn_gate())?,
-                ffn_gate_bias: reader.vector(b.ffn_gate_bias())?,
-                ffn_up: reader.matrix(b.ffn_up())?,
-                ffn_up_bias: reader.vector(b.ffn_up_bias())?,
-                ffn_down: reader.matrix(b.ffn_down())?,
-                ffn_down_bias: reader.vector(b.ffn_down_bias())?,
+                ln1: reader.vector_hashed(b.ln1(), &mut hasher)?,
+                attn_qkv: reader.matrix_hashed(b.attn_qkv(), &mut hasher)?,
+                attn_qkv_bias: reader.vector_hashed(b.attn_qkv_bias(), &mut hasher)?,
+                attn_q_norm: reader.vector_hashed(b.attn_q_norm(), &mut hasher)?,
+                attn_k_norm: reader.vector_hashed(b.attn_k_norm(), &mut hasher)?,
+                attn_out: reader.matrix_hashed(b.attn_out(), &mut hasher)?,
+                attn_out_bias: reader.vector_hashed(b.attn_out_bias(), &mut hasher)?,
+                ln2: reader.vector_hashed(b.ln2(), &mut hasher)?,
+                ffn_gate: reader.matrix_hashed(b.ffn_gate(), &mut hasher)?,
+                ffn_gate_bias: reader.vector_hashed(b.ffn_gate_bias(), &mut hasher)?,
+                ffn_up: reader.matrix_hashed(b.ffn_up(), &mut hasher)?,
+                ffn_up_bias: reader.vector_hashed(b.ffn_up_bias(), &mut hasher)?,
+                ffn_down: reader.matrix_hashed(b.ffn_down(), &mut hasher)?,
+                ffn_down_bias: reader.vector_hashed(b.ffn_down_bias(), &mut hasher)?,
             });
         }
         let tensors = Glm5VisionTowerTensors {
-            patch_embd: reader.matrix(spec.patch_embd())?,
-            patch_embd_alt: reader.matrix(spec.patch_embd_alt())?,
-            patch_embd_bias: reader.vector(spec.patch_embd_bias())?,
+            patch_embd,
+            patch_embd_alt,
+            patch_embd_bias,
             blocks,
-            post_ln: reader.vector(spec.post_ln())?,
-            patch_merger: reader.matrix(spec.patch_merger())?,
-            patch_merger_bias: reader.vector(spec.patch_merger_bias())?,
-            fc: reader.matrix(spec.fc())?,
-            post_norm: reader.vector(spec.post_norm())?,
-            post_norm_bias: reader.vector(spec.post_norm_bias())?,
-            mm_gate: reader.matrix(spec.gate())?,
-            mm_up: reader.matrix(spec.up())?,
-            mm_down: reader.matrix(spec.down())?,
+            post_ln: reader.vector_hashed(spec.post_ln(), &mut hasher)?,
+            patch_merger: reader.matrix_hashed(spec.patch_merger(), &mut hasher)?,
+            patch_merger_bias: reader.vector_hashed(spec.patch_merger_bias(), &mut hasher)?,
+            fc: reader.matrix_hashed(spec.fc(), &mut hasher)?,
+            post_norm: reader.vector_hashed(spec.post_norm(), &mut hasher)?,
+            post_norm_bias: reader.vector_hashed(spec.post_norm_bias(), &mut hasher)?,
+            mm_gate: reader.matrix_hashed(spec.gate(), &mut hasher)?,
+            mm_up: reader.matrix_hashed(spec.up(), &mut hasher)?,
+            mm_down: reader.matrix_hashed(spec.down(), &mut hasher)?,
         };
         let tower = OwnedGlm5VisionTower::new(spec.vision_config().clone(), tensors)?;
-        Ok(Self { spec, tower })
+        let weights_digest = *hasher.finalize().as_bytes();
+        Ok(Self {
+            spec,
+            tower,
+            weights_digest,
+        })
     }
 
     /// The validated projector specification (metadata and tensor directory).
@@ -98,6 +109,14 @@ impl LoadedGlm5Mmproj {
     #[must_use]
     pub const fn vision_config(&self) -> &Glm5VisionConfig {
         self.spec.vision_config()
+    }
+
+    /// Deterministic BLAKE3 digest over the projector's [`Glm5VisionConfig`] hyperparameters and
+    /// every tensor in canonical order (name, dimensions, storage type tag, and decoded payload
+    /// bits), computed once at load.
+    #[must_use]
+    pub const fn weights_digest(&self) -> [u8; 32] {
+        self.weights_digest
     }
 
     /// Refuses a text model whose embedding width differs from the projector output.
@@ -168,6 +187,57 @@ fn matrix_shape(t: &MmprojTensor) -> Result<(usize, usize), GgufError> {
     ))
 }
 
+/// Folds the projector's vision hyperparameters into `hasher` in canonical field order.
+fn hash_vision_config(hasher: &mut blake3::Hasher, cfg: &Glm5VisionConfig) {
+    hasher.update(b"fwe.glm5v.mmproj.v1\0");
+    hasher.update(&cfg.patch_size().to_le_bytes());
+    hasher.update(&cfg.spatial_merge_size().to_le_bytes());
+    hasher.update(&cfg.image_size().to_le_bytes());
+    hasher.update(&cfg.embedding_length().to_le_bytes());
+    hasher.update(&cfg.feed_forward_length().to_le_bytes());
+    hasher.update(&cfg.block_count().to_le_bytes());
+    hasher.update(&cfg.head_count().to_le_bytes());
+    hasher.update(&cfg.projection_dim().to_le_bytes());
+    hasher.update(&cfg.merger_ffn_length().to_le_bytes());
+    hasher.update(&cfg.model_min_pixels().to_le_bytes());
+    hasher.update(&cfg.model_max_pixels().to_le_bytes());
+    hasher.update(&cfg.swiglu_clamp().to_bits().to_le_bytes());
+    hasher.update(&cfg.layer_norm_eps().to_bits().to_le_bytes());
+    hasher.update(&cfg.rope_theta().to_bits().to_le_bytes());
+    for v in cfg.image_mean() {
+        hasher.update(&v.to_bits().to_le_bytes());
+    }
+    for v in cfg.image_std() {
+        hasher.update(&v.to_bits().to_le_bytes());
+    }
+}
+
+/// Folds one tensor's metadata and decoded payload bits into `hasher`.
+fn hash_tensor_payload(hasher: &mut blake3::Hasher, t: &MmprojTensor, data: &VisionTensorData) {
+    hasher.update(&(t.name().len() as u64).to_le_bytes());
+    hasher.update(t.name().as_bytes());
+    hasher.update(&(t.dims().len() as u64).to_le_bytes());
+    for &d in t.dims() {
+        hasher.update(&d.to_le_bytes());
+    }
+    match data {
+        VisionTensorData::F32(values) => {
+            hasher.update(b"f32\0");
+            hasher.update(&(values.len() as u64).to_le_bytes());
+            for &v in values {
+                hasher.update(&v.to_bits().to_le_bytes());
+            }
+        }
+        VisionTensorData::Bf16(values) => {
+            hasher.update(b"bf16");
+            hasher.update(&(values.len() as u64).to_le_bytes());
+            for &bits in values {
+                hasher.update(&bits.to_le_bytes());
+            }
+        }
+    }
+}
+
 /// Reads and decodes projector tensors after [`check_spec_payload_budget`] has validated the
 /// per-tensor and cumulative payload limits, reusing one raw byte buffer across tensors.
 struct TensorReader<'g> {
@@ -183,16 +253,28 @@ impl<'g> TensorReader<'g> {
         }
     }
 
-    fn matrix(&mut self, t: &MmprojTensor) -> Result<OwnedVisionMatrix, GgufError> {
+    fn matrix_hashed(
+        &mut self,
+        t: &MmprojTensor,
+        hasher: &mut blake3::Hasher,
+    ) -> Result<OwnedVisionMatrix, GgufError> {
         let (rows, cols) = matrix_shape(t)?;
-        Ok(OwnedVisionMatrix::new(rows, cols, self.read(t)?)?)
+        let data = self.read(t)?;
+        hash_tensor_payload(hasher, t, &data);
+        Ok(OwnedVisionMatrix::new(rows, cols, data)?)
     }
 
-    fn vector(&mut self, t: &MmprojTensor) -> Result<OwnedVisionVector, GgufError> {
+    fn vector_hashed(
+        &mut self,
+        t: &MmprojTensor,
+        hasher: &mut blake3::Hasher,
+    ) -> Result<OwnedVisionVector, GgufError> {
         if t.dims().len() != 1 {
             return Err(GgufError::InvalidTensorDims);
         }
-        Ok(OwnedVisionVector::new(self.read(t)?)?)
+        let data = self.read(t)?;
+        hash_tensor_payload(hasher, t, &data);
+        Ok(OwnedVisionVector::new(data)?)
     }
 
     /// Reads and decodes one tensor's payload (`F32` to `f32`, `Bf16` to its bit patterns).
@@ -495,6 +577,39 @@ mod tests {
         write_gguf_file(&ok_path, &kvs_for(8, 8, 1, 8), &data)?;
         let loaded = LoadedGlm5Mmproj::open(&ok_path)?;
         assert_eq!(loaded.vision_config().block_count(), 1);
+        let loaded_again = LoadedGlm5Mmproj::open(&ok_path)?;
+        assert_eq!(loaded.weights_digest(), loaded_again.weights_digest());
+
+        // Flipping one weight byte or one hyperparameter changes `weights_digest()`.
+        let mut mutated_payloads = payloads.clone();
+        mutated_payloads[0][0] = 0x3f;
+        let mutated_data: Vec<GgufTensorData<'_>> = ok_specs
+            .iter()
+            .zip(&mutated_payloads)
+            .map(|((name, dims, ty), payload)| GgufTensorData {
+                name: name.as_str(),
+                dims: dims.as_slice(),
+                ggml_type: *ty,
+                payload: payload.as_slice(),
+            })
+            .collect();
+        let mutated_weight_path = dir.path().join("mutated_weight.gguf");
+        write_gguf_file(&mutated_weight_path, &kvs_for(8, 8, 1, 8), &mutated_data)?;
+        let mutated_weight = LoadedGlm5Mmproj::open(&mutated_weight_path)?;
+        assert_ne!(mutated_weight.weights_digest(), loaded.weights_digest());
+
+        // Overwrite `swiglu_clamp` to verify hyperparameters enter `weights_digest()`.
+        let mut kvs_clamp = kvs_for(8, 8, 1, 8);
+        if let Some(entry) = kvs_clamp
+            .iter_mut()
+            .find(|kv| matches!(kv, GgufKv::F32("clip.vision.swiglu_clamp", _)))
+        {
+            *entry = GgufKv::F32("clip.vision.swiglu_clamp", 12.0);
+        }
+        let mutated_cfg_path = dir.path().join("mutated_cfg.gguf");
+        write_gguf_file(&mutated_cfg_path, &kvs_clamp, &data)?;
+        let mutated_cfg = LoadedGlm5Mmproj::open(&mutated_cfg_path)?;
+        assert_ne!(mutated_cfg.weights_digest(), loaded.weights_digest());
         Ok(())
     }
 }

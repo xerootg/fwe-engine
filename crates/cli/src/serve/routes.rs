@@ -28,6 +28,10 @@ use super::signals::{ChainRequest, ModelIdentity, signals_body};
 use super::slot::{
     GenerationOutcome, GenerationRequest, ReasoningBudgetPlan, SlotPin, StreamDelta,
 };
+use super::vision::{
+    ImageSpan, encode_rendered_prompt_with_images, extract_emitted_image_payloads,
+    resolve_image_token_id, validate_request_media,
+};
 use super::{
     DefaultSamplingConfig, EnqueuedJob, InferenceJob, MAX_QUEUED_JOBS, QueueTicket, READ_TIMEOUT,
     SharedState, StreamEvent, WRITE_TIMEOUT,
@@ -201,7 +205,7 @@ pub(super) fn handle_connection(state: &SharedState, mut stream: TcpStream) {
                 "model_path": state.cfg.model_path_label,
                 "weights": state.cfg.model_weights,
                 "order_id": state.cfg.order_id,
-                "modalities": { "vision": false, "audio": false },
+                "modalities": { "vision": state.vision.is_some(), "audio": false },
                 "build_info": "fwe-engine"
             });
             if state.cfg.ctx_per_slot_configured {
@@ -364,6 +368,8 @@ pub(super) fn assistant_message(
 
 pub(super) struct CompletionJobSpec {
     prompt_tokens: Vec<u32>,
+    image_spans: Vec<ImageSpan>,
+    image_embeddings: Option<(Arc<[f32]>, usize, u32)>,
     /// The chat request's prefix-chain context; `None` for raw completions and requests
     /// that cannot carry a chain.
     chain: Option<ChainRequest>,
@@ -389,6 +395,15 @@ pub(super) struct CompletionJobSpec {
 impl CompletionJobSpec {
     pub(super) fn set_prompt_tokens(&mut self, prompt_tokens: Vec<u32>) {
         self.prompt_tokens = prompt_tokens;
+    }
+
+    pub(super) fn set_prompt_images(
+        &mut self,
+        image_spans: Vec<ImageSpan>,
+        image_embeddings: Option<(Arc<[f32]>, usize, u32)>,
+    ) {
+        self.image_spans = image_spans;
+        self.image_embeddings = image_embeddings;
     }
 
     pub(super) fn set_priority(&mut self, priority: ClassPriority) {
@@ -506,12 +521,16 @@ pub(super) fn resolve_json_schema(
 fn compile_schema_grammar(
     state: &SharedState,
     schema: &Option<crate::json_schema::OrderedJson>,
+    think_close: Option<&str>,
 ) -> Result<Option<Arc<Grammar>>, String> {
     let Some(schema) = schema else {
         return Ok(None);
     };
-    let gbnf = crate::json_schema::json_schema_to_grammar(schema)
-        .map_err(|err| format!("invalid json_schema: {err}"))?;
+    let gbnf = match think_close {
+        Some(tag) => crate::tool_grammar::build_json_schema_grammar_with_think_close(schema, tag)?,
+        None => crate::json_schema::json_schema_to_grammar(schema)
+            .map_err(|err| format!("invalid json_schema: {err}"))?,
+    };
     fwe_runtime::grammar::Grammar::compile(&gbnf, "root", Some(&state.grammar_vocab))
         .map(|grammar| Some(Arc::new(grammar)))
         .map_err(|err| format!("invalid json_schema grammar: {err}"))
@@ -1099,7 +1118,11 @@ pub(super) fn prepare_chat_job_spec(
     {
         return Err("cannot specify both grammar and json_schema / response_format".to_owned());
     }
-    let schema_grammar = compile_schema_grammar(state, &schema)?;
+    let tool_grammar = state.dialect.tool_call_grammar();
+    let schema_think_close = rendered
+        .started_in_think
+        .then(|| tool_grammar.think_close_tag());
+    let schema_grammar = compile_schema_grammar(state, &schema, schema_think_close)?;
     let grammar = request_grammar(state, parsed.grammar.as_deref())?;
     let mut grammar = schema_grammar.or(grammar);
 
@@ -1119,7 +1142,6 @@ pub(super) fn prepare_chat_job_spec(
     let function_tools = declared_function_tools(tools);
     let parallel_tool_calls = parsed.parallel_tool_calls.unwrap_or(true);
     let mut grammar_trigger: Option<Vec<Vec<u8>>> = None;
-    let tool_grammar = state.dialect.tool_call_grammar();
     let open_tag = tool_grammar.open_tag();
     let eager: Option<(Vec<String>, Option<String>)> = match tool_choice {
         ToolChoice::None => {
@@ -1242,6 +1264,8 @@ pub(super) fn prepare_chat_job_spec(
 
     Ok(CompletionJobSpec {
         prompt_tokens,
+        image_spans: Vec::new(),
+        image_embeddings: None,
         chain,
         pin,
         max_tokens,
@@ -1269,6 +1293,10 @@ fn handle_chat_completions(
             return;
         }
     };
+    if let Err(msg) = validate_request_media(&parsed.messages, state.vision.is_some()) {
+        write_invalid_request(stream, msg);
+        return;
+    }
     let pin = match slot_pin(state, parsed.fwe_slot.as_ref()) {
         Ok(pin) => pin,
         Err((status, reason, body)) => {
@@ -1302,7 +1330,52 @@ fn handle_chat_completions(
             return;
         }
     };
-    let (prompt_tokens, message_tokens) = rendered.encode_with_message_boundaries(&state.tokenizer);
+    let image_token_id = resolve_image_token_id(&state.tokenizer);
+    let (prompt_tokens, message_tokens, image_spans, image_embeddings) =
+        if rendered.emitted_images.is_empty() {
+            let (tokens, boundaries) = rendered.encode_with_message_boundaries(&state.tokenizer);
+            (tokens, boundaries, Vec::new(), None)
+        } else {
+            let Some(vision) = state.vision.as_ref() else {
+                write_invalid_request(
+                    stream,
+                    "image input requires a server started with --mmproj",
+                );
+                return;
+            };
+            let payloads = match extract_emitted_image_payloads(&rendered.emitted_images) {
+                Ok(p) => p,
+                Err(msg) => {
+                    write_invalid_request(stream, msg);
+                    return;
+                }
+            };
+            let prepared = match vision.encode_images(&payloads) {
+                Ok(p) => p,
+                Err(msg) => {
+                    write_invalid_request(stream, msg);
+                    return;
+                }
+            };
+            let encoded = match encode_rendered_prompt_with_images(
+                &rendered,
+                &state.tokenizer,
+                &prepared.plans,
+                image_token_id,
+            ) {
+                Ok(out) => out,
+                Err(msg) => {
+                    write_invalid_request(stream, msg);
+                    return;
+                }
+            };
+            (
+                encoded.tokens,
+                encoded.message_tokens,
+                encoded.image_spans,
+                Some((prepared.embeddings, prepared.hidden, image_token_id)),
+            )
+        };
     // The chain hashes each message object exactly as the client sent it (explicit nulls
     // and unmodelled keys included), so the body is read once more as plain JSON only
     // after request, grammar, and sampling validation succeeded.
@@ -1326,6 +1399,7 @@ fn handle_chat_completions(
         state.cfg.signals_salt.as_ref(),
     );
     spec.prompt_tokens = prompt_tokens;
+    spec.set_prompt_images(image_spans, image_embeddings);
     spec.set_priority(client_priority);
     let response_model = parsed
         .model
@@ -1445,7 +1519,7 @@ fn handle_legacy_completions(
         );
         return;
     }
-    let schema_grammar = match compile_schema_grammar(state, &schema) {
+    let schema_grammar = match compile_schema_grammar(state, &schema, None) {
         Ok(grammar) => grammar,
         Err(msg) => {
             write_invalid_request(stream, msg);
@@ -1466,6 +1540,8 @@ fn handle_legacy_completions(
         stream,
         CompletionJobSpec {
             prompt_tokens,
+            image_spans: Vec::new(),
+            image_embeddings: None,
             chain: None,
             pin,
             max_tokens,
@@ -1972,6 +2048,8 @@ pub(super) fn enqueue_inference_job(
     let job = InferenceJob {
         request: GenerationRequest {
             prompt_tokens: spec.prompt_tokens,
+            image_spans: spec.image_spans,
+            image_embeddings: spec.image_embeddings,
             max_tokens: spec.max_tokens,
             requested_max_tokens: spec.requested_max_tokens,
             sampling: spec.sampling,

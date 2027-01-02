@@ -18,15 +18,22 @@ use std::thread::JoinHandle;
 
 use fwe_formats::disk_cache_os::{DirLock, FsSpace, fs_space, release_file_page_cache};
 
-/// `FWED` v1: magic of a disk prompt-cache file.
+use super::vision::{
+    ImageSpan, image_spans_compatible_up_to, prefix_matches_with_spans, validate_image_spans,
+};
+
+/// `FWED` v2: magic of a disk prompt-cache file.
 const MAGIC: [u8; 4] = *b"FWED";
 /// Trailing magic proving the blobs were written whole.
 const END_MAGIC: [u8; 4] = *b"PEND";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// Header-field bounds rejecting a bad file before any large allocation or read.
 const MAX_KEY_BYTES: usize = 65_536;
 const MAX_TOKENS: u64 = 1 << 30;
 const MAX_CHECKPOINTS: usize = 65_536;
+const MAX_IMAGE_SPANS: usize = 65_536;
+/// On-disk byte size of one image-span record (`start: u64, len: u64, digest: [u8; 32]`).
+const IMAGE_SPAN_WIRE_BYTES: u64 = 8 + 8 + 32;
 /// Hash digest length of the header and of every blob (`blake3`).
 const DIGEST_LEN: u64 = 32;
 /// Write buffering for the multi-hundred-MiB state blobs.
@@ -68,12 +75,13 @@ pub(super) struct DiskCheckpointBlob {
     pub(super) bytes: Box<[u8]>,
 }
 
-/// A parked conversation fully serialized for the disk tier: its tokens, its engine-state
-/// stream, and its checkpoints' compact streams. Every byte is already in memory, so the
-/// background writer needs no engine access.
+/// A parked conversation fully serialized for the disk tier: its tokens, image spans, engine-state
+/// stream, and checkpoints' compact streams. Every byte is already in memory, so the background
+/// writer needs no engine access.
 #[derive(Debug, Clone)]
 pub(super) struct DiskSpillPayload {
     pub(super) tokens: Box<[u32]>,
+    pub(super) image_spans: Box<[ImageSpan]>,
     pub(super) state_bytes: Box<[u8]>,
     pub(super) checkpoints: Box<[DiskCheckpointBlob]>,
 }
@@ -83,6 +91,7 @@ pub(super) struct DiskSpillPayload {
 struct DiskEntryMeta {
     seq: u64,
     tokens: Box<[u32]>,
+    image_spans: Box<[ImageSpan]>,
     /// Strictly ascending checkpoint token counts.
     checkpoint_lengths: Box<[usize]>,
     size_bytes: u64,
@@ -90,12 +99,19 @@ struct DiskEntryMeta {
 }
 
 impl DiskEntryMeta {
-    /// The longest strict-prefix match of `prompt` against this entry when the restoring
-    /// slot retains at most `max_checkpoints` newest checkpoints: the whole entry when
-    /// `prompt` continues it (leaving at least one prompt token to evaluate), otherwise the
+    /// The longest strict-prefix match of `(prompt, prompt_spans)` against this entry when the
+    /// restoring slot retains at most `max_checkpoints` newest checkpoints: the whole entry when
+    /// the prompt continues it (leaving at least one prompt token to evaluate), otherwise the
     /// largest matching checkpoint among the `max_checkpoints` newest serialized checkpoints.
-    fn reusable_for_prompt(&self, prompt: &[u32], max_checkpoints: usize) -> usize {
-        if self.tokens.len() < prompt.len() && prompt.starts_with(&self.tokens) {
+    fn reusable_for_prompt(
+        &self,
+        prompt: &[u32],
+        prompt_spans: &[ImageSpan],
+        max_checkpoints: usize,
+    ) -> usize {
+        if self.tokens.len() < prompt.len()
+            && prefix_matches_with_spans(&self.tokens, &self.image_spans, prompt, prompt_spans)
+        {
             self.tokens.len()
         } else {
             let keep_from = self
@@ -105,7 +121,11 @@ impl DiskEntryMeta {
             self.checkpoint_lengths[keep_from..]
                 .iter()
                 .rev()
-                .find(|&&k| k < prompt.len() && prompt.starts_with(&self.tokens[..k]))
+                .find(|&&k| {
+                    k < prompt.len()
+                        && prompt.starts_with(&self.tokens[..k])
+                        && image_spans_compatible_up_to(&self.image_spans, prompt_spans, k)
+                })
                 .copied()
                 .unwrap_or(0)
         }
@@ -133,12 +153,12 @@ impl Default for DiskCore {
 }
 
 impl DiskCore {
-    /// Unlinks and forgets every entry the conversation `tokens` extends (they are obsolete
-    /// strict prefixes of it).
-    fn erase_prefixes(&mut self, tokens: &[u32]) {
+    /// Unlinks and forgets every entry the conversation `(tokens, spans)` extends (they are
+    /// obsolete strict prefixes of it with matching image spans).
+    fn erase_prefixes(&mut self, tokens: &[u32], spans: &[ImageSpan]) {
         let mut removed: Vec<PathBuf> = Vec::new();
         self.entries.retain(|entry| {
-            if tokens.starts_with(&entry.tokens) {
+            if prefix_matches_with_spans(&entry.tokens, &entry.image_spans, tokens, spans) {
                 removed.push(entry.path.clone());
                 self.total_bytes = self.total_bytes.saturating_sub(entry.size_bytes);
                 false
@@ -288,11 +308,14 @@ impl DiskShared {
     fn stage_and_publish(&self, payload: &DiskSpillPayload) -> Option<DiskEntryMeta> {
         {
             let core = lock_core(self);
-            if core
-                .entries
-                .iter()
-                .any(|entry| entry.tokens.starts_with(&payload.tokens))
-            {
+            if core.entries.iter().any(|entry| {
+                prefix_matches_with_spans(
+                    &payload.tokens,
+                    &payload.image_spans,
+                    &entry.tokens,
+                    &entry.image_spans,
+                )
+            }) {
                 return None;
             }
         }
@@ -302,9 +325,13 @@ impl DiskShared {
             .map(|ckpt| (ckpt.token_count, ckpt.bytes.len() as u64))
             .collect();
         let state_size = payload.state_bytes.len() as u64;
-        let Some(expected) =
-            expected_file_size(&self.key, &payload.tokens, state_size, &checkpoints)
-        else {
+        let Some(expected) = expected_file_size(
+            &self.key,
+            &payload.tokens,
+            &payload.image_spans,
+            state_size,
+            &checkpoints,
+        ) else {
             eprintln!("prompt cache disk: entry exceeds the file-format bounds, dropped");
             return None;
         };
@@ -333,6 +360,7 @@ impl DiskShared {
             seq,
             &self.key,
             &payload.tokens,
+            &payload.image_spans,
             state_size,
             checkpoints,
         ) {
@@ -391,7 +419,7 @@ impl DiskShared {
     /// Indexes a published entry, erasing the strict prefixes it supersedes.
     fn insert_entry(&self, meta: DiskEntryMeta) {
         let mut core = lock_core(self);
-        core.erase_prefixes(&meta.tokens);
+        core.erase_prefixes(&meta.tokens, &meta.image_spans);
         let pos = core.entries.partition_point(|entry| entry.seq < meta.seq);
         core.total_bytes = core.total_bytes.saturating_add(meta.size_bytes);
         core.entries.insert(pos, meta);
@@ -450,6 +478,7 @@ impl DiskShared {
                 Ok(header) => found.push(DiskEntryMeta {
                     seq,
                     tokens: header.tokens,
+                    image_spans: header.image_spans,
                     checkpoint_lengths: header.checkpoint_lengths,
                     size_bytes: file_len,
                     path,
@@ -523,27 +552,34 @@ fn entry_name(dir: &Path, seq: u64, ext: &str) -> PathBuf {
     dir.join(format!("pc-{seq:016x}{ext}"))
 }
 
-/// Shared `FWED` v1 byte-layout sum for a validated checkpoint table: header fields,
-/// header digest, state blob + digest, each checkpoint blob + digest, and `PEND`.
+/// Shared `FWED` v2 byte-layout sum for a validated checkpoint and image-span table: header
+/// fields, header digest, state blob + digest, each checkpoint blob + digest, and `PEND`.
 fn fwed_layout_size(
     key_len: usize,
     n_tokens: u64,
     state_size: u64,
     checkpoint_sizes: impl IntoIterator<Item = u64>,
     n_ckpts: usize,
+    n_image_spans: usize,
 ) -> Option<u64> {
     if key_len > MAX_KEY_BYTES
         || n_tokens == 0
         || n_tokens > MAX_TOKENS
         || n_ckpts > MAX_CHECKPOINTS
+        || n_image_spans > MAX_IMAGE_SPANS
         || state_size == 0
     {
         return None;
     }
     let header_body = (4_u64 + 4 + 4)
         .checked_add(u64::try_from(key_len).ok()?)?
-        .checked_add(8 + 8 + 4)?
+        .checked_add(8 + 8 + 4 + 4)?
         .checked_add(u64::try_from(n_ckpts).ok()?.checked_mul(16)?)?
+        .checked_add(
+            u64::try_from(n_image_spans)
+                .ok()?
+                .checked_mul(IMAGE_SPAN_WIRE_BYTES)?,
+        )?
         .checked_add(n_tokens.checked_mul(4)?)?;
     let mut size = header_body
         .checked_add(DIGEST_LEN)?
@@ -564,6 +600,7 @@ fn fwed_layout_size(
 fn expected_file_size(
     key: &str,
     tokens: &[u32],
+    image_spans: &[ImageSpan],
     state_size: u64,
     checkpoints: &[(usize, u64)],
 ) -> Option<u64> {
@@ -574,12 +611,16 @@ fn expected_file_size(
         }
         prev_count = count;
     }
+    if validate_image_spans(image_spans, tokens.len()).is_err() {
+        return None;
+    }
     fwed_layout_size(
         key.len(),
         u64::try_from(tokens.len()).ok()?,
         state_size,
         checkpoints.iter().map(|&(_, size)| size),
         checkpoints.len(),
+        image_spans.len(),
     )
 }
 
@@ -587,14 +628,15 @@ fn expected_file_size(
 /// itself and its exact size.
 struct VerifiedHeader {
     tokens: Box<[u32]>,
+    image_spans: Box<[ImageSpan]>,
     checkpoint_lengths: Box<[usize]>,
     checkpoint_sizes: Box<[u64]>,
     state_size: u64,
 }
 
 /// Reads and fully validates the header of `file` (whose length is `file_len`): magic,
-/// version, cache key, field bounds, exact file size, token array, and header hash. The
-/// exact-size check bounds every read before any of them runs.
+/// version, cache key, field bounds, exact file size, image-span table, token array, and
+/// header hash. The exact-size check bounds every read before any of them runs.
 fn read_header(file: &mut File, key: &str, file_len: u64) -> Result<VerifiedHeader, ()> {
     let mut hasher = blake3::Hasher::new();
     let mut read_hashed = |buf: &mut [u8]| -> Result<(), ()> {
@@ -632,7 +674,15 @@ fn read_header(file: &mut File, key: &str, file_len: u64) -> Result<VerifiedHead
     let mut n_ckpts_buf = [0_u8; 4];
     read_hashed(&mut n_ckpts_buf)?;
     let n_ckpts = u32::from_le_bytes(n_ckpts_buf) as usize;
-    if n_tokens == 0 || n_tokens > MAX_TOKENS || state_size == 0 || n_ckpts > MAX_CHECKPOINTS {
+    let mut n_spans_buf = [0_u8; 4];
+    read_hashed(&mut n_spans_buf)?;
+    let n_image_spans = u32::from_le_bytes(n_spans_buf) as usize;
+    if n_tokens == 0
+        || n_tokens > MAX_TOKENS
+        || state_size == 0
+        || n_ckpts > MAX_CHECKPOINTS
+        || n_image_spans > MAX_IMAGE_SPANS
+    {
         return Err(());
     }
     let min_possible_len = fwed_layout_size(
@@ -641,6 +691,7 @@ fn read_header(file: &mut File, key: &str, file_len: u64) -> Result<VerifiedHead
         state_size,
         std::iter::repeat_n(1_u64, n_ckpts),
         n_ckpts,
+        n_image_spans,
     )
     .ok_or(())?;
     if file_len < min_possible_len {
@@ -670,10 +721,36 @@ fn read_header(file: &mut File, key: &str, file_len: u64) -> Result<VerifiedHead
         state_size,
         checkpoint_sizes.iter().copied(),
         n_ckpts,
+        n_image_spans,
     )
     .ok_or(())?;
     if expected_size != file_len {
         return Err(());
+    }
+    let mut image_spans = Vec::with_capacity(n_image_spans);
+    let mut prev_end = 0_u64;
+    for _ in 0..n_image_spans {
+        let mut start_buf = [0_u8; 8];
+        read_hashed(&mut start_buf)?;
+        let start_u64 = u64::from_le_bytes(start_buf);
+        let mut len_buf = [0_u8; 8];
+        read_hashed(&mut len_buf)?;
+        let len_u64 = u64::from_le_bytes(len_buf);
+        let mut digest = [0_u8; 32];
+        read_hashed(&mut digest)?;
+        if len_u64 == 0 {
+            return Err(());
+        }
+        let end_u64 = start_u64.checked_add(len_u64).ok_or(())?;
+        if end_u64 > n_tokens || start_u64 < prev_end {
+            return Err(());
+        }
+        prev_end = end_u64;
+        image_spans.push(ImageSpan {
+            start: usize::try_from(start_u64).map_err(|_| ())?,
+            len: usize::try_from(len_u64).map_err(|_| ())?,
+            digest,
+        });
     }
     let tokens_byte_len = n_tokens.checked_mul(4).ok_or(())?;
     let mut token_bytes = vec![0_u8; tokens_byte_len as usize];
@@ -693,6 +770,7 @@ fn read_header(file: &mut File, key: &str, file_len: u64) -> Result<VerifiedHead
     }
     Ok(VerifiedHeader {
         tokens: tokens.into_boxed_slice(),
+        image_spans: image_spans.into_boxed_slice(),
         checkpoint_lengths: checkpoint_lengths.into_boxed_slice(),
         checkpoint_sizes: checkpoint_sizes.into_boxed_slice(),
         state_size,
@@ -718,6 +796,7 @@ struct PendingEntry {
     dir: PathBuf,
     seq: u64,
     tokens: Box<[u32]>,
+    image_spans: Box<[ImageSpan]>,
     checkpoint_lengths: Box<[usize]>,
     expected_size: u64,
 }
@@ -729,10 +808,11 @@ impl EntryFileWriter {
         seq: u64,
         key: &str,
         tokens: &[u32],
+        image_spans: &[ImageSpan],
         state_size: u64,
         checkpoints: &[(usize, u64)],
     ) -> Result<Self, String> {
-        let expected_size = expected_file_size(key, tokens, state_size, checkpoints)
+        let expected_size = expected_file_size(key, tokens, image_spans, state_size, checkpoints)
             .ok_or_else(|| "entry exceeds the file-format bounds".to_owned())?;
         let tmp_path = entry_name(dir, seq, ".tmp");
         let mut open_opts = std::fs::OpenOptions::new();
@@ -759,6 +839,7 @@ impl EntryFileWriter {
                 dir: dir.to_path_buf(),
                 seq,
                 tokens: tokens.to_vec().into_boxed_slice(),
+                image_spans: image_spans.to_vec().into_boxed_slice(),
                 checkpoint_lengths: checkpoints
                     .iter()
                     .map(|&(count, _)| count)
@@ -768,7 +849,14 @@ impl EntryFileWriter {
             },
             published: false,
         };
-        if let Err(err) = write_header(&mut writer, key, tokens, state_size, checkpoints) {
+        if let Err(err) = write_header(
+            &mut writer,
+            key,
+            tokens,
+            image_spans,
+            state_size,
+            checkpoints,
+        ) {
             writer.abort();
             return Err(err);
         }
@@ -880,6 +968,7 @@ impl EntryFileWriter {
         Ok(DiskEntryMeta {
             seq: self.entry.seq,
             tokens: std::mem::take(&mut self.entry.tokens),
+            image_spans: std::mem::take(&mut self.entry.image_spans),
             checkpoint_lengths: std::mem::take(&mut self.entry.checkpoint_lengths),
             size_bytes: size,
             path,
@@ -909,12 +998,13 @@ fn sync_parent_dir(dir: &Path) {
     let _ = dir;
 }
 
-/// Writes the hashed header (magic, version, key, counts, checkpoint table, tokens) and the
-/// header hash digest that closes it.
+/// Writes the hashed header (magic, version, key, counts, checkpoint table, image spans,
+/// tokens) and the header hash digest that closes it.
 fn write_header(
     writer: &mut EntryFileWriter,
     key: &str,
     tokens: &[u32],
+    image_spans: &[ImageSpan],
     state_size: u64,
     checkpoints: &[(usize, u64)],
 ) -> Result<(), String> {
@@ -928,6 +1018,8 @@ fn write_header(
     writer.write_hashed(&state_size.to_le_bytes())?;
     let n_ckpts = u32::try_from(checkpoints.len()).map_err(|_| "checkpoint count overflow")?;
     writer.write_hashed(&n_ckpts.to_le_bytes())?;
+    let n_spans = u32::try_from(image_spans.len()).map_err(|_| "image span count overflow")?;
+    writer.write_hashed(&n_spans.to_le_bytes())?;
     for &(token_count, ckpt_size) in checkpoints {
         writer.write_hashed(
             &u64::try_from(token_count)
@@ -935,6 +1027,19 @@ fn write_header(
                 .to_le_bytes(),
         )?;
         writer.write_hashed(&ckpt_size.to_le_bytes())?;
+    }
+    for span in image_spans {
+        writer.write_hashed(
+            &u64::try_from(span.start)
+                .map_err(|_| "image span start overflow")?
+                .to_le_bytes(),
+        )?;
+        writer.write_hashed(
+            &u64::try_from(span.len)
+                .map_err(|_| "image span len overflow")?
+                .to_le_bytes(),
+        )?;
+        writer.write_hashed(&span.digest)?;
     }
     for token in tokens {
         writer.write_hashed(&token.to_le_bytes())?;
@@ -1002,6 +1107,7 @@ pub(super) struct ClaimedEntry {
     file: File,
     path: PathBuf,
     tokens: Box<[u32]>,
+    image_spans: Box<[ImageSpan]>,
     checkpoint_lengths: Box<[usize]>,
     checkpoint_sizes: Box<[u64]>,
     state_size: u64,
@@ -1011,6 +1117,11 @@ impl ClaimedEntry {
     /// The claimed conversation's committed tokens.
     pub(super) fn tokens(&self) -> &[u32] {
         &self.tokens
+    }
+
+    /// The claimed conversation's committed image spans.
+    pub(super) fn image_spans(&self) -> &[ImageSpan] {
+        &self.image_spans
     }
 
     /// The claimed conversation's checkpoint token counts, strictly ascending.
@@ -1098,11 +1209,18 @@ impl Drop for ClaimedEntry {
     }
 }
 
+/// Tokens and image spans of the spill payload currently being written to disk.
+#[derive(Debug)]
+struct InFlightEntry {
+    tokens: Box<[u32]>,
+    image_spans: Box<[ImageSpan]>,
+}
+
 /// The spill queue shared with the background writer thread.
 #[derive(Debug, Default)]
 struct WriteQueue {
     pending: VecDeque<DiskSpillPayload>,
-    in_flight: Option<Box<[u32]>>,
+    in_flight: Option<InFlightEntry>,
     cancel_in_flight: bool,
     stop: bool,
 }
@@ -1225,28 +1343,27 @@ impl PromptCacheDisk {
         self.stream_min_bytes
     }
 
-    /// Whether any disk entry already starts with `tokens` (a new entry would be a strict
-    /// prefix of it, so parking it adds nothing).
-    pub(super) fn has_prompt(&self, tokens: &[u32]) -> bool {
+    /// Whether any disk entry already starts with `(tokens, spans)` (a new entry would be a
+    /// strict prefix of it with matching image spans, so parking it adds nothing).
+    pub(super) fn has_prompt(&self, tokens: &[u32], spans: &[ImageSpan]) -> bool {
         let core = lock_core(&self.shared);
-        core.entries
-            .iter()
-            .any(|entry| entry.tokens.starts_with(tokens))
+        core.entries.iter().any(|entry| {
+            prefix_matches_with_spans(tokens, spans, &entry.tokens, &entry.image_spans)
+        })
     }
 
-    /// Drops queued, in-flight, and indexed disk entries the conversation `tokens` extends.
-    pub(super) fn erase_prefixes(&self, tokens: &[u32]) {
+    /// Drops queued, in-flight, and indexed disk entries the conversation `(tokens, spans)`
+    /// extends.
+    pub(super) fn erase_prefixes(&self, tokens: &[u32], spans: &[ImageSpan]) {
         {
             let mut queue = lock_queue(&self.queue);
             let before = queue.pending.len();
-            queue
-                .pending
-                .retain(|payload| !tokens.starts_with(&payload.tokens));
-            if queue
-                .in_flight
-                .as_deref()
-                .is_some_and(|in_flight| tokens.starts_with(in_flight))
-            {
+            queue.pending.retain(|payload| {
+                !prefix_matches_with_spans(&payload.tokens, &payload.image_spans, tokens, spans)
+            });
+            if queue.in_flight.as_ref().is_some_and(|in_flight| {
+                prefix_matches_with_spans(&in_flight.tokens, &in_flight.image_spans, tokens, spans)
+            }) {
                 queue.cancel_in_flight = true;
             }
             if queue.pending.len() != before {
@@ -1254,18 +1371,19 @@ impl PromptCacheDisk {
                 self.queue.cv.notify_all();
             }
         }
-        lock_core(&self.shared).erase_prefixes(tokens);
+        lock_core(&self.shared).erase_prefixes(tokens, spans);
     }
 
-    /// The best disk entry for `prompt` that beats the running best `(best_reusable,
-    /// best_f_keep)` left by the slot and the RAM tier, under the same selection rule the
-    /// RAM cache applies: the entry fits the slot's context, only the `max_checkpoints`
+    /// The best disk entry for `(prompt, prompt_spans)` that beats the running best
+    /// `(best_reusable, best_f_keep)` left by the slot and the RAM tier, under the same selection
+    /// rule the RAM cache applies: the entry fits the slot's context, only the `max_checkpoints`
     /// newest serialized checkpoints are usable on restore, at least a quarter of the entry
     /// is kept, and it wins strictly on reusable token count while tying or beating keep
     /// fraction.
     pub(super) fn find_better(
         &self,
         prompt: &[u32],
+        prompt_spans: &[ImageSpan],
         slot_n_ctx: usize,
         max_checkpoints: usize,
         best_reusable: usize,
@@ -1279,7 +1397,7 @@ impl PromptCacheDisk {
             if entry.tokens.len() > slot_n_ctx {
                 continue;
             }
-            let reusable = entry.reusable_for_prompt(prompt, max_checkpoints);
+            let reusable = entry.reusable_for_prompt(prompt, prompt_spans, max_checkpoints);
             if reusable == 0 {
                 continue;
             }
@@ -1296,13 +1414,14 @@ impl PromptCacheDisk {
         best_seq
     }
 
-    /// Finds and claims the best disk entry for `prompt` that beats `(best_reusable,
-    /// best_f_keep)`. If the top candidate's file vanished or fails header verification on
-    /// open, `claim` drops it from the index and removes the file, and the loop advances to
-    /// the next best disk entry rather than giving up early.
+    /// Finds and claims the best disk entry for `(prompt, prompt_spans)` that beats
+    /// `(best_reusable, best_f_keep)`. If the top candidate's file vanished or fails header
+    /// verification on open, `claim` drops it from the index and removes the file, and the loop
+    /// advances to the next best disk entry rather than giving up early.
     pub(super) fn claim_better(
         &self,
         prompt: &[u32],
+        prompt_spans: &[ImageSpan],
         slot_n_ctx: usize,
         max_checkpoints: usize,
         best_reusable: usize,
@@ -1310,6 +1429,7 @@ impl PromptCacheDisk {
     ) -> Option<ClaimedEntry> {
         while let Some(seq) = self.find_better(
             prompt,
+            prompt_spans,
             slot_n_ctx,
             max_checkpoints,
             best_reusable,
@@ -1350,6 +1470,7 @@ impl PromptCacheDisk {
                 file,
                 path: meta.path,
                 tokens: header.tokens,
+                image_spans: header.image_spans,
                 checkpoint_lengths: header.checkpoint_lengths,
                 checkpoint_sizes: header.checkpoint_sizes,
                 state_size: header.state_size,
@@ -1372,22 +1493,27 @@ impl PromptCacheDisk {
     pub(super) fn begin_stream(
         &self,
         tokens: &[u32],
+        image_spans: &[ImageSpan],
         state_size: u64,
         checkpoints: &[(usize, u64)],
     ) -> Result<Option<StreamLease>, String> {
         self.drain();
         {
             let core = lock_core(&self.shared);
-            if core
-                .entries
-                .iter()
-                .any(|entry| entry.tokens.starts_with(tokens))
-            {
+            if core.entries.iter().any(|entry| {
+                prefix_matches_with_spans(tokens, image_spans, &entry.tokens, &entry.image_spans)
+            }) {
                 return Ok(None);
             }
         }
-        let expected = expected_file_size(&self.shared.key, tokens, state_size, checkpoints)
-            .ok_or_else(|| "entry exceeds the file-format bounds".to_owned())?;
+        let expected = expected_file_size(
+            &self.shared.key,
+            tokens,
+            image_spans,
+            state_size,
+            checkpoints,
+        )
+        .ok_or_else(|| "entry exceeds the file-format bounds".to_owned())?;
         if !self.shared.make_room(expected) {
             return Ok(None);
         }
@@ -1400,6 +1526,7 @@ impl PromptCacheDisk {
             seq,
             &self.shared.key,
             tokens,
+            image_spans,
             state_size,
             checkpoints,
         )?;
@@ -1424,11 +1551,14 @@ impl PromptCacheDisk {
     pub(super) fn write_reserved_seq(&self, payload: &DiskSpillPayload, seq: u64) -> bool {
         {
             let core = lock_core(&self.shared);
-            if core
-                .entries
-                .iter()
-                .any(|entry| entry.tokens.starts_with(&payload.tokens))
-            {
+            if core.entries.iter().any(|entry| {
+                prefix_matches_with_spans(
+                    &payload.tokens,
+                    &payload.image_spans,
+                    &entry.tokens,
+                    &entry.image_spans,
+                )
+            }) {
                 return false;
             }
         }
@@ -1438,9 +1568,13 @@ impl PromptCacheDisk {
             .map(|ckpt| (ckpt.token_count, ckpt.bytes.len() as u64))
             .collect();
         let state_size = payload.state_bytes.len() as u64;
-        let Some(expected) =
-            expected_file_size(&self.shared.key, &payload.tokens, state_size, &checkpoints)
-        else {
+        let Some(expected) = expected_file_size(
+            &self.shared.key,
+            &payload.tokens,
+            &payload.image_spans,
+            state_size,
+            &checkpoints,
+        ) else {
             eprintln!("prompt cache disk: entry exceeds the file-format bounds, dropped");
             return false;
         };
@@ -1655,7 +1789,10 @@ fn writer_loop(shared: Arc<DiskShared>, queue: Arc<QueueShared>) {
             }
             match guard.pending.pop_front() {
                 Some(payload) => {
-                    guard.in_flight = Some(payload.tokens.clone());
+                    guard.in_flight = Some(InFlightEntry {
+                        tokens: payload.tokens.clone(),
+                        image_spans: payload.image_spans.clone(),
+                    });
                     guard.cancel_in_flight = false;
                     drop(guard);
                     queue.cv.notify_all();

@@ -8,8 +8,10 @@
 //! prompt up strictly: at least one prompt token must remain to evaluate, so a prompt equal
 //! to a checkpoint's tokens reuses an earlier entry rather than all of its tokens.
 
-/// One captured checkpoint: the exact prompt/committed tokens at capture, the conversation's
-/// admission id, and the architecture's opaque engine checkpoint.
+use super::vision::{ImageSpan, image_spans_compatible_up_to, spans_before};
+
+/// One captured checkpoint: the exact prompt/committed tokens and image spans at capture, the
+/// conversation's admission id, and the architecture's opaque engine checkpoint.
 #[derive(Debug, Clone)]
 pub(super) struct SeqCheckpointEntry<T>
 where
@@ -19,6 +21,8 @@ where
     token_count: usize,
     /// The `N` prompt/committed tokens at capture.
     tokens: Box<[u32]>,
+    /// Image spans starting strictly before `token_count`.
+    image_spans: Box<[ImageSpan]>,
     /// The conversation's `last_admitted` at capture.
     task_id: u64,
     payload: T,
@@ -31,6 +35,10 @@ impl<T: Clone> SeqCheckpointEntry<T> {
 
     pub(super) fn tokens(&self) -> &[u32] {
         &self.tokens
+    }
+
+    pub(super) fn image_spans(&self) -> &[ImageSpan] {
+        &self.image_spans
     }
 
     pub(super) fn payload(&self) -> &T {
@@ -101,6 +109,13 @@ impl<T: Clone> SeqCheckpointRing<T> {
             .map_or(&[], |entry| entry.tokens.as_ref())
     }
 
+    /// The newest entry's captured image spans, or an empty slice.
+    pub(super) fn newest_image_spans(&self) -> &[ImageSpan] {
+        self.entries
+            .last()
+            .map_or(&[], |entry| entry.image_spans.as_ref())
+    }
+
     /// The newest entry's token count.
     pub(super) fn last_token_count(&self) -> Option<usize> {
         self.entries.last().map(|entry| entry.token_count)
@@ -136,6 +151,7 @@ impl<T: Clone> SeqCheckpointRing<T> {
         &mut self,
         token_count: usize,
         tokens: &[u32],
+        image_spans: &[ImageSpan],
         task_id: u64,
         min_step: usize,
         payload: T,
@@ -175,6 +191,7 @@ impl<T: Clone> SeqCheckpointRing<T> {
             SeqCheckpointEntry {
                 token_count,
                 tokens: tokens.to_vec().into_boxed_slice(),
+                image_spans: spans_before(image_spans, token_count),
                 task_id,
                 payload,
             },
@@ -182,13 +199,19 @@ impl<T: Clone> SeqCheckpointRing<T> {
         self.refresh_lengths();
     }
 
-    /// The newest entry whose tokens are a strict prefix of `prompt_tokens`: at least one
-    /// prompt token must remain to evaluate, so a checkpoint at exactly `prompt_tokens.len()`
-    /// never matches and an earlier one is reused instead.
-    pub(super) fn best_for_prompt(&self, prompt_tokens: &[u32]) -> Option<&SeqCheckpointEntry<T>> {
+    /// The newest entry whose tokens and image spans are a strict prefix of `prompt_tokens`
+    /// and `prompt_spans`: at least one prompt token must remain to evaluate, so a checkpoint at
+    /// exactly `prompt_tokens.len()` never matches and an earlier one is reused instead.
+    pub(super) fn best_for_prompt(
+        &self,
+        prompt_tokens: &[u32],
+        prompt_spans: &[ImageSpan],
+    ) -> Option<&SeqCheckpointEntry<T>> {
         let max_reuse = prompt_tokens.len().saturating_sub(1);
         self.entries.iter().rev().find(|entry| {
-            entry.token_count <= max_reuse && prompt_tokens[..entry.token_count] == *entry.tokens
+            entry.token_count <= max_reuse
+                && prompt_tokens[..entry.token_count] == *entry.tokens
+                && image_spans_compatible_up_to(&entry.image_spans, prompt_spans, entry.token_count)
         })
     }
 
@@ -221,7 +244,8 @@ impl<T: Clone> SeqCheckpointRing<T> {
         Ok(())
     }
 
-    /// Heap bytes the ring's copies occupy: every entry's token array plus its payload.
+    /// Heap bytes the ring's copies occupy: every entry's token array, image-span table, plus
+    /// its payload.
     pub(super) fn allocated_bytes(&self) -> usize
     where
         T: CheckpointPayload,
@@ -230,6 +254,7 @@ impl<T: Clone> SeqCheckpointRing<T> {
             .iter()
             .map(|entry| {
                 core::mem::size_of_val(&*entry.tokens)
+                    .saturating_add(core::mem::size_of_val(&*entry.image_spans))
                     .saturating_add(entry.payload.checkpoint_bytes())
             })
             .sum()

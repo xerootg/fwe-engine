@@ -49,6 +49,9 @@ mod signals;
 mod slot;
 #[cfg(test)]
 mod tests;
+mod vision;
+#[cfg(test)]
+mod vision_tests;
 
 use http::{AuthPolicy, write_json_response};
 use prompt_cache_disk::{DiskCacheConfig, DiskCacheSettings, PromptCacheDisk};
@@ -374,6 +377,8 @@ struct SharedState {
     cfg: ServerConfig,
     tokenizer: Arc<BpeTokenizer>,
     dialect: Arc<dyn ChatDialect>,
+    /// Bounded multimodal image processor (`Some` when `--mmproj` was passed at startup).
+    vision: Option<Arc<vision::VisionProcessor>>,
     /// The grammar's view of the tokenizer's vocabulary, built once at startup: request
     /// grammars compile against it (`<piece>` token elements resolve through it). The
     /// slot builds its own copy with the server's stop-token set as the end-of-generation
@@ -1179,12 +1184,15 @@ fn resolve_sched_policy(flags: SchedCliFlags) -> Result<SchedPolicy, String> {
 /// Entrypoint for `fwe serve <path.gguf> ...`.
 pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
-        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [--elastic-kv [--elastic-kv-refuse] [--elastic-kv-floor-mib N] [--elastic-kv-stream-max N] [--elastic-kv-floor-cells N] [--elastic-kv-gen-reserve N] [--elastic-kv-margin N] [--elastic-kv-shrink N]] [(-cram | --cache-ram) MIB] [--cache-disk DIR [--cache-disk-mib MIB] [--cache-disk-min-free-pct PCT] [--cache-disk-queue N] [--cache-disk-stream-mib MIB]] [--shutdown-timeout-ms MS] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru] [--expert-lfu-half-life N] [--expert-second-chance N] [--expert-snapshot <bank.k3sn> [--expert-snapshot-every SECS]] [--expert-reserve-mib N [--expert-valve-floor 0..=100] [--expert-valve-interval-ms MS] [--expert-valve-regrow-secs S]]]".into());
+        return Err("usage: fwe serve <path.gguf> [--host 0.0.0.0] [--port 8090] [--alias qwen3.8-27b] [--mmproj <path.gguf>] [--image-min-tokens N] [--image-max-tokens N] [--threads N] [--max-seq-len N | --ctx-per-slot N0,N1,...] [--ctx-per-slot-headroom N] [--slot-reserve N] [--decode-batch-max N] [--priority-hold-prompts] [--prefill-turns [--prefill-short-first]] [--prefill-share F [--prefill-share-same F] [--prefill-same-free N] [--prefill-decode-share]] [--kv f32|f16|q8_0] [--gpu-vram-mib N] [--gpu-backend cpu|auto|cuda|hip] [--glm-prefill-order int8-tile|lane32] [--fpga-dev /dev/xdma0] [--fpga-bdf 0000:01:00.0] [--fpga-share 0.08] [--fpga-cpu N] [--fpga-max-k N] [--no-fpga-prefill] [--use-mtp] [--spec-ngram N] [--spec-draft-max N] [--ctx-checkpoints N] [--checkpoint-min-step N] [--elastic-kv [--elastic-kv-refuse] [--elastic-kv-floor-mib N] [--elastic-kv-stream-max N] [--elastic-kv-floor-cells N] [--elastic-kv-gen-reserve N] [--elastic-kv-margin N] [--elastic-kv-shrink N]] [(-cram | --cache-ram) MIB] [--cache-disk DIR [--cache-disk-mib MIB] [--cache-disk-min-free-pct PCT] [--cache-disk-queue N] [--cache-disk-stream-mib MIB]] [--shutdown-timeout-ms MS] [--parallel N] [--api-key KEY[,KEY2,...]] [--api-key-file PATH] [--api-key-env VAR] [--client-classes PATH] [--signals-salt-env VAR] [--static-dir DIR] [--default-max-tokens N] [--temp F] [--top-p F] [--top-k N] [--min-p F] [--repeat-penalty F] [--repeat-last-n N] [--frequency-penalty F] [--presence-penalty F] [--reasoning-budget N] [--reasoning-budget-message STR] [--metrics] [(--expert-store store.k3xs | --nvme-p2p 0000:02:00.0 [--nvme-p2p-model <substr>]) (--expert-bank-mib N | --expert-bank-records N) [--expert-bank-lru] [--expert-lfu-half-life N] [--expert-second-chance N] [--expert-snapshot <bank.k3sn> [--expert-snapshot-every SECS]] [--expert-reserve-mib N [--expert-valve-floor 0..=100] [--expert-valve-interval-ms MS] [--expert-valve-regrow-secs S]]]".into());
     }
     let gguf_path = Path::new(&args[0]);
     let mut host = String::from("0.0.0.0");
     let mut port: u16 = 8090;
     let mut alias: Option<String> = None;
+    let mut mmproj_path: Option<PathBuf> = None;
+    let mut image_min_tokens: Option<u32> = None;
+    let mut image_max_tokens: Option<u32> = None;
     let mut threads: usize = crate::DEFAULT_CPU_THREADS;
     let mut max_seq_len: usize = 32768;
     let mut max_seq_len_explicit = false;
@@ -1250,6 +1258,34 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             "--alias" => {
                 i += 1;
                 alias = Some(args.get(i).ok_or("--alias requires a value")?.clone());
+            }
+            "--mmproj" => {
+                i += 1;
+                mmproj_path = Some(PathBuf::from(
+                    args.get(i).ok_or("--mmproj requires a value")?,
+                ));
+            }
+            "--image-min-tokens" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--image-min-tokens requires a value")?;
+                let val: u32 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --image-min-tokens `{raw}` (expected >= 1)"))?;
+                if val == 0 {
+                    return Err("--image-min-tokens must be >= 1".into());
+                }
+                image_min_tokens = Some(val);
+            }
+            "--image-max-tokens" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--image-max-tokens requires a value")?;
+                let val: u32 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --image-max-tokens `{raw}` (expected >= 1)"))?;
+                if val == 0 {
+                    return Err("--image-max-tokens must be >= 1".into());
+                }
+                image_max_tokens = Some(val);
             }
             "--threads" => {
                 i += 1;
@@ -1791,6 +1827,16 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     if threads == 0 {
         return Err("--threads must be >= 1".into());
     }
+    let mmproj_path = mmproj_path.or_else(|| {
+        std::env::var("FWE_MMPROJ")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    if (image_min_tokens.is_some() || image_max_tokens.is_some()) && mmproj_path.is_none() {
+        return Err("--image-min-tokens and --image-max-tokens require --mmproj <path>".into());
+    }
     let ResolvedSlotLayout {
         max_seq_len,
         parallel,
@@ -1969,7 +2015,7 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let dialect = select_chat_dialect(&arch)?;
     default_sampling.validate_for_dialect(dialect.as_ref())?;
     let page_bytes = u64::try_from(fwe_expert_store::page_size()?.bytes())?;
-    let model_weights = signals::weights_identity(&checkpoint, page_bytes)?;
+    let mut model_weights = signals::weights_identity(&checkpoint, page_bytes)?;
     let elastic_allocator: Option<std::sync::Arc<dyn fwe_core::elastic::ElasticAllocator>> =
         elastic_policy.is_enabled().then(|| {
             std::sync::Arc::new(fwe_expert_store::elastic_vm::VirtualElasticAllocator)
@@ -1999,6 +2045,33 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
             allocator: elastic_allocator,
         },
     )?;
+    let vision = match mmproj_path {
+        Some(ref path) => {
+            let text_cfg = engine.glm5_text_config().ok_or_else(|| {
+                format!(
+                    "--mmproj requires a `glm5-next` text model, got `{}`",
+                    engine.arch_label()
+                )
+            })?;
+            let mmproj = fwe_formats::mmproj::LoadedGlm5Mmproj::open(path)?;
+            mmproj.require_text_compatibility(text_cfg)?;
+            let active_vision_cfg = mmproj
+                .vision_config()
+                .with_token_budget(image_min_tokens, image_max_tokens)?;
+            model_weights = vision::vision_model_weights_identity(
+                &model_weights,
+                &mmproj.weights_digest(),
+                &active_vision_cfg,
+            );
+            Some(Arc::new(vision::VisionProcessor::new(
+                mmproj,
+                active_vision_cfg,
+                text_cfg.hidden(),
+                threads,
+            )?))
+        }
+        None => None,
+    };
     if parallel > 1 && !engine.supports_multi_slot() {
         return Err(
             "--parallel above 1 needs multi-slot conversation state, which this single-conversation GPU backend does not support"
@@ -2105,7 +2178,14 @@ pub(crate) fn cmd_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error
         shutdown: ShutdownSignal::from_os_watch(signal_watch),
     };
     let settings = cfg.slot;
-    let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tokenizer), dialect, expert_seed)?;
+    let (shared, jobs) = start_http(
+        listener,
+        cfg,
+        Arc::clone(&tokenizer),
+        dialect,
+        vision,
+        expert_seed,
+    )?;
     // The engine stays on this thread, the one that initialized the CUDA context.
     let elastic_state = elastic_policy.is_enabled().then(|| {
         elastic_kv::ElasticKvState::new(
@@ -2252,6 +2332,7 @@ fn start_http(
     cfg: ServerConfig,
     tokenizer: Arc<BpeTokenizer>,
     dialect: Arc<dyn ChatDialect>,
+    vision: Option<Arc<vision::VisionProcessor>>,
     expert_store: Option<crate::glm5_expert_store::ExpertStoreStats>,
 ) -> io::Result<(Arc<SharedState>, mpsc::Receiver<InferenceJob>)> {
     let (job_tx, job_rx) = mpsc::sync_channel::<InferenceJob>(MAX_CONCURRENT_CONNS);
@@ -2273,6 +2354,7 @@ fn start_http(
         cfg,
         tokenizer,
         dialect,
+        vision,
         grammar_vocab,
         job_tx: Mutex::new(job_tx),
         slots,
@@ -2852,6 +2934,7 @@ fn run_slot_worker(
                 select_unpinned_whole_prefix(
                     &infos,
                     &waiting[idx].job.request.prompt_tokens,
+                    &waiting[idx].job.request.image_spans,
                     waiting[idx].job.requested_max_tokens,
                     shared.cfg.ctx_slot_headroom,
                     shared.cfg.auth.classes(),

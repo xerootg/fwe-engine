@@ -2344,6 +2344,27 @@ impl<'a> ImageEmbeddingCursor<'a> {
         self.remaining_tokens() == 0
     }
 
+    /// Advances the cursor past the image placeholders already resident in a reused prompt
+    /// prefix `cached_tokens`.
+    ///
+    /// Returns the number of skipped placeholder rows on success. If `cached_tokens` contains
+    /// more placeholders than remain in the cursor, returns
+    /// [`Glm5RunnerError::ImageTokenCountMismatch`] without advancing `self.consumed`.
+    pub fn skip_cached_tokens(&mut self, cached_tokens: &[u32]) -> Result<usize, Glm5RunnerError> {
+        let need = cached_tokens
+            .iter()
+            .filter(|&&tok| tok == self.image_token_id)
+            .count();
+        if need > self.remaining_tokens() {
+            return Err(Glm5RunnerError::ImageTokenCountMismatch {
+                expected_tokens: self.total_tokens(),
+                actual_tokens: self.consumed + need,
+            });
+        }
+        self.consumed += need;
+        Ok(need)
+    }
+
     /// Fails with [`Glm5RunnerError::ImageTokenCountMismatch`] while rows remain, so a caller can
     /// check that a prompt's placeholders used every image row.
     pub fn require_exhausted(&self) -> Result<(), Glm5RunnerError> {
@@ -7654,6 +7675,76 @@ mod state_stream_tests {
             ImageEmbeddingCursor::new(&rows, 0, 7),
             Err(Glm5RunnerError::ImageEmbeddingShape { hidden: 0, .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn image_cursor_skip_cached_tokens_resumes_prefix_and_rejects_overflow_atomically() -> TestResult
+    {
+        let cfg = tiny_test_config(4, 1, 0)?;
+        let hidden = cfg.hidden();
+        let img = GLM5_IMAGE_TOKEN_ID;
+        // Two images (3 rows + 2 rows) separated by text tokens.
+        let tokens = [1, 2, img, img, img, 3, 4, img, img, 5];
+        let rows = image_rows(5, hidden);
+        let mut weights = SyntheticGlm5Weights::new(cfg.clone())?;
+
+        // Cold reference over the full prompt.
+        let mut cold = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut cold_cursor = ImageEmbeddingCursor::for_glm5(&rows, hidden)?;
+        let want = prefill_with_images(&mut cold, &mut weights, &tokens, &mut cold_cursor, 10)?;
+        cold_cursor.require_exhausted()?;
+
+        // Cached prefix covering the first image plus the first row of the second image (4 image
+        // rows skipped), then resuming the remaining suffix with a fresh cursor.
+        let split = 8; // [1, 2, img, img, img, 3, 4, img]
+        let mut resumed = Glm5Runner::new_boxed(cfg.clone(), 64, KvPrecision::F16)?;
+        let mut prefix_cursor = ImageEmbeddingCursor::for_glm5(&rows, hidden)?;
+        prefill_with_images(
+            &mut resumed,
+            &mut weights,
+            &tokens[..split],
+            &mut prefix_cursor,
+            4,
+        )?;
+        assert_eq!(prefix_cursor.consumed_tokens(), 4);
+
+        let mut suffix_cursor = ImageEmbeddingCursor::for_glm5(&rows, hidden)?;
+        let skipped = suffix_cursor.skip_cached_tokens(&tokens[..split])?;
+        assert_eq!(skipped, 4);
+        assert_eq!(suffix_cursor.consumed_tokens(), 4);
+        assert_eq!(suffix_cursor.remaining_tokens(), 1);
+        let got = prefill_with_images(
+            &mut resumed,
+            &mut weights,
+            &tokens[split..],
+            &mut suffix_cursor,
+            2,
+        )?;
+        suffix_cursor.require_exhausted()?;
+        assert_eq!(
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        // Overflow rejection must leave `consumed_tokens()` untouched.
+        let mut overflow_cursor = ImageEmbeddingCursor::for_glm5(&rows, hidden)?;
+        assert_eq!(overflow_cursor.skip_cached_tokens(&tokens[..5])?, 3);
+        assert_eq!(overflow_cursor.consumed_tokens(), 3);
+        let too_many = [img, img, img];
+        let err = overflow_cursor.skip_cached_tokens(&too_many);
+        assert!(matches!(
+            err,
+            Err(Glm5RunnerError::ImageTokenCountMismatch {
+                expected_tokens: 5,
+                actual_tokens: 6,
+            })
+        ));
+        assert_eq!(
+            overflow_cursor.consumed_tokens(),
+            3,
+            "failed skip_cached_tokens must not mutate consumed"
+        );
         Ok(())
     }
 

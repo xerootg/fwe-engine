@@ -187,6 +187,7 @@ fn start_shared_with_config(
         Arc::new(tokenizer),
         Arc::new(crate::chat::ChatMl),
         None,
+        None,
     )?;
     let worker_state = Arc::clone(&shared);
     std::thread::spawn(move || {
@@ -212,6 +213,7 @@ fn start_without_worker(parallel: usize) -> Result<StartedServer, Box<dyn std::e
         Arc::new(tokenizer()?),
         Arc::new(crate::chat::ChatMl),
         None,
+        None,
     )?;
     Ok((addr, shared, jobs))
 }
@@ -233,6 +235,7 @@ fn bare_shared_with_config(
         cfg,
         tokenizer: Arc::new(tokenizer()?),
         dialect: Arc::new(crate::chat::ChatMl),
+        vision: None,
         grammar_vocab: grammar_vocab_for_tests()?,
         job_tx: Mutex::new(job_tx),
         slots: (0..parallel)
@@ -928,6 +931,8 @@ fn qwen4_slot(
 fn greedy_request(prompt: &[u32], max_tokens: usize) -> GenerationRequest {
     GenerationRequest {
         prompt_tokens: prompt.to_vec(),
+        image_spans: Vec::new(),
+        image_embeddings: None,
         max_tokens,
         requested_max_tokens: Some(max_tokens),
         sampling: SamplingParams::default(),
@@ -1997,6 +2002,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
                 started_in_think: true,
                 has_tools,
                 tool_schemas: schemas,
+                emitted_images: Vec::new(),
             })
         }
 
@@ -2092,7 +2098,7 @@ fn chat_completion_dispatches_through_configured_chat_dialect() -> TestResult {
         shutdown_timeout: Duration::from_millis(DEFAULT_SHUTDOWN_TIMEOUT_MS),
         shutdown: ShutdownSignal::manual(),
     };
-    let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tok), dialect, None)?;
+    let (shared, jobs) = start_http(listener, cfg, Arc::clone(&tok), dialect, None, None)?;
     let worker_state = Arc::clone(&shared);
     std::thread::spawn(move || {
         let mut engine = engine;
@@ -4413,6 +4419,18 @@ impl EngineHandle for FailsDecodeAfter {
     ) -> Result<Option<&[f32]>, String> {
         self.inner.forward_prefill_chunk(chunk, compute_last_logits)
     }
+    fn glm5_text_config(&self) -> Option<&fwe_core::glm5::Glm5Config> {
+        self.inner.glm5_text_config()
+    }
+    fn forward_prefill_chunk_with_images(
+        &mut self,
+        chunk: &[u32],
+        images: &mut fwe_runtime::glm5_model::ImageEmbeddingCursor<'_>,
+        compute_last_logits: bool,
+    ) -> Result<Option<&[f32]>, String> {
+        self.inner
+            .forward_prefill_chunk_with_images(chunk, images, compute_last_logits)
+    }
     fn forward_single_token(&mut self, tok: u32) -> Result<&[f32], String> {
         if self.forwards >= self.fail_after {
             return Err("decode fault injected by the test".to_owned());
@@ -5612,6 +5630,7 @@ fn start_with_defaults(
         Arc::new(tokenizer()?),
         Arc::new(crate::chat::ChatMl),
         None,
+        None,
     )?;
     let worker_state = Arc::clone(&shared);
     std::thread::spawn(move || {
@@ -5670,6 +5689,7 @@ fn props_report_the_sampling_defaults() -> TestResult {
         null_cfg,
         Arc::new(tokenizer()?),
         Arc::new(crate::chat::ChatMl),
+        None,
         None,
     )?;
     std::thread::spawn(move || {
@@ -5877,6 +5897,8 @@ fn synthetic_chat_request(
     );
     Ok(GenerationRequest {
         prompt_tokens: prompt,
+        image_spans: Vec::new(),
+        image_embeddings: None,
         max_tokens,
         requested_max_tokens: Some(max_tokens),
         sampling: SamplingParams::default(),
@@ -6258,6 +6280,8 @@ fn tool_choice_request(
     let think_close_tokens = tokenizer.encode(think_close, true);
     Ok(GenerationRequest {
         prompt_tokens: prompt,
+        image_spans: Vec::new(),
+        image_embeddings: None,
         max_tokens,
         requested_max_tokens: Some(max_tokens),
         sampling: SamplingParams::default(),
@@ -6757,6 +6781,8 @@ fn slot_speculation_gates_constraints_and_stays_lossless_on_lazy_tool_grammars()
     // on `spec_slot` and prevents `first_byte` from being emitted at position 0.
     let banned_req = GenerationRequest {
         prompt_tokens: prompt_tokens.clone(),
+        image_spans: Vec::new(),
+        image_embeddings: None,
         max_tokens: 12,
         requested_max_tokens: None,
         sampling: SamplingParams::default(),
@@ -6893,6 +6919,8 @@ fn slot_speculation_gates_constraints_and_stays_lossless_on_lazy_tool_grammars()
         let cap_tokens = pos + 18;
         let make_mid_req = || GenerationRequest {
             prompt_tokens: prompt_tokens.clone(),
+            image_spans: Vec::new(),
+            image_embeddings: None,
             max_tokens: cap_tokens,
             requested_max_tokens: None,
             sampling: SamplingParams::default(),
@@ -7048,6 +7076,7 @@ fn start_glm5_server(
         cfg,
         Arc::new(tok.clone()),
         Arc::new(crate::chat::Glm5Next),
+        None,
         None,
     )?;
     let worker_state = Arc::clone(&shared);
@@ -8606,29 +8635,38 @@ fn anthropic_empty_messages_mid_turn_system_on_chatml_tool_choice_pinning_and_va
     assert_eq!(stale_json["error"]["type"], json!("slot_conflict"));
     assert_eq!(stale_json["error"]["code"], json!("slot_epoch"));
 
-    // 5. Image & document rejection (`test_anthropic_vision_format_accepted` and
-    //    `test_anthropic_tool_result_with_image`) return 400 with `"image input is not supported"`.
-    for img_payload in [
-        json!({
-            "messages": [{
-                "role": "user",
-                "content": [
-                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AAAA" } },
-                    { "type": "text", "text": "What is this?" }
+    // 5. Image rejection on a text-only server (`--mmproj` absent), external URL source,
+    //    and `system` image blocks all return HTTP 400 with explicit reasons.
+    for (img_payload, expected_needle) in [
+        (
+            json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AAAA" } },
+                        { "type": "text", "text": "What is this?" }
+                    ]
+                }]
+            }),
+            "requires a server started with --mmproj",
+        ),
+        (
+            json!({
+                "messages": [
+                    { "role": "user", "content": "Read image" },
+                    { "role": "assistant", "content": [{ "type": "tool_use", "id": "t1", "name": "read", "input": {} }] },
+                    { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": [{ "type": "image", "source": { "type": "url", "url": "https://example.invalid/a.png" } }] }] }
                 ]
-            }]
-        }),
-        json!({
-            "messages": [
-                { "role": "user", "content": "Read image" },
-                { "role": "assistant", "content": [{ "type": "tool_use", "id": "t1", "name": "read", "input": {} }] },
-                { "role": "user", "content": [{ "type": "tool_result", "tool_use_id": "t1", "content": [{ "type": "image", "source": { "type": "url", "url": "https://example.invalid/a.png" } }] }] }
-            ]
-        }),
-        json!({
-            "system": [{ "type": "image", "source": { "type": "base64", "data": "AAAA" } }],
-            "messages": [{ "role": "user", "content": "hi" }]
-        }),
+            }),
+            "external image urls are not supported",
+        ),
+        (
+            json!({
+                "system": [{ "type": "image", "source": { "type": "base64", "data": "AAAA" } }],
+                "messages": [{ "role": "user", "content": "hi" }]
+            }),
+            "image input is not supported in `system` messages",
+        ),
     ] {
         for path in ["/v1/messages", "/v1/messages/count_tokens"] {
             let (st, raw) =
@@ -8641,8 +8679,8 @@ fn anthropic_empty_messages_mid_turn_system_on_chatml_tool_choice_pinning_and_va
                 .unwrap_or("")
                 .to_ascii_lowercase();
             assert!(
-                msg.contains("image input is not supported"),
-                "expected image unsupported message, got: {err}"
+                msg.contains(expected_needle),
+                "expected `{expected_needle}` in 400 error, got: {err}"
             );
         }
     }
@@ -9071,6 +9109,7 @@ fn anthropic_streaming_edge_cases_stop_ties_and_synthetic_model_slot_http() -> T
                 Arc::new(synth_tok),
                 Arc::new(crate::chat::ChatMl),
                 None,
+                None,
             )
             .map_err(|err| err.to_string())?;
             let _ = addr_tx.send(Ok(addr));
@@ -9150,6 +9189,7 @@ fn start_with_config(
         cfg,
         Arc::new(tokenizer()?),
         Arc::new(crate::chat::ChatMl),
+        None,
         None,
     )?;
     let worker_state = Arc::clone(&shared);
@@ -10667,7 +10707,9 @@ fn plan_round_enforces_backpressure_liveness_hold_share_regimes_and_round_robin(
             piece_pending: false,
             t_last_used: id as u64 + 1,
             prompt_tokens: &[],
+            image_spans: &[],
             latest_checkpoint_tokens: &[],
+            latest_checkpoint_image_spans: &[],
             checkpoint_lengths: &[],
             task_tokens,
             task_priority: prio,
@@ -11635,6 +11677,7 @@ fn four_staggered_streams_with_early_exit_match_solo_over_http_on_synthetic_qwen
             Arc::new(tok_probe),
             Arc::new(crate::chat::ChatMl),
             None,
+            None,
         )?;
         let shard_solo = shard.clone();
         let solo_opts = load_opts.clone();
@@ -11701,6 +11744,7 @@ fn four_staggered_streams_with_early_exit_match_solo_over_http_on_synthetic_qwen
             par_cfg,
             Arc::new(tok_par),
             Arc::new(crate::chat::ChatMl),
+            None,
             None,
         )?;
         let rounds_obs = Arc::new(Mutex::new(Vec::new()));
@@ -13085,12 +13129,12 @@ fn glm5_tiny_gguf_checkpoint_ring_all_four_pool_phases_match_cold_run() -> TestR
     let checkpoint = engine.capture_checkpoint(Some(31))?;
     assert_eq!(checkpoint.token_count(), 32);
     assert!(checkpoint.allocated_bytes() > 0);
-    ring.insert(32, &full[..32], 1, 0, checkpoint);
+    ring.insert(32, &full[..32], &[], 1, 0, checkpoint);
     for &n in &phases[1..] {
         engine.forward_single_token(full[n - 1])?;
         let checkpoint = engine.capture_checkpoint(Some(0))?;
         assert_eq!(checkpoint.token_count(), n);
-        ring.insert(n, &full[..n], 1, 0, checkpoint);
+        ring.insert(n, &full[..n], &[], 1, 0, checkpoint);
     }
     assert_eq!(ring.lengths(), &phases.to_vec());
 
@@ -13108,7 +13152,7 @@ fn glm5_tiny_gguf_checkpoint_ring_all_four_pool_phases_match_cold_run() -> TestR
         let idx = phases.iter().position(|&p| p == n).ok_or("phase index")?;
         let probe = &full[..n + 1];
         let entry = ring
-            .best_for_prompt(probe)
+            .best_for_prompt(probe, &[])
             .ok_or_else(|| format!("no ring entry for phase {n}"))?;
         assert_eq!(
             entry.token_count(),
@@ -14240,6 +14284,7 @@ fn disk_prompt_cache_spills_from_ram_through_the_background_writer() -> TestResu
                 .copied()
                 .chain([99])
                 .collect::<Vec<u32>>(),
+            &[],
             64,
             0,
             0,
@@ -15913,6 +15958,7 @@ fn elastic_stream_max_refusal_answers_503_while_sibling_serves()
         Arc::new(tok.clone()),
         Arc::new(crate::chat::ChatMl),
         None,
+        None,
     )?;
     let worker_state = Arc::clone(&shared);
     std::thread::spawn(move || {
@@ -16421,6 +16467,7 @@ fn elastic_signals_prefix_preservation_and_real_slot_outgrow_move_commit()
             Arc::new(tok.clone()),
             Arc::new(crate::chat::ChatMl),
             None,
+            None,
         )?;
         let worker_state = Arc::clone(&shared);
         std::thread::spawn(move || {
@@ -16614,6 +16661,7 @@ fn elastic_mid_stream_sse_refusal_and_real_slot_floor_retire_move_spec_contracts
         cfg,
         Arc::new(tok),
         Arc::new(crate::chat::ChatMl),
+        None,
         None,
     )?;
     let worker_state = Arc::clone(&shared);
@@ -17406,7 +17454,7 @@ fn shutdown_flush_orders_entries_by_age_and_restores_bit_identically() -> TestRe
     let disk = open_disk_cache(cache_dir.path(), 0, 0, 0, 0.0)?;
     assert_eq!(disk.len(), 3);
     let seq_of = |prompt: &[u32]| -> Result<u64, Box<dyn std::error::Error>> {
-        disk.find_better(prompt, 64, 4, 0, -1.0)
+        disk.find_better(prompt, &[], 64, 4, 0, -1.0)
             .ok_or_else(|| "no disk entry matches the probe prompt".into())
     };
     let p2_probe: Vec<u32> = p2_conv.iter().copied().chain([1]).collect();
@@ -17689,6 +17737,7 @@ fn shutdown_refuses_channel_queued_and_waiting_requests_before_active_step_finis
         test_config(1),
         Arc::new(tokenizer()?),
         Arc::new(crate::chat::ChatMl),
+        None,
         None,
     )?;
     let worker_state = Arc::clone(&shared);
@@ -18162,10 +18211,10 @@ fn shutdown_flush_drains_queued_spills_before_reserving_and_orders_fake_engine_e
         let p1_probe: Vec<u32> = p1_conv.iter().copied().chain([1]).collect();
         let p2_probe: Vec<u32> = p2_conv.iter().copied().chain([2]).collect();
         let seq_p1 = reopened
-            .find_better(&p1_probe, 64, 2, 0, -1.0)
+            .find_better(&p1_probe, &[], 64, 2, 0, -1.0)
             .ok_or("missing P1 on disk")?;
         let seq_p2 = reopened
-            .find_better(&p2_probe, 64, 2, 0, -1.0)
+            .find_better(&p2_probe, &[], 64, 2, 0, -1.0)
             .ok_or("missing P2 on disk")?;
         assert!(
             seq_p1 < seq_p2,
@@ -18233,7 +18282,7 @@ fn shutdown_flush_drains_queued_spills_before_reserving_and_orders_fake_engine_e
         assert_eq!(disk.len(), 4);
         let seq_for = |committed: &[u32]| -> Result<u64, Box<dyn std::error::Error>> {
             let probe: Vec<u32> = committed.iter().copied().chain([999]).collect();
-            disk.find_better(&probe, 128, 4, 0, -1.0)
+            disk.find_better(&probe, &[], 128, 4, 0, -1.0)
                 .ok_or_else(|| "missing fake disk entry".into())
         };
         let seq_r1 = seq_for(&r1_committed)?;

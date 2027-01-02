@@ -31,9 +31,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::chat::{
-    ChatCompletionRequest, ChatJson, ChatMessage, ContentPart, IncomingToolCall, MessageContent,
-    PromptSegment, ReasoningEffort, RenderFlags, RenderedChatPrompt, extract_tool_schemas_ordered,
-    template_trim,
+    ChatCompletionRequest, ChatJson, ChatMessage, ContentPart, EmittedImagePart, IncomingToolCall,
+    MessageContent, PromptSegment, ReasoningEffort, RenderFlags, RenderedChatPrompt,
+    extract_tool_schemas_ordered, template_trim,
 };
 
 /// Upper bound on total rendered prompt bytes for a single chat request (`32 MiB`, twice
@@ -91,6 +91,7 @@ For each function call, output the function name and arguments within the follow
 struct PromptBuilder {
     segs: Vec<PromptSegment>,
     total_bytes: usize,
+    emitted_images: Vec<EmittedImagePart>,
 }
 
 impl PromptBuilder {
@@ -98,6 +99,7 @@ impl PromptBuilder {
         Self {
             segs: Vec::with_capacity(cap),
             total_bytes: 0,
+            emitted_images: Vec::new(),
         }
     }
 
@@ -161,6 +163,20 @@ impl PromptBuilder {
         self.segs.push(PromptSegment {
             text: tag.to_owned(),
             parse_special: true,
+        });
+        Ok(())
+    }
+
+    /// Appends an image placeholder tag and records the originating image part in emission order.
+    fn push_image_placeholder(
+        &mut self,
+        kind: &str,
+        fields: &[(String, ChatJson)],
+    ) -> Result<(), String> {
+        self.push_added_tag(IMAGE_PLACEHOLDER)?;
+        self.emitted_images.push(EmittedImagePart {
+            kind: kind.to_owned(),
+            fields: fields.to_vec(),
         });
         Ok(())
     }
@@ -267,13 +283,15 @@ fn append_visible_message_content(
             for part in parts {
                 match part {
                     ContentPart::Text(s) => out.push_literal(s)?,
-                    ContentPart::Object { kind, text, .. } => match kind.as_deref() {
+                    ContentPart::Object { kind, text, extra } => match kind.as_deref() {
                         Some("text") => match text {
                             None => {}
                             Some(None) => out.push_literal("None")?,
                             Some(Some(s)) => out.push_literal(s)?,
                         },
-                        Some("image" | "image_url") => out.push_added_tag(IMAGE_PLACEHOLDER)?,
+                        Some(img_kind @ ("image" | "image_url")) => {
+                            out.push_image_placeholder(img_kind, extra)?;
+                        }
                         Some("video" | "video_url") => out.push_added_tag(VIDEO_PLACEHOLDER)?,
                         Some("audio" | "audio_url" | "input_audio") => {
                             out.push_added_tag(AUDIO_PLACEHOLDER)?;
@@ -336,7 +354,9 @@ fn append_visible_json(out: &mut PromptBuilder, value: Option<&ChatJson>) -> Res
                                     }
                                 }
                             }
-                            Some("image" | "image_url") => out.push_added_tag(IMAGE_PLACEHOLDER)?,
+                            Some(img_kind @ ("image" | "image_url")) => {
+                                out.push_image_placeholder(img_kind, members)?;
+                            }
                             Some("video" | "video_url") => out.push_added_tag(VIDEO_PLACEHOLDER)?,
                             Some("audio" | "audio_url" | "input_audio") => {
                                 out.push_added_tag(AUDIO_PLACEHOLDER)?;
@@ -368,7 +388,7 @@ fn append_visible_json(out: &mut PromptBuilder, value: Option<&ChatJson>) -> Res
 /// segment safety.
 enum AssistantPiece {
     Literal(String),
-    Media(&'static str),
+    Media(&'static str, Option<EmittedImagePart>),
 }
 
 fn collect_assistant_pieces(content: Option<&MessageContent>) -> Vec<AssistantPiece> {
@@ -390,20 +410,26 @@ fn collect_assistant_pieces(content: Option<&MessageContent>) -> Vec<AssistantPi
             for part in parts {
                 match part {
                     ContentPart::Text(s) => push_lit(&mut out, s),
-                    ContentPart::Object { kind, text, .. } => match kind.as_deref() {
+                    ContentPart::Object { kind, text, extra } => match kind.as_deref() {
                         Some("text") => match text {
                             None => {}
                             Some(None) => push_lit(&mut out, "None"),
                             Some(Some(s)) => push_lit(&mut out, s),
                         },
-                        Some("image" | "image_url") => {
-                            out.push(AssistantPiece::Media(IMAGE_PLACEHOLDER));
+                        Some(img_kind @ ("image" | "image_url")) => {
+                            out.push(AssistantPiece::Media(
+                                IMAGE_PLACEHOLDER,
+                                Some(EmittedImagePart {
+                                    kind: img_kind.to_owned(),
+                                    fields: extra.clone(),
+                                }),
+                            ));
                         }
                         Some("video" | "video_url") => {
-                            out.push(AssistantPiece::Media(VIDEO_PLACEHOLDER));
+                            out.push(AssistantPiece::Media(VIDEO_PLACEHOLDER, None));
                         }
                         Some("audio" | "audio_url" | "input_audio") => {
-                            out.push(AssistantPiece::Media(AUDIO_PLACEHOLDER));
+                            out.push(AssistantPiece::Media(AUDIO_PLACEHOLDER, None));
                         }
                         _ => {}
                     },
@@ -986,6 +1012,7 @@ pub(crate) fn render_glm5_chat_prompt_with_options(
         started_in_think: add_generation_prompt,
         has_tools,
         tool_schemas,
+        emitted_images: out.emitted_images,
     })
 }
 
@@ -994,7 +1021,7 @@ fn join_assistant_pieces(pieces: &[AssistantPiece]) -> String {
     for piece in pieces {
         match piece {
             AssistantPiece::Literal(t) => s.push_str(t),
-            AssistantPiece::Media(tag) => s.push_str(tag),
+            AssistantPiece::Media(tag, _) => s.push_str(tag),
         }
     }
     s
@@ -1050,9 +1077,9 @@ fn push_assistant_range_with_media(
     }
     let mut cursor = 0usize;
     for piece in pieces {
-        let (text, is_media) = match piece {
-            AssistantPiece::Literal(t) => (t.as_str(), false),
-            AssistantPiece::Media(tag) => (*tag, true),
+        let (text, is_media, image_part) = match piece {
+            AssistantPiece::Literal(t) => (t.as_str(), false, None),
+            AssistantPiece::Media(tag, img) => (*tag, true, img.as_ref()),
         };
         let next = cursor + text.len();
         let seg_lo = range.start.max(cursor);
@@ -1060,7 +1087,11 @@ fn push_assistant_range_with_media(
         if seg_lo < seg_hi {
             let sub = &text[seg_lo - cursor..seg_hi - cursor];
             if is_media && sub == text {
-                out.push_added_tag(sub)?;
+                if let Some(img) = image_part {
+                    out.push_image_placeholder(&img.kind, &img.fields)?;
+                } else {
+                    out.push_added_tag(sub)?;
+                }
             } else {
                 out.push_literal(sub)?;
             }
@@ -1887,6 +1918,7 @@ mod tests {
         let mut near_cap = PromptBuilder {
             segs: Vec::new(),
             total_bytes: MAX_RENDERED_PROMPT_BYTES - 4096,
+            emitted_images: Vec::new(),
         };
         let target_name = ChatJson::String("k".to_owned());
         let pulled = std::cell::Cell::new(0usize);

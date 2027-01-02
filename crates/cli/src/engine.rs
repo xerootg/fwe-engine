@@ -11,13 +11,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use fwe_core::attention::KvPrecision;
+use fwe_core::glm5::Glm5Config;
 use fwe_core::tensor::MAX_DECODE_COLUMNS;
 use fwe_formats::gguf::ShardedGgufFile;
 use fwe_formats::model_bundle::{DEFAULT_BUNDLE_MANIFEST, ModelBundleReader};
 use fwe_formats::tokenizer::BpeTokenizer;
 use fwe_runtime::cache::LayerCache;
 use fwe_runtime::glm5_ieee_ref::Glm5GpuPrefillPolicy;
-use fwe_runtime::glm5_model::{Glm5Runner, Glm5WeightProvider};
+use fwe_runtime::glm5_model::{Glm5Runner, Glm5WeightProvider, ImageEmbeddingCursor};
 use fwe_runtime::model::{Qwen35Runner, Qwen35Weights, argmax_token};
 use fwe_runtime::qwen4_model::{Qwen4Runner, Qwen4WeightProvider};
 use fwe_runtime::runner::{ColumnPlan, DraftHead, ModelRunner};
@@ -121,6 +122,76 @@ pub(crate) trait RunnerTelemetry<M> {
         decode_steps: usize,
         decode_secs: f64,
     ) -> Option<String>;
+}
+
+/// Compile-time multimodal prefill capability implemented explicitly for every [`ModelRunner`]
+/// so adding a new architecture forces an explicit vision-support decision rather than silently
+/// inheriting a default.
+pub(crate) trait VisionPrefillRunner: ModelRunner {
+    fn glm5_text_config(&self) -> Option<&Glm5Config>;
+
+    fn forward_prefill_chunk_with_images<'a>(
+        &'a mut self,
+        weights: &mut Self::Weights,
+        chunk: &[u32],
+        images: &mut ImageEmbeddingCursor<'_>,
+        compute_last_logits: bool,
+    ) -> Result<Option<&'a [f32]>, String>;
+}
+
+impl VisionPrefillRunner for Glm5Runner {
+    fn glm5_text_config(&self) -> Option<&Glm5Config> {
+        Some(self.config())
+    }
+
+    fn forward_prefill_chunk_with_images<'a>(
+        &'a mut self,
+        weights: &mut Self::Weights,
+        chunk: &[u32],
+        images: &mut ImageEmbeddingCursor<'_>,
+        compute_last_logits: bool,
+    ) -> Result<Option<&'a [f32]>, String> {
+        Glm5Runner::forward_prefill_chunk_with_images(
+            self,
+            weights,
+            chunk,
+            images,
+            compute_last_logits,
+        )
+        .map_err(|err| err.to_string())
+    }
+}
+
+impl VisionPrefillRunner for Qwen35Runner {
+    fn glm5_text_config(&self) -> Option<&Glm5Config> {
+        None
+    }
+
+    fn forward_prefill_chunk_with_images<'a>(
+        &'a mut self,
+        _weights: &mut Self::Weights,
+        _chunk: &[u32],
+        _images: &mut ImageEmbeddingCursor<'_>,
+        _compute_last_logits: bool,
+    ) -> Result<Option<&'a [f32]>, String> {
+        Err("model architecture does not support glm5v image embeddings".to_owned())
+    }
+}
+
+impl VisionPrefillRunner for Qwen4Runner {
+    fn glm5_text_config(&self) -> Option<&Glm5Config> {
+        None
+    }
+
+    fn forward_prefill_chunk_with_images<'a>(
+        &'a mut self,
+        _weights: &mut Self::Weights,
+        _chunk: &[u32],
+        _images: &mut ImageEmbeddingCursor<'_>,
+        _compute_last_logits: bool,
+    ) -> Result<Option<&'a [f32]>, String> {
+        Err("model architecture does not support glm5v image embeddings".to_owned())
+    }
 }
 
 /// Compile-time draft-head policy so trunk-only runners (`NoDraftHead`) and MTP-capable runners
@@ -487,6 +558,19 @@ pub(crate) trait EngineHandle {
         compute_last_logits: bool,
     ) -> Result<Option<&[f32]>, String>;
 
+    /// The loaded GLM-5.3-Flash text configuration when the engine runs `glm5-next`, or `None`
+    /// for other architectures.
+    fn glm5_text_config(&self) -> Option<&Glm5Config>;
+
+    /// Prefills one prompt chunk while scattering projected image rows from `images` at every
+    /// matching image placeholder token.
+    fn forward_prefill_chunk_with_images(
+        &mut self,
+        chunk: &[u32],
+        images: &mut ImageEmbeddingCursor<'_>,
+        compute_last_logits: bool,
+    ) -> Result<Option<&[f32]>, String>;
+
     fn forward_single_token(&mut self, tok: u32) -> Result<&[f32], String>;
 
     /// Advances every conversation in `plan` (`1..=MAX_DECODE_COLUMNS`) by one decode token in a
@@ -601,7 +685,7 @@ pub(crate) trait EngineHandle {
 
 impl<R, M, D> EngineHandle for Engine<R, M, D>
 where
-    R: ModelRunner + StageDigest + RunnerTelemetry<M>,
+    R: VisionPrefillRunner + StageDigest + RunnerTelemetry<M>,
     M: LoadedModel<R::Weights>,
     D: DraftPolicy<R>,
 {
@@ -875,6 +959,25 @@ where
         self.runner
             .forward_prefill_chunk(self.model.weights_mut(), chunk, compute_last_logits)
             .map_err(|err| err.to_string())
+    }
+
+    fn glm5_text_config(&self) -> Option<&Glm5Config> {
+        self.runner.glm5_text_config()
+    }
+
+    fn forward_prefill_chunk_with_images(
+        &mut self,
+        chunk: &[u32],
+        images: &mut ImageEmbeddingCursor<'_>,
+        compute_last_logits: bool,
+    ) -> Result<Option<&[f32]>, String> {
+        self.pending_verify = None;
+        self.runner.forward_prefill_chunk_with_images(
+            self.model.weights_mut(),
+            chunk,
+            images,
+            compute_last_logits,
+        )
     }
 
     fn forward_single_token(&mut self, tok: u32) -> Result<&[f32], String> {
@@ -2420,8 +2523,8 @@ impl ModelLoader for Glm5vMmprojLoader {
         _args: &ModelLoadArgs<'_>,
     ) -> Result<LoadedParts, Box<dyn std::error::Error>> {
         Err(
-            "an mmproj checkpoint carries a vision encoder, not a text model; fwe can inspect \
-             it but does not run vision input yet, so load the text model GGUF instead"
+            "an mmproj checkpoint carries a vision projector, not a standalone text model; pass \
+             the text model GGUF to --model and the projector GGUF to --mmproj"
                 .into(),
         )
     }
@@ -2808,6 +2911,22 @@ pub(crate) mod tests {
         }
         fn format_decode_profile(&self, _m: &TrunkOnlyModel, _n: usize, _s: f64) -> Option<String> {
             None
+        }
+    }
+
+    impl VisionPrefillRunner for TrunkOnlyRunner {
+        fn glm5_text_config(&self) -> Option<&Glm5Config> {
+            None
+        }
+
+        fn forward_prefill_chunk_with_images<'a>(
+            &'a mut self,
+            _weights: &mut Self::Weights,
+            _chunk: &[u32],
+            _images: &mut ImageEmbeddingCursor<'_>,
+            _compute_last_logits: bool,
+        ) -> Result<Option<&'a [f32]>, String> {
+            Err("model architecture does not support glm5v image embeddings".to_owned())
         }
     }
 
@@ -4185,8 +4304,8 @@ pub(crate) mod tests {
         };
         assert_eq!(
             load_err,
-            "an mmproj checkpoint carries a vision encoder, not a text model; fwe can inspect \
-             it but does not run vision input yet, so load the text model GGUF instead"
+            "an mmproj checkpoint carries a vision projector, not a standalone text model; pass \
+             the text model GGUF to --model and the projector GGUF to --mmproj"
         );
         Ok(())
     }

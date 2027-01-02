@@ -2,6 +2,7 @@
 //! preservation, eviction, strict prompt lookup, and truncation.
 
 use super::SeqCheckpointRing;
+use crate::serve::vision::ImageSpan;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -10,7 +11,7 @@ fn tokens(count: usize) -> Vec<u32> {
 }
 
 fn insert_at(ring: &mut SeqCheckpointRing<()>, n: usize, task_id: u64, min_step: usize) {
-    ring.insert(n, &tokens(n), task_id, min_step, ());
+    ring.insert(n, &tokens(n), &[], task_id, min_step, ());
 }
 
 #[test]
@@ -20,9 +21,9 @@ fn insert_ignores_disabled_empty_or_mismatched_boundaries() {
     assert!(disabled.is_empty());
 
     let mut ring = SeqCheckpointRing::<()>::new(4);
-    ring.insert(0, &[], 1, 0, ());
+    ring.insert(0, &[], &[], 1, 0, ());
     assert!(ring.is_empty(), "a zero-token boundary never captures");
-    ring.insert(4, &tokens(3), 1, 0, ());
+    ring.insert(4, &tokens(3), &[], 1, 0, ());
     assert!(
         ring.is_empty(),
         "a token slice shorter than its count never captures"
@@ -40,7 +41,8 @@ fn ring_evicts_oldest_at_capacity_and_keeps_ascending_order() -> TestResult {
     // 4 is evicted (oldest), 12 lands between 8 and 16.
     assert_eq!(ring.lengths(), &[8, 12, 16]);
     assert_eq!(
-        ring.best_for_prompt(&tokens(13)).map(|e| e.token_count()),
+        ring.best_for_prompt(&tokens(13), &[])
+            .map(|e| e.token_count()),
         Some(12),
         "the newest strict prefix wins"
     );
@@ -88,11 +90,13 @@ fn same_task_entries_survive_spacing_compaction_but_strangers_compact() -> TestR
     // Re-inserting at an existing `token_count` supersedes the older entry in place without
     // duplicating the boundary.
     let mut supersede = SeqCheckpointRing::<u32>::new(4);
-    supersede.insert(10, &tokens(10), 1, 0, 11);
-    supersede.insert(10, &tokens(10), 2, 0, 22);
+    supersede.insert(10, &tokens(10), &[], 1, 0, 11);
+    supersede.insert(10, &tokens(10), &[], 2, 0, 22);
     assert_eq!(supersede.lengths(), &[10]);
     assert_eq!(
-        supersede.best_for_prompt(&tokens(11)).map(|e| *e.payload()),
+        supersede
+            .best_for_prompt(&tokens(11), &[])
+            .map(|e| *e.payload()),
         Some(22)
     );
     Ok(())
@@ -121,19 +125,21 @@ fn lookup_reuses_earlier_checkpoint_when_prompt_equals_the_newest() -> TestResul
     // least one prompt token must remain to evaluate. The earlier checkpoint is reused.
     let prompt = tokens(10);
     assert_eq!(
-        ring.best_for_prompt(&prompt).map(|e| e.token_count()),
+        ring.best_for_prompt(&prompt, &[]).map(|e| e.token_count()),
         Some(4)
     );
     // A prompt one token past it reuses the newest.
     assert_eq!(
-        ring.best_for_prompt(&tokens(11)).map(|e| e.token_count()),
+        ring.best_for_prompt(&tokens(11), &[])
+            .map(|e| e.token_count()),
         Some(10)
     );
     // A prompt that only shares a shorter prefix falls back below it.
     let mut diverged = tokens(10);
     diverged[3] = 99;
     assert_eq!(
-        ring.best_for_prompt(&diverged).map(|e| e.token_count()),
+        ring.best_for_prompt(&diverged, &[])
+            .map(|e| e.token_count()),
         None
     );
     Ok(())
@@ -151,7 +157,7 @@ fn truncate_to_keeps_n_past_for_a_second_branch() -> TestResult {
     let mut branch = tokens(10);
     branch.push(77);
     assert_eq!(
-        ring.best_for_prompt(&branch).map(|e| e.token_count()),
+        ring.best_for_prompt(&branch, &[]).map(|e| e.token_count()),
         Some(10)
     );
     ring.truncate_to(3);
@@ -177,5 +183,37 @@ fn should_capture_intermediate_honors_min_step_and_first_capture() -> TestResult
     assert!(ring.should_capture_intermediate(40, 8));
     let disabled = SeqCheckpointRing::<()>::new(0);
     assert!(!disabled.should_capture_intermediate(64, 8));
+    Ok(())
+}
+
+#[test]
+fn best_for_prompt_refuses_checkpoints_past_diverging_image_span() -> TestResult {
+    let span_a = [ImageSpan {
+        start: 6,
+        len: 4,
+        digest: [0x11; 32],
+    }];
+    let span_b = [ImageSpan {
+        start: 6,
+        len: 4,
+        digest: [0x22; 32],
+    }];
+    let mut ring = SeqCheckpointRing::<usize>::new(4);
+    ring.insert(4, &tokens(4), &span_a, 1, 0, 0);
+    ring.insert(8, &tokens(8), &span_a, 1, 0, 0);
+    ring.insert(12, &tokens(12), &span_a, 1, 0, 0);
+    // Same image reuses the newest checkpoint at 12.
+    assert_eq!(
+        ring.best_for_prompt(&tokens(14), &span_a)
+            .map(|e| e.token_count()),
+        Some(12)
+    );
+    // Different image with identical tokens cannot reuse 12 or mid-image 8; falls back to 4.
+    assert_eq!(
+        ring.best_for_prompt(&tokens(14), &span_b)
+            .map(|e| e.token_count()),
+        Some(4)
+    );
+    assert!(ring.allocated_bytes() > 0);
     Ok(())
 }

@@ -31,8 +31,18 @@ fn config(dir: &Path, key: &str) -> DiskCacheConfig {
 }
 
 fn payload(tokens: &[u32], state_len: usize, ckpt_counts: &[usize]) -> DiskSpillPayload {
+    payload_with_spans(tokens, &[], state_len, ckpt_counts)
+}
+
+fn payload_with_spans(
+    tokens: &[u32],
+    image_spans: &[ImageSpan],
+    state_len: usize,
+    ckpt_counts: &[usize],
+) -> DiskSpillPayload {
     DiskSpillPayload {
         tokens: tokens.to_vec().into_boxed_slice(),
+        image_spans: image_spans.to_vec().into_boxed_slice(),
         state_bytes: vec![0xAB_u8; state_len].into_boxed_slice(),
         checkpoints: ckpt_counts
             .iter()
@@ -150,6 +160,7 @@ fn index_deletes_invalid_files_and_keeps_unrelated_ones() -> Result<(), Box<dyn 
             MAX_INDEXED_SEQ + 1,
             "model-key",
             &[15, 16],
+            &[],
             8,
             &[],
         )?;
@@ -159,8 +170,15 @@ fn index_deletes_invalid_files_and_keeps_unrelated_ones() -> Result<(), Box<dyn 
         entry_name(dir.path(), MAX_INDEXED_SEQ + 1, ".bin")
     };
     let alloc_ceil_seq_path = {
-        let mut writer =
-            EntryFileWriter::create(dir.path(), MAX_ENTRY_SEQ, "model-key", &[17, 18], 8, &[])?;
+        let mut writer = EntryFileWriter::create(
+            dir.path(),
+            MAX_ENTRY_SEQ,
+            "model-key",
+            &[17, 18],
+            &[],
+            8,
+            &[],
+        )?;
         writer.write_blob(&[0_u8; 8])?;
         writer.finish_body()?;
         writer.publish()?;
@@ -168,15 +186,22 @@ fn index_deletes_invalid_files_and_keeps_unrelated_ones() -> Result<(), Box<dyn 
     };
     let max_seq_path = {
         let mut writer =
-            EntryFileWriter::create(dir.path(), u64::MAX, "model-key", &[11, 12], 8, &[])?;
+            EntryFileWriter::create(dir.path(), u64::MAX, "model-key", &[11, 12], &[], 8, &[])?;
         writer.write_blob(&[0_u8; 8])?;
         writer.finish_body()?;
         writer.publish()?;
         entry_name(dir.path(), u64::MAX, ".bin")
     };
     let penult_seq_path = {
-        let mut writer =
-            EntryFileWriter::create(dir.path(), u64::MAX - 1, "model-key", &[13, 14], 8, &[])?;
+        let mut writer = EntryFileWriter::create(
+            dir.path(),
+            u64::MAX - 1,
+            "model-key",
+            &[13, 14],
+            &[],
+            8,
+            &[],
+        )?;
         writer.write_blob(&[0_u8; 8])?;
         writer.finish_body()?;
         writer.publish()?;
@@ -184,7 +209,8 @@ fn index_deletes_invalid_files_and_keeps_unrelated_ones() -> Result<(), Box<dyn 
     };
     // A file written with another cache key (by hand, so no other cache may open here).
     let other = {
-        let mut writer = EntryFileWriter::create(dir.path(), 2, "another-model", &[5, 6], 8, &[])?;
+        let mut writer =
+            EntryFileWriter::create(dir.path(), 2, "another-model", &[5, 6], &[], 8, &[])?;
         writer.write_blob(&[0_u8; 8])?;
         writer.finish_body()?;
         writer.publish()?;
@@ -193,7 +219,7 @@ fn index_deletes_invalid_files_and_keeps_unrelated_ones() -> Result<(), Box<dyn 
     // A truncated file.
     let truncated = entry_name(dir.path(), 3, ".bin");
     {
-        let mut writer = EntryFileWriter::create(dir.path(), 3, "model-key", &[7], 8, &[])?;
+        let mut writer = EntryFileWriter::create(dir.path(), 3, "model-key", &[7], &[], 8, &[])?;
         writer.write_blob(&[0_u8; 8])?;
         writer.finish_body()?;
         writer.publish()?;
@@ -249,7 +275,7 @@ fn index_deletes_invalid_files_and_keeps_unrelated_ones() -> Result<(), Box<dyn 
     disk.set_seq_next_for_test(MAX_ENTRY_SEQ + 1);
     disk.spill(payload(&[31, 32], 16, &[]));
     disk.drain();
-    assert!(disk.begin_stream(&[41, 42], 16, &[])?.is_none());
+    assert!(disk.begin_stream(&[41, 42], &[], 16, &[])?.is_none());
     assert_eq!(
         disk.len(),
         2,
@@ -265,6 +291,7 @@ fn index_deletes_invalid_files_and_keeps_unrelated_ones() -> Result<(), Box<dyn 
             MAX_INDEXED_SEQ,
             "model-key",
             &[51, 52],
+            &[],
             8,
             &[],
         )?;
@@ -293,7 +320,7 @@ fn index_deletes_invalid_files_and_keeps_unrelated_ones() -> Result<(), Box<dyn 
 fn byte_cap_evicts_oldest_and_skips_an_oversize_entry() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let size = |tokens: &[u32], state: usize| -> u64 {
-        expected_file_size("model-key", tokens, state as u64, &[]).unwrap_or(0)
+        expected_file_size("model-key", tokens, &[], state as u64, &[]).unwrap_or(0)
     };
     let a_tokens = [1_u32];
     let b_tokens = [2_u32];
@@ -382,7 +409,7 @@ fn an_entry_larger_than_the_cap_is_skipped_without_evicting()
 fn lowering_the_cap_on_restart_trims_the_oldest() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let size = |tokens: &[u32], state: usize| -> u64 {
-        expected_file_size("model-key", tokens, state as u64, &[]).unwrap_or(0)
+        expected_file_size("model-key", tokens, &[], state as u64, &[]).unwrap_or(0)
     };
     let one = size(&[1_u32], 32);
     {
@@ -424,7 +451,7 @@ fn space_probe(answers: SpaceAnswers) -> TestSpaceProbe {
 fn free_space_floor_evicts_oldest_until_room() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let size = |tokens: &[u32], state: usize| -> u64 {
-        expected_file_size("model-key", tokens, state as u64, &[]).unwrap_or(0)
+        expected_file_size("model-key", tokens, &[], state as u64, &[]).unwrap_or(0)
     };
     let a_size = size(&[1_u32], 4096);
     let b_size = size(&[2_u32], 4096);
@@ -561,27 +588,30 @@ fn find_better_applies_the_slot_selection_rule() -> Result<(), Box<dyn std::erro
     disk.spill(payload(&[50, 51], 32, &[]));
     disk.drain();
     // An unrelated prompt matches nothing.
-    assert_eq!(disk.find_better(&[90, 91, 92], 4096, 4, 0, -1.0), None);
+    assert_eq!(disk.find_better(&[90, 91, 92], &[], 4096, 4, 0, -1.0), None);
     // A prompt equal to the entry reuses nothing (one token must remain).
-    assert_eq!(disk.find_better(&[10, 11, 12], 4096, 4, 0, -1.0), None);
+    assert_eq!(disk.find_better(&[10, 11, 12], &[], 4096, 4, 0, -1.0), None);
     // A continuing prompt matches, and a running best it does not beat hides it.
     assert_eq!(
-        disk.find_better(&[10, 11, 12, 99], 4096, 4, 0, -1.0),
+        disk.find_better(&[10, 11, 12, 99], &[], 4096, 4, 0, -1.0),
         Some(1)
     );
     assert_eq!(
-        disk.find_better(&[10, 11, 12, 99], 4096, 4, 3, 1.0),
+        disk.find_better(&[10, 11, 12, 99], &[], 4096, 4, 3, 1.0),
         None,
         "the slot's whole-prefix state beats the tied entry"
     );
     // Tied `f_keep == 1.0` with strictly MORE reusable tokens (`3 > 2`) DOES upgrade!
     assert_eq!(
-        disk.find_better(&[10, 11, 12, 99], 4096, 4, 2, 1.0),
+        disk.find_better(&[10, 11, 12, 99], &[], 4096, 4, 2, 1.0),
         Some(1),
         "equal f_keep (1.0 >= 1.0) with larger reusable count (3 > 2) upgrades"
     );
     // An entry the slot could never hold is skipped.
-    assert_eq!(disk.find_better(&[10, 11, 12, 99], 2, 4, 0, -1.0), None);
+    assert_eq!(
+        disk.find_better(&[10, 11, 12, 99], &[], 2, 4, 0, -1.0),
+        None
+    );
     Ok(())
 }
 
@@ -593,7 +623,7 @@ fn erase_prefixes_unlinks_superseded_files() -> Result<(), Box<dyn std::error::E
     disk.spill(payload(&[1, 2, 3, 4], 32, &[]));
     disk.spill(payload(&[9, 9], 32, &[]));
     disk.drain();
-    disk.erase_prefixes(&[1, 2, 3, 4, 5]);
+    disk.erase_prefixes(&[1, 2, 3, 4, 5], &[]);
     assert_eq!(
         disk.len(),
         1,
@@ -615,7 +645,7 @@ fn a_corrupted_state_blob_fails_its_restore_read() -> Result<(), Box<dyn std::er
     // Flip one byte inside the state blob (past the header body, its hash, and 8 state
     // bytes).
     let key_len = "model-key".len();
-    let header_body = (4 + 4 + 4 + key_len + 8 + 8 + 4 + 16 + 3 * 4) as u64;
+    let header_body = (4 + 4 + 4 + key_len + 8 + 8 + 4 + 4 + 16 + 3 * 4) as u64;
     let flip_at = header_body + DIGEST_LEN + 8;
     let mut bytes = std::fs::read(&path)?;
     bytes[flip_at as usize] ^= 0x5A;
@@ -662,7 +692,7 @@ fn a_stream_lease_writes_and_indexes() -> Result<(), Box<dyn std::error::Error>>
     let disk = PromptCacheDisk::open(config(dir.path(), "model-key"))?.ok_or("locked")?;
     let tokens: Vec<u32> = vec![4, 5, 6];
     let mut lease = disk
-        .begin_stream(&tokens, 48, &[(2, 4), (3, 4)])?
+        .begin_stream(&tokens, &[], 48, &[(2, 4), (3, 4)])?
         .ok_or("lease")?;
     {
         let state = vec![0x11_u8; 48];
@@ -697,7 +727,7 @@ fn dropping_an_unfinished_stream_lease_removes_its_staged_file()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let disk = PromptCacheDisk::open(config(dir.path(), "model-key"))?.ok_or("locked")?;
-    let lease = disk.begin_stream(&[1, 2], 16, &[])?;
+    let lease = disk.begin_stream(&[1, 2], &[], 16, &[])?;
     drop(lease);
     assert!(
         disk_files(dir.path(), ".tmp")?.is_empty(),
@@ -734,22 +764,22 @@ fn writer_and_format_bounds_reject_mismatched_blobs_and_headers()
 
     // Header validation bounds: empty tokens, zero state size, oversize key, and invalid
     // checkpoint counts (zero, zero size, past token len, duplicate, descending).
-    assert!(expected_file_size("k", &[], 16, &[]).is_none());
-    assert!(expected_file_size("k", &[1], 0, &[]).is_none());
-    assert!(expected_file_size(&"k".repeat(MAX_KEY_BYTES + 1), &[1], 16, &[]).is_none());
-    assert!(expected_file_size("k", &[1, 2], 16, &[(0, 4)]).is_none());
-    assert!(expected_file_size("k", &[1, 2], 16, &[(1, 0)]).is_none());
-    assert!(expected_file_size("k", &[1, 2], 16, &[(3, 4)]).is_none());
-    assert!(expected_file_size("k", &[1, 2, 3], 16, &[(2, 4), (2, 4)]).is_none());
-    assert!(expected_file_size("k", &[1, 2, 3], 16, &[(3, 4), (2, 4)]).is_none());
+    assert!(expected_file_size("k", &[], &[], 16, &[]).is_none());
+    assert!(expected_file_size("k", &[1], &[], 0, &[]).is_none());
+    assert!(expected_file_size(&"k".repeat(MAX_KEY_BYTES + 1), &[1], &[], 16, &[]).is_none());
+    assert!(expected_file_size("k", &[1, 2], &[], 16, &[(0, 4)]).is_none());
+    assert!(expected_file_size("k", &[1, 2], &[], 16, &[(1, 0)]).is_none());
+    assert!(expected_file_size("k", &[1, 2], &[], 16, &[(3, 4)]).is_none());
+    assert!(expected_file_size("k", &[1, 2, 3], &[], 16, &[(2, 4), (2, 4)]).is_none());
+    assert!(expected_file_size("k", &[1, 2, 3], &[], 16, &[(3, 4), (2, 4)]).is_none());
     assert_eq!(
-        expected_file_size("k", &[1, 2, 3], 16, &[(2, 4), (3, 4)]),
-        Some(4 + 4 + 4 + 1 + 8 + 8 + 4 + 32 + 12 + 32 + 16 + 32 + 4 + 32 + 4 + 32 + 4)
+        expected_file_size("k", &[1, 2, 3], &[], 16, &[(2, 4), (3, 4)]),
+        Some(4 + 4 + 4 + 1 + 8 + 8 + 4 + 4 + 32 + 12 + 32 + 16 + 32 + 4 + 32 + 4 + 32 + 4)
     );
 
     // Short blob write is rejected at `end_blob` and removes its `.tmp` file.
     {
-        let mut lease = disk.begin_stream(&[1, 2], 16, &[])?.ok_or("lease")?;
+        let mut lease = disk.begin_stream(&[1, 2], &[], 16, &[])?.ok_or("lease")?;
         {
             let mut sink = lease.blob_sink();
             sink.write_all(&[0xAA_u8; 15])?;
@@ -758,7 +788,7 @@ fn writer_and_format_bounds_reject_mismatched_blobs_and_headers()
     }
     // Oversized blob write is rejected inside `write` and removes its `.tmp` file.
     {
-        let mut lease = disk.begin_stream(&[1, 2], 16, &[])?.ok_or("lease")?;
+        let mut lease = disk.begin_stream(&[1, 2], &[], 16, &[])?.ok_or("lease")?;
         let mut sink = lease.blob_sink();
         assert!(
             sink.write_all(&[0xBB_u8; 17]).is_err(),
@@ -767,7 +797,9 @@ fn writer_and_format_bounds_reject_mismatched_blobs_and_headers()
     }
     // Unwritten declared checkpoint blob is rejected at `finish` and removes `.tmp`.
     {
-        let mut lease = disk.begin_stream(&[1, 2], 16, &[(1, 4)])?.ok_or("lease")?;
+        let mut lease = disk
+            .begin_stream(&[1, 2], &[], 16, &[(1, 4)])?
+            .ok_or("lease")?;
         {
             let mut sink = lease.blob_sink();
             sink.write_all(&[0xCC_u8; 16])?;
@@ -798,22 +830,22 @@ fn find_better_claim_better_floor_errors_and_queue_erasure_cover_edges()
     let p25: Vec<u32> = hundred[..25].iter().copied().chain([999]).collect();
     let p60: Vec<u32> = hundred[..60].iter().copied().chain([999]).collect();
     assert_eq!(
-        disk.find_better(&p24, 4096, 8, 0, -1.0),
+        disk.find_better(&p24, &[], 4096, 8, 0, -1.0),
         None,
         "0.24 < 0.25"
     );
     assert_eq!(
-        disk.find_better(&p25, 100, 8, 0, -1.0),
+        disk.find_better(&p25, &[], 100, 8, 0, -1.0),
         Some(1),
         "exact slot_n_ctx fits"
     );
     assert_eq!(
-        disk.find_better(&p25, 99, 8, 0, -1.0),
+        disk.find_better(&p25, &[], 99, 8, 0, -1.0),
         None,
         "one below entry len skipped"
     );
     assert_eq!(
-        disk.find_better(&p60, 4096, 8, 4, 1.0),
+        disk.find_better(&p60, &[], 4096, 8, 4, 1.0),
         None,
         "f_keep 0.60 loses to whole-prefix f_keep 1.0 even with 60 > 4 reusable tokens"
     );
@@ -826,7 +858,7 @@ fn find_better_claim_better_floor_errors_and_queue_erasure_cover_edges()
     tie_disk.spill(payload(&[1, 2, 3, 9, 10], 32, &[]));
     tie_disk.drain();
     assert_eq!(
-        tie_disk.find_better(&[1, 2, 3, 4], 4096, 8, 0, -1.0),
+        tie_disk.find_better(&[1, 2, 3, 4], &[], 4096, 8, 0, -1.0),
         Some(1),
         "ties on reusable and f_keep keep the older entry"
     );
@@ -837,7 +869,7 @@ fn find_better_claim_better_floor_errors_and_queue_erasure_cover_edges()
     seq3_bytes[0] ^= 0xFF;
     std::fs::write(&seq3_path, seq3_bytes)?;
     let fallback = tie_disk
-        .claim_better(&[1, 2, 3, 9, 10, 11], 4096, 8, 0, -1.0)
+        .claim_better(&[1, 2, 3, 9, 10, 11], &[], 4096, 8, 0, -1.0)
         .ok_or("claim_better must skip corrupt seq 3 and claim seq 1")?;
     assert_eq!(fallback.tokens(), &[1, 2, 3, 70]);
     assert!(
@@ -848,7 +880,7 @@ fn find_better_claim_better_floor_errors_and_queue_erasure_cover_edges()
     // 2. Free-space probe: exact equality passes; initial probe error skips floor check;
     //    re-check probe error after needing eviction drops the entry.
     let floor_dir = tempfile::tempdir()?;
-    let one_size = expected_file_size("model-key", &[1], 64, &[]).ok_or("size")?;
+    let one_size = expected_file_size("model-key", &[1], &[], 64, &[]).ok_or("size")?;
     let mut floor_disk = PromptCacheDisk::open(DiskCacheConfig {
         settings: floor_settings(floor_dir.path(), 20.0),
         key: "model-key".to_owned(),
@@ -911,12 +943,12 @@ fn find_better_claim_better_floor_errors_and_queue_erasure_cover_edges()
         guard.pending.push_back(payload(&[1, 2], 32, &[]));
         guard.pending.push_back(payload(&[9, 9], 32, &[]));
     }
-    q_disk.erase_prefixes(&[1, 2, 3]);
+    q_disk.erase_prefixes(&[1, 2, 3], &[]);
     q_disk.queue.cv.notify_all();
     q_disk.drain();
     assert_eq!(q_disk.len(), 1);
-    assert!(q_disk.has_prompt(&[9, 9]));
-    assert!(!q_disk.has_prompt(&[1, 2]));
+    assert!(q_disk.has_prompt(&[9, 9], &[]));
+    assert!(!q_disk.has_prompt(&[1, 2], &[]));
     Ok(())
 }
 
@@ -932,7 +964,7 @@ fn header_digest_duplicate_checkpoints_end_magic_and_publish_erasure_are_enforce
     disk.spill(payload(&[10, 20, 30, 40], 32, &[]));
     disk.drain();
     let seq1_path = entry_name(dir.path(), 1, ".bin");
-    let token_byte_offset = 4 + 4 + 4 + key.len() + 8 + 8 + 4 + 2 * 4; // inside token `30`
+    let token_byte_offset = 4 + 4 + 4 + key.len() + 8 + 8 + 4 + 4 + 2 * 4; // inside token `30`
     let mut tampered_tokens = std::fs::read(&seq1_path)?;
     tampered_tokens[token_byte_offset] ^= 0x01;
     std::fs::write(&seq1_path, &tampered_tokens)?;
@@ -966,6 +998,7 @@ fn header_digest_duplicate_checkpoints_end_magic_and_publish_erasure_are_enforce
         raw_header.extend_from_slice(&4_u64.to_le_bytes()); // n_tokens = 4
         raw_header.extend_from_slice(&16_u64.to_le_bytes()); // state_size = 16
         raw_header.extend_from_slice(&2_u32.to_le_bytes()); // n_ckpts = 2
+        raw_header.extend_from_slice(&0_u32.to_le_bytes()); // n_image_spans = 0
         for dup_count in [2_u64, 2_u64] {
             raw_header.extend_from_slice(&dup_count.to_le_bytes());
             raw_header.extend_from_slice(&4_u64.to_le_bytes());
@@ -1030,13 +1063,15 @@ fn header_digest_duplicate_checkpoints_end_magic_and_publish_erasure_are_enforce
     );
     assert!(!entry_name(dir.path(), short_spill_seq, ".bin").exists());
 
-    let mut s1 = reopened.begin_stream(&[50, 51], 16, &[])?.ok_or("s1")?;
+    let mut s1 = reopened
+        .begin_stream(&[50, 51], &[], 16, &[])?
+        .ok_or("s1")?;
     s1.blob_sink().write_all(&[0x11_u8; 16])?;
     s1.end_blob()?;
     s1.finish()?;
     let short_stream_seq = reopened.seq_next() - 1;
     let mut s2 = reopened
-        .begin_stream(&[50, 51, 52, 53], 16, &[])?
+        .begin_stream(&[50, 51, 52, 53], &[], 16, &[])?
         .ok_or("s2")?;
     s2.blob_sink().write_all(&[0x22_u8; 16])?;
     s2.end_blob()?;
@@ -1088,12 +1123,12 @@ fn checkpoint_cap_strict_prefix_floor_boundaries_and_writer_queue_bounds_hold()
     ckpt_disk.spill(payload(&[1, 2, 3, 4, 90, 91], 32, &[4]));
     ckpt_disk.drain();
     assert_eq!(
-        ckpt_disk.find_better(&[1, 2, 3, 4], 4096, 4, 0, -1.0),
+        ckpt_disk.find_better(&[1, 2, 3, 4], &[], 4096, 4, 0, -1.0),
         None,
         "checkpoint equal to prompt length leaves zero tokens to evaluate and must be skipped"
     );
     assert_eq!(
-        ckpt_disk.find_better(&[1, 2, 3, 4, 99], 4096, 4, 0, -1.0),
+        ckpt_disk.find_better(&[1, 2, 3, 4, 99], &[], 4096, 4, 0, -1.0),
         Some(1)
     );
 
@@ -1102,22 +1137,22 @@ fn checkpoint_cap_strict_prefix_floor_boundaries_and_writer_queue_bounds_hold()
     cap_disk.spill(payload(&[1, 2, 3, 4, 5, 6, 7, 8], 32, &[3, 6]));
     cap_disk.drain();
     assert_eq!(
-        cap_disk.find_better(&[1, 2, 3, 99], 4096, 2, 0, -1.0),
+        cap_disk.find_better(&[1, 2, 3, 99], &[], 4096, 2, 0, -1.0),
         Some(1),
         "max_checkpoints = 2 keeps older checkpoint 3"
     );
     assert_eq!(
-        cap_disk.find_better(&[1, 2, 3, 99], 4096, 1, 0, -1.0),
+        cap_disk.find_better(&[1, 2, 3, 99], &[], 4096, 1, 0, -1.0),
         None,
         "max_checkpoints = 1 keeps only newest checkpoint 6, skipping older checkpoint 3"
     );
     assert_eq!(
-        cap_disk.find_better(&[1, 2, 3, 4, 5, 6, 99], 4096, 0, 0, -1.0),
+        cap_disk.find_better(&[1, 2, 3, 4, 5, 6, 99], &[], 4096, 0, 0, -1.0),
         None,
         "max_checkpoints = 0 ignores checkpoint-only matches"
     );
     assert_eq!(
-        cap_disk.find_better(&[1, 2, 3, 4, 5, 6, 7, 8, 99], 4096, 0, 0, -1.0),
+        cap_disk.find_better(&[1, 2, 3, 4, 5, 6, 7, 8, 99], &[], 4096, 0, 0, -1.0),
         Some(1),
         "max_checkpoints = 0 still matches whole-entry continuations"
     );
@@ -1129,7 +1164,7 @@ fn checkpoint_cap_strict_prefix_floor_boundaries_and_writer_queue_bounds_hold()
     //    MUST stop without evicting entry 2, and a re-check seeing `available = 2_000 + s`
     //    (`== size_new + floor`) MUST pass.
     let floor_dir = tempfile::tempdir()?;
-    let s = expected_file_size("model-key", &[1], 64, &[]).ok_or("s")?;
+    let s = expected_file_size("model-key", &[1], &[], 64, &[]).ok_or("s")?;
     let mut floor_disk = PromptCacheDisk::open(DiskCacheConfig {
         settings: floor_settings(floor_dir.path(), 20.0),
         key: "model-key".to_owned(),
@@ -1210,7 +1245,7 @@ fn checkpoint_cap_strict_prefix_floor_boundaries_and_writer_queue_bounds_hold()
     for round in 0..16_u32 {
         q_disk.spill(payload(&[100 + round, 2], 32, &[]));
         entered_rx.recv_timeout(Duration::from_secs(5))?;
-        q_disk.erase_prefixes(&[100 + round, 2, 3]);
+        q_disk.erase_prefixes(&[100 + round, 2, 3], &[]);
         release_tx.send(())?;
         q_disk.drain();
         assert_eq!(
@@ -1282,7 +1317,7 @@ fn checkpoint_cap_strict_prefix_floor_boundaries_and_writer_queue_bounds_hold()
         std::thread::sleep(Duration::from_millis(30));
         let _ = s_rel_tx.send(());
     });
-    let stream_lease = s_disk.begin_stream(&[7, 8], 32, &[])?;
+    let stream_lease = s_disk.begin_stream(&[7, 8], &[], 32, &[])?;
     releaser.join().map_err(|_| "releaser panicked")?;
     assert!(
         stream_lease.is_none(),
@@ -1320,7 +1355,7 @@ fn write_reserved_seq_keeps_newer_entries_under_the_byte_cap()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let size = |tokens: &[u32], state: usize| -> u64 {
-        expected_file_size("model-key", tokens, state as u64, &[]).unwrap_or(0)
+        expected_file_size("model-key", tokens, &[], state as u64, &[]).unwrap_or(0)
     };
     let entry_size = size(&[1_u32], 4096);
     // The cap fits exactly two entries: the old one X plus one of the incoming flushes,
@@ -1435,8 +1470,8 @@ fn write_reserved_seq_keeps_newer_entries_under_the_free_space_floor()
 fn write_reserved_seq_preserves_older_entries_when_new_entry_cannot_fit_and_skips_covered_prefixes()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let small_size = expected_file_size("model-key", &[9], 64, &[]).ok_or("small size")?;
-    let big_size = expected_file_size("model-key", &[3, 4], 4096, &[]).ok_or("big size")?;
+    let small_size = expected_file_size("model-key", &[9], &[], 64, &[]).ok_or("small size")?;
+    let big_size = expected_file_size("model-key", &[3, 4], &[], 4096, &[]).ok_or("big size")?;
     let cap = small_size + big_size;
 
     let disk = PromptCacheDisk::open(DiskCacheConfig {
@@ -1470,5 +1505,98 @@ fn write_reserved_seq_preserves_older_entries_when_new_entry_cannot_fit_and_skip
         "prefix already covered by C is skipped without writing"
     );
     assert_eq!(disk.len(), 2, "X and C remain indexed");
+    Ok(())
+}
+
+#[test]
+fn fwed_v2_persists_validates_and_isolates_image_spans_on_disk()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let key = "vision-disk-key";
+    let span_a = [ImageSpan {
+        start: 2,
+        len: 4,
+        digest: [0x1A; 32],
+    }];
+    let span_b = [ImageSpan {
+        start: 2,
+        len: 4,
+        digest: [0x2B; 32],
+    }];
+    let tokens = [1_u32, 2, 154_854, 154_854, 154_854, 154_854, 7, 8];
+
+    // Write both Image A and Image B with identical u32 tokens; both must coexist on disk and
+    // survive restart indexing.
+    {
+        let disk = PromptCacheDisk::open(config(dir.path(), key))?.ok_or("locked")?;
+        disk.spill(payload_with_spans(&tokens, &span_a, 32, &[2]));
+        disk.spill(payload_with_spans(&tokens, &span_b, 32, &[2]));
+        disk.drain();
+        assert_eq!(disk.len(), 2);
+    }
+
+    let reopened = PromptCacheDisk::open(config(dir.path(), key))?.ok_or("locked")?;
+    assert_eq!(reopened.len(), 2);
+    let follow_up = [1_u32, 2, 154_854, 154_854, 154_854, 154_854, 7, 8, 9];
+    // Image B prompt must claim seq 2 (Image B), NOT seq 1 (Image A).
+    assert_eq!(
+        reopened.find_better(&follow_up, &span_b, 4096, 4, 0, -1.0),
+        Some(2)
+    );
+    let mut claimed_b = reopened.claim(2).ok_or("claim B")?;
+    assert_eq!(claimed_b.image_spans(), &span_b);
+    let _ = claimed_b.read_state(&mut collect)?;
+    let _ = claimed_b.read_checkpoint(0, &mut collect)?;
+    claimed_b.finish()?;
+
+    // With only Image A left on disk, an Image B prompt can only match the checkpoint at token 2
+    // (before the image starts), never the 8-token entry past Image A!
+    assert_eq!(
+        reopened.find_better(&follow_up, &span_b, 4096, 4, 2, 0.25),
+        None,
+        "slot already holding 2 tokens is not beaten by Image A's 2-token pre-image checkpoint"
+    );
+    assert_eq!(
+        reopened.find_better(&follow_up, &span_a, 4096, 4, 2, 0.25),
+        Some(1),
+        "Image A follow-up still reuses all 8 tokens of Image A"
+    );
+
+    // Crafted overlapping image spans in an FWED v2 header must be rejected on open.
+    let bad_path = entry_name(dir.path(), 9, ".bin");
+    {
+        let mut raw_header = Vec::new();
+        raw_header.extend_from_slice(&MAGIC);
+        raw_header.extend_from_slice(&VERSION.to_le_bytes());
+        raw_header.extend_from_slice(&(u32::try_from(key.len())?).to_le_bytes());
+        raw_header.extend_from_slice(key.as_bytes());
+        raw_header.extend_from_slice(&8_u64.to_le_bytes()); // n_tokens = 8
+        raw_header.extend_from_slice(&16_u64.to_le_bytes()); // state_size = 16
+        raw_header.extend_from_slice(&0_u32.to_le_bytes()); // n_ckpts = 0
+        raw_header.extend_from_slice(&2_u32.to_le_bytes()); // n_image_spans = 2
+        for (start, len, tag) in [(1_u64, 4_u64, 0xAA_u8), (3_u64, 2_u64, 0xBB_u8)] {
+            raw_header.extend_from_slice(&start.to_le_bytes());
+            raw_header.extend_from_slice(&len.to_le_bytes());
+            raw_header.extend_from_slice(&[tag; 32]);
+        }
+        for tok in tokens {
+            raw_header.extend_from_slice(&tok.to_le_bytes());
+        }
+        let hdr_digest = blake3::hash(&raw_header);
+        let state_blob = [0xAA_u8; 16];
+        let mut file_bytes = raw_header;
+        file_bytes.extend_from_slice(hdr_digest.as_bytes());
+        file_bytes.extend_from_slice(&state_blob);
+        file_bytes.extend_from_slice(blake3::hash(&state_blob).as_bytes());
+        file_bytes.extend_from_slice(&END_MAGIC);
+        std::fs::write(&bad_path, file_bytes)?;
+    }
+    drop(reopened);
+    let checked = PromptCacheDisk::open(config(dir.path(), key))?.ok_or("locked")?;
+    assert!(
+        !bad_path.exists(),
+        "overlapping spans rejected and unlinked"
+    );
+    assert_eq!(checked.len(), 1);
     Ok(())
 }

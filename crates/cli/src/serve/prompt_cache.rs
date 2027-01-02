@@ -13,6 +13,7 @@ use std::num::NonZeroUsize;
 
 use super::checkpoint::{CheckpointPayload, SeqCheckpointRing};
 use super::prompt_cache_disk::{ClaimedEntry, PromptCacheDisk};
+use super::vision::{ImageSpan, PromptKey, prefix_matches_with_spans};
 
 /// The `--cache-ram` limit: disabled, bounded to a byte count, or unbounded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +38,15 @@ impl PromptCacheLimit {
     }
 }
 
-/// One parked conversation: its committed tokens, the serialized engine state, the
+/// Owned components yielded by [`PromptCacheEntry::into_parts`].
+pub(super) type PromptCacheParts<C> = (
+    Box<[u32]>,
+    Box<[ImageSpan]>,
+    Box<[u8]>,
+    SeqCheckpointRing<C>,
+);
+
+/// One parked conversation: its committed tokens, image spans, the serialized engine state, the
 /// conversation's checkpoints, and the heap bytes the entry occupies.
 #[derive(Debug, Clone)]
 pub(super) struct PromptCacheEntry<C>
@@ -46,11 +55,13 @@ where
 {
     /// The conversation's committed tokens at parking (`len >= 1`).
     tokens: Box<[u32]>,
+    /// The conversation's committed image spans at parking.
+    image_spans: Box<[ImageSpan]>,
     /// The conversation's serialized engine state.
     state_bytes: Box<[u8]>,
     /// The conversation's sequence checkpoints, ready to rebind on restore.
     checkpoints: SeqCheckpointRing<C>,
-    /// `state_bytes.len() + checkpoints.allocated_bytes() + tokens.len() * 4`.
+    /// `state_bytes.len() + checkpoints.allocated_bytes() + tokens.len() * 4 + image_spans bytes`.
     entry_bytes: usize,
 }
 
@@ -59,19 +70,30 @@ impl<C: Clone + CheckpointPayload> PromptCacheEntry<C> {
         &self.tokens
     }
 
-    pub(super) fn into_parts(self) -> (Box<[u32]>, Box<[u8]>, SeqCheckpointRing<C>) {
-        (self.tokens, self.state_bytes, self.checkpoints)
+    pub(super) fn image_spans(&self) -> &[ImageSpan] {
+        &self.image_spans
     }
 
-    /// The longest strict-prefix match of `prompt` against this entry: the whole entry when
-    /// the prompt continues it (at least one prompt token left to evaluate), otherwise the
-    /// entry's best matching checkpoint.
-    pub(super) fn reusable_for_prompt(&self, prompt: &[u32]) -> usize {
-        if self.tokens.len() < prompt.len() && prompt.starts_with(&self.tokens) {
+    pub(super) fn into_parts(self) -> PromptCacheParts<C> {
+        (
+            self.tokens,
+            self.image_spans,
+            self.state_bytes,
+            self.checkpoints,
+        )
+    }
+
+    /// The longest strict-prefix match of `(prompt, prompt_spans)` against this entry: the whole
+    /// entry when the prompt continues it (at least one prompt token left to evaluate), otherwise
+    /// the entry's best matching checkpoint.
+    pub(super) fn reusable_for_prompt(&self, prompt: &[u32], prompt_spans: &[ImageSpan]) -> usize {
+        if self.tokens.len() < prompt.len()
+            && prefix_matches_with_spans(&self.tokens, &self.image_spans, prompt, prompt_spans)
+        {
             self.tokens.len()
         } else {
             self.checkpoints
-                .best_for_prompt(prompt)
+                .best_for_prompt(prompt, prompt_spans)
                 .map_or(0, |c| c.token_count())
         }
     }
@@ -161,26 +183,28 @@ impl<C: Clone + CheckpointPayload> PromptCache<C> {
             entry.entry_bytes = state_bytes
                 .len()
                 .saturating_add(entry.checkpoints.allocated_bytes())
-                .saturating_add(entry.tokens.len() * 4);
+                .saturating_add(entry.tokens.len() * 4)
+                .saturating_add(core::mem::size_of_val(&*entry.image_spans));
             entry.state_bytes = state_bytes;
             self.total_bytes = self.total_bytes.saturating_add(entry.entry_bytes);
         }
     }
 
-    /// Whether any parked entry already starts with `tokens` (the new entry would be a
-    /// strict prefix of a parked one, so parking it adds nothing).
-    pub(super) fn has_prompt(&self, tokens: &[u32]) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| entry.tokens.starts_with(tokens))
+    /// Whether any parked entry already starts with `(tokens, spans)` (the new entry would be a
+    /// strict prefix of a parked one with identical image spans, so parking it adds nothing).
+    pub(super) fn has_prompt(&self, tokens: &[u32], spans: &[ImageSpan]) -> bool {
+        self.entries.iter().any(|entry| {
+            prefix_matches_with_spans(tokens, spans, &entry.tokens, &entry.image_spans)
+        })
     }
 
-    /// Removes every parked entry whose tokens the new conversation's tokens extend (the
-    /// new entry supersedes them).
-    pub(super) fn erase_prefixes(&mut self, tokens: &[u32]) {
+    /// Removes every parked entry whose tokens and image spans the new conversation extends
+    /// (the new entry supersedes them).
+    pub(super) fn erase_prefixes(&mut self, tokens: &[u32], spans: &[ImageSpan]) {
         let before = self.entries.len();
-        self.entries
-            .retain(|entry| !tokens.starts_with(&entry.tokens));
+        self.entries.retain(|entry| {
+            !prefix_matches_with_spans(&entry.tokens, &entry.image_spans, tokens, spans)
+        });
         if self.entries.len() != before {
             self.recount_bytes();
         }
@@ -204,6 +228,7 @@ impl<C: Clone + CheckpointPayload> PromptCache<C> {
     pub(super) fn find_better_and_best(
         &self,
         prompt: &[u32],
+        prompt_spans: &[ImageSpan],
         slot_n_ctx: usize,
         slot_reusable: usize,
         slot_f_keep: f32,
@@ -215,7 +240,7 @@ impl<C: Clone + CheckpointPayload> PromptCache<C> {
             if entry.tokens.len() > slot_n_ctx {
                 continue;
             }
-            let reusable = entry.reusable_for_prompt(prompt);
+            let reusable = entry.reusable_for_prompt(prompt, prompt_spans);
             if reusable == 0 {
                 continue;
             }
@@ -250,7 +275,10 @@ impl<C: Clone + CheckpointPayload> PromptCache<C> {
         entry: PromptCacheEntry<C>,
         spill: &mut dyn FnMut(PromptCacheEntry<C>),
     ) -> bool {
-        if !self.limit.is_enabled() || entry.tokens.is_empty() || self.has_prompt(&entry.tokens) {
+        if !self.limit.is_enabled()
+            || entry.tokens.is_empty()
+            || self.has_prompt(&entry.tokens, &entry.image_spans)
+        {
             return false;
         }
         if let Some(cap) = self.limit.bound()
@@ -258,7 +286,7 @@ impl<C: Clone + CheckpointPayload> PromptCache<C> {
         {
             return false;
         }
-        self.erase_prefixes(&entry.tokens);
+        self.erase_prefixes(&entry.tokens, &entry.image_spans);
         if let Some(cap) = self.limit.bound() {
             while !self.entries.is_empty()
                 && self.total_bytes.saturating_add(entry.entry_bytes) > cap
@@ -278,15 +306,18 @@ impl<C: Clone + CheckpointPayload> PromptCacheEntry<C> {
     /// Builds an entry from its parts, computing the heap accounting once.
     pub(super) fn new(
         tokens: &[u32],
+        image_spans: &[ImageSpan],
         state_bytes: Box<[u8]>,
         checkpoints: SeqCheckpointRing<C>,
     ) -> Self {
         let entry_bytes = state_bytes
             .len()
             .saturating_add(checkpoints.allocated_bytes())
-            .saturating_add(tokens.len() * 4);
+            .saturating_add(tokens.len() * 4)
+            .saturating_add(image_spans.len().saturating_mul(size_of::<ImageSpan>()));
         Self {
             tokens: tokens.to_vec().into_boxed_slice(),
+            image_spans: image_spans.to_vec().into_boxed_slice(),
             state_bytes,
             checkpoints,
             entry_bytes,
@@ -294,19 +325,23 @@ impl<C: Clone + CheckpointPayload> PromptCacheEntry<C> {
     }
 }
 
-/// Scores what a slot's resident state offers `prompt`: its whole committed prefix when
-/// `prompt` continues it (leaving at least one token to evaluate), its best matching
-/// checkpoint otherwise, or `(0, -1.0)` when the slot has no reusable state so any valid
-/// parked entry wins tie-breaks deterministically.
+/// Scores what a slot's resident state offers `(prompt, prompt_spans)`: its whole committed
+/// prefix when `prompt` continues it (leaving at least one token to evaluate), its best
+/// matching checkpoint otherwise, or `(0, -1.0)` when the slot has no reusable state so any
+/// valid parked entry wins tie-breaks deterministically.
 pub(super) fn slot_prefix_score(
     reusable: bool,
     resident_tokens: &[u32],
+    resident_spans: &[ImageSpan],
     best_checkpoint_tokens: Option<usize>,
     prompt: &[u32],
+    prompt_spans: &[ImageSpan],
 ) -> (usize, f32) {
     if !reusable || resident_tokens.is_empty() {
         (0, -1.0_f32)
-    } else if resident_tokens.len() < prompt.len() && prompt.starts_with(resident_tokens) {
+    } else if resident_tokens.len() < prompt.len()
+        && prefix_matches_with_spans(resident_tokens, resident_spans, prompt, prompt_spans)
+    {
         (resident_tokens.len(), 1.0_f32)
     } else if let Some(reusable_ckpt) = best_checkpoint_tokens {
         (
@@ -334,6 +369,13 @@ impl<C: Clone + CheckpointPayload> TwoTierChoice<C> {
             Self::Disk(entry) => entry.tokens(),
         }
     }
+
+    pub(super) fn image_spans(&self) -> &[ImageSpan] {
+        match self {
+            Self::Ram(entry) => entry.image_spans(),
+            Self::Disk(entry) => entry.image_spans(),
+        }
+    }
 }
 
 /// Selects and removes/claims the best cached entry across `ram` and `disk` that beats
@@ -344,7 +386,7 @@ impl<C: Clone + CheckpointPayload> TwoTierChoice<C> {
 pub(super) fn claim_best_two_tier<C>(
     ram: &mut PromptCache<C>,
     disk: Option<&PromptCacheDisk>,
-    prompt: &[u32],
+    key: PromptKey<'_>,
     slot_n_ctx: usize,
     max_checkpoints: usize,
     slot_reusable: usize,
@@ -353,11 +395,17 @@ pub(super) fn claim_best_two_tier<C>(
 where
     C: Clone + CheckpointPayload,
 {
-    let (ram_idx, best_reusable, best_f_keep) =
-        ram.find_better_and_best(prompt, slot_n_ctx, slot_reusable, slot_f_keep);
+    let (ram_idx, best_reusable, best_f_keep) = ram.find_better_and_best(
+        key.tokens,
+        key.image_spans,
+        slot_n_ctx,
+        slot_reusable,
+        slot_f_keep,
+    );
     if let Some(claimed) = disk.and_then(|tier| {
         tier.claim_better(
-            prompt,
+            key.tokens,
+            key.image_spans,
             slot_n_ctx,
             max_checkpoints,
             best_reusable,

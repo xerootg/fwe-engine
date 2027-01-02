@@ -8,9 +8,10 @@
 //! Deliberate HTTP behaviors alongside reference parity:
 //! - Duplicate top-level typed keys and present-but-wrong-typed optional fields return `400`
 //!   (`invalid_request_error`) rather than silently falling back to defaults.
-//! - Multimodal `image` and `document` blocks return `400` (`invalid_request_error`) with a
-//!   clear `"image input is not supported"` / `"document input is not supported"` message
-//!   rather than an uncaught `500`, so SDK clients do not retry unsupported payloads.
+//! - Multimodal `image` blocks are supported on `user` messages and inside `tool_result`
+//!   content arrays when the server runs with `--mmproj`; `image` blocks in `system` or
+//!   `assistant` messages, `source.type = "url"`, `document` blocks, and image input on a
+//!   text-only server return `400` (`invalid_request_error`) rather than an uncaught `500`.
 //! - Tool `defer_loading: true` is placed inside the converted tool's `function` object so
 //!   dialects whose templates unwrap `tool["function"]` before checking `defer_loading`
 //!   (`glm5-next`) withhold deferred tools until a `tool_reference` reveals them.
@@ -48,6 +49,10 @@ use super::http::{
 };
 use super::routes::{enqueue_inference_job, prepare_chat_job_spec, slot_pin};
 use super::slot::{GenerationOutcome, StreamDelta};
+use super::vision::{
+    encode_rendered_prompt_with_images, extract_emitted_image_payloads,
+    extract_image_payload_from_fields, resolve_image_token_id, validate_request_media,
+};
 use super::{EnqueuedJob, SharedState, StreamEvent};
 
 /// Default `max_tokens` when an Anthropic `/v1/messages` caller omits `max_tokens`
@@ -423,12 +428,10 @@ fn convert_system(
                         join_non_fusing_lines(&mut acc, &piece);
                     }
                     "image" => {
-                        return Err("image input is not supported by this text-only server".into());
+                        return Err("image input is not supported in `system` messages".into());
                     }
                     "document" => {
-                        return Err(
-                            "document input is not supported by this text-only server".into()
-                        );
+                        return Err("document input is not supported".into());
                     }
                     other => {
                         return Err(format!("unsupported `system` content block type `{other}`"));
@@ -448,6 +451,21 @@ fn convert_system(
         extra: Vec::new(),
     });
     Ok(())
+}
+
+/// Validates an Anthropic `"type": "image"` block (`{"source": {"type": "base64",
+/// "media_type": "image/...", "data": "..."}}`) and converts it into a [`ContentPart::Object`]
+/// ready for `chat_glm.rs` and `vision.rs`.
+fn parse_anthropic_image_block(members: &[(String, ChatJson)]) -> Result<ContentPart, String> {
+    let source = find_member(members, "source")
+        .ok_or_else(|| "`image` block is missing required `source` object".to_owned())?;
+    let extra = vec![("source".to_owned(), source.clone())];
+    let _ = extract_image_payload_from_fields("image", &extra)?;
+    Ok(ContentPart::Object {
+        kind: Some("image".to_owned()),
+        text: None,
+        extra,
+    })
 }
 
 fn convert_tool_result_block(members: &[(String, ChatJson)]) -> Result<ChatMessage, String> {
@@ -503,12 +521,11 @@ fn convert_tool_result_block(members: &[(String, ChatJson)]) -> Result<ChatMessa
                         });
                     }
                     "image" => {
-                        return Err("image input is not supported by this text-only server".into());
+                        keep_parts = true;
+                        content_parts.push(parse_anthropic_image_block(sub_members)?);
                     }
                     "document" => {
-                        return Err(
-                            "document input is not supported by this text-only server".into()
-                        );
+                        return Err("document input is not supported".into());
                     }
                     other => {
                         return Err(format!(
@@ -624,7 +641,8 @@ fn convert_messages(
                 });
             }
             ChatJson::Array(blocks) => {
-                let mut text_parts: Vec<String> = Vec::new();
+                let mut content_parts: Vec<ContentPart> = Vec::new();
+                let mut has_image_parts = false;
                 let mut reasoning_content = String::new();
                 let mut tool_calls: Vec<IncomingToolCall> = Vec::new();
                 let mut tool_results: Vec<ChatMessage> = Vec::new();
@@ -643,7 +661,11 @@ fn convert_messages(
                                 "content[].text",
                             )?
                             .unwrap_or_default();
-                            text_parts.push(text);
+                            content_parts.push(ContentPart::Object {
+                                kind: Some("text".to_owned()),
+                                text: Some(Some(text)),
+                                extra: Vec::new(),
+                            });
                         }
                         "thinking" => {
                             let thinking = opt_string_field(
@@ -690,14 +712,16 @@ fn convert_messages(
                             tool_results.push(convert_tool_result_block(block_members)?);
                         }
                         "image" => {
-                            return Err(
-                                "image input is not supported by this text-only server".into()
-                            );
+                            if raw_role != "user" {
+                                return Err(format!(
+                                    "image input is not supported in `{raw_role}` messages"
+                                ));
+                            }
+                            has_image_parts = true;
+                            content_parts.push(parse_anthropic_image_block(block_members)?);
                         }
                         "document" => {
-                            return Err(
-                                "document input is not supported by this text-only server".into()
-                            );
+                            return Err("document input is not supported".into());
                         }
                         other => {
                             return Err(format!(
@@ -709,20 +733,17 @@ fn convert_messages(
 
                 let has_tool_calls = !tool_calls.is_empty();
                 let has_reasoning = !reasoning_content.is_empty();
-                if !text_parts.is_empty() || has_tool_calls || has_reasoning {
-                    let msg_content = if text_parts.len() == 1 {
-                        Some(MessageContent::Text(text_parts.remove(0)))
-                    } else if !text_parts.is_empty() {
-                        Some(MessageContent::Parts(
-                            text_parts
-                                .into_iter()
-                                .map(|t| ContentPart::Object {
-                                    kind: Some("text".to_owned()),
-                                    text: Some(Some(t)),
-                                    extra: Vec::new(),
-                                })
-                                .collect(),
-                        ))
+                if !content_parts.is_empty() || has_tool_calls || has_reasoning {
+                    let msg_content = if !has_image_parts && content_parts.len() == 1 {
+                        match content_parts.remove(0) {
+                            ContentPart::Object {
+                                text: Some(Some(t)),
+                                ..
+                            } => Some(MessageContent::Text(t)),
+                            other => Some(MessageContent::Parts(vec![other])),
+                        }
+                    } else if !content_parts.is_empty() {
+                        Some(MessageContent::Parts(content_parts))
                     } else {
                         Some(MessageContent::Text(String::new()))
                     };
@@ -1426,6 +1447,10 @@ pub(super) fn handle_anthropic_count_tokens(
             return;
         }
     };
+    if let Err(msg) = validate_request_media(&parsed.messages, state.vision.is_some()) {
+        write_anthropic_invalid_request(stream, msg);
+        return;
+    }
     let rendered = match state.dialect.render_allowing_empty(&parsed) {
         Ok(r) => r,
         Err(msg) => {
@@ -1446,13 +1471,46 @@ pub(super) fn handle_anthropic_count_tokens(
         write_anthropic_invalid_request(stream, msg);
         return;
     }
-    let (prompt_tokens, _) = rendered.encode_with_message_boundaries(&state.tokenizer);
-    let _ = write_json_response(
-        stream,
-        200,
-        "OK",
-        &json!({ "input_tokens": prompt_tokens.len() }),
-    );
+    let prompt_len = if rendered.emitted_images.is_empty() {
+        let (prompt_tokens, _) = rendered.encode_with_message_boundaries(&state.tokenizer);
+        prompt_tokens.len()
+    } else {
+        let Some(vision) = state.vision.as_ref() else {
+            write_anthropic_invalid_request(
+                stream,
+                "image input requires a server started with --mmproj",
+            );
+            return;
+        };
+        let payloads = match extract_emitted_image_payloads(&rendered.emitted_images) {
+            Ok(p) => p,
+            Err(msg) => {
+                write_anthropic_invalid_request(stream, msg);
+                return;
+            }
+        };
+        let plans = match vision.plan_only(&payloads) {
+            Ok(p) => p,
+            Err(msg) => {
+                write_anthropic_invalid_request(stream, msg);
+                return;
+            }
+        };
+        let image_token_id = resolve_image_token_id(&state.tokenizer);
+        match encode_rendered_prompt_with_images(
+            &rendered,
+            &state.tokenizer,
+            &plans,
+            image_token_id,
+        ) {
+            Ok(encoded) => encoded.tokens.len(),
+            Err(msg) => {
+                write_anthropic_invalid_request(stream, msg);
+                return;
+            }
+        }
+    };
+    let _ = write_json_response(stream, 200, "OK", &json!({ "input_tokens": prompt_len }));
 }
 
 /// Handles `POST /v1/messages`.
@@ -1469,6 +1527,10 @@ pub(super) fn handle_anthropic_messages(
             return;
         }
     };
+    if let Err(msg) = validate_request_media(&parsed.messages, state.vision.is_some()) {
+        write_anthropic_invalid_request(stream, msg);
+        return;
+    }
     let pin = match slot_pin(state, parsed.fwe_slot.as_ref()) {
         Ok(pin) => pin,
         Err((status, reason, mut body)) => {
@@ -1505,7 +1567,50 @@ pub(super) fn handle_anthropic_messages(
             return;
         }
     };
-    let (prompt_tokens, _) = rendered.encode_with_message_boundaries(&state.tokenizer);
+    let image_token_id = resolve_image_token_id(&state.tokenizer);
+    let (prompt_tokens, image_spans, image_embeddings) = if rendered.emitted_images.is_empty() {
+        let (tokens, _) = rendered.encode_with_message_boundaries(&state.tokenizer);
+        (tokens, Vec::new(), None)
+    } else {
+        let Some(vision) = state.vision.as_ref() else {
+            write_anthropic_invalid_request(
+                stream,
+                "image input requires a server started with --mmproj",
+            );
+            return;
+        };
+        let payloads = match extract_emitted_image_payloads(&rendered.emitted_images) {
+            Ok(p) => p,
+            Err(msg) => {
+                write_anthropic_invalid_request(stream, msg);
+                return;
+            }
+        };
+        let prepared = match vision.encode_images(&payloads) {
+            Ok(p) => p,
+            Err(msg) => {
+                write_anthropic_invalid_request(stream, msg);
+                return;
+            }
+        };
+        let encoded = match encode_rendered_prompt_with_images(
+            &rendered,
+            &state.tokenizer,
+            &prepared.plans,
+            image_token_id,
+        ) {
+            Ok(out) => out,
+            Err(msg) => {
+                write_anthropic_invalid_request(stream, msg);
+                return;
+            }
+        };
+        (
+            encoded.tokens,
+            encoded.image_spans,
+            Some((prepared.embeddings, prepared.hidden, image_token_id)),
+        )
+    };
     let prompt_len = prompt_tokens.len();
     if prompt_len == 0 || prompt_len >= state.cfg.slot.max_seq_len {
         write_anthropic_invalid_request(
@@ -1518,6 +1623,7 @@ pub(super) fn handle_anthropic_messages(
         return;
     }
     spec.set_prompt_tokens(prompt_tokens);
+    spec.set_prompt_images(image_spans, image_embeddings);
     spec.set_priority(client_priority);
 
     let response_model = parsed

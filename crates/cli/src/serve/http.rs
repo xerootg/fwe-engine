@@ -15,7 +15,7 @@ use super::slot::TimingsOut;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
-const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_STATIC_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]

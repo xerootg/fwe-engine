@@ -641,20 +641,107 @@ impl PreprocessedGlm5Image {
     }
 }
 
+/// Planned `glm5v` canvas and patch-grid geometry for an input image size, computed without
+/// resizing pixels or running the vision tower.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Glm5CanvasPlan {
+    canvas_width: u32,
+    canvas_height: u32,
+    content_width: u32,
+    content_height: u32,
+    n_patches_x: u32,
+    n_patches_y: u32,
+    n_output_tokens: u32,
+}
+
+impl Glm5CanvasPlan {
+    /// Canvas width in pixels, a multiple of the alignment factor.
+    pub const fn canvas_width(&self) -> u32 {
+        self.canvas_width
+    }
+
+    /// Canvas height in pixels, a multiple of the alignment factor.
+    pub const fn canvas_height(&self) -> u32 {
+        self.canvas_height
+    }
+
+    /// Width of the rescaled content in the canvas top-left corner.
+    pub const fn content_width(&self) -> u32 {
+        self.content_width
+    }
+
+    /// Height of the rescaled content in the canvas top-left corner.
+    pub const fn content_height(&self) -> u32 {
+        self.content_height
+    }
+
+    /// Patch-grid columns of the canvas.
+    pub const fn n_patches_x(&self) -> u32 {
+        self.n_patches_x
+    }
+
+    /// Patch-grid rows of the canvas.
+    pub const fn n_patches_y(&self) -> u32 {
+        self.n_patches_y
+    }
+
+    /// Embedding rows (`<|image|>` placeholders) the projector emits for this image.
+    pub const fn n_output_tokens(&self) -> u32 {
+        self.n_output_tokens
+    }
+}
+
+/// Plans the `glm5v` canvas dimensions and projector output token count for a `width x height`
+/// image under `cfg`, without decoding, resampling, or running the vision tower.
+pub fn plan_glm5_canvas(
+    width: u32,
+    height: u32,
+    cfg: &Glm5VisionConfig,
+) -> Result<Glm5CanvasPlan, Glm5VisionError> {
+    if width == 0 {
+        return Err(Glm5VisionError::ZeroSize("image width"));
+    }
+    if height == 0 {
+        return Err(Glm5VisionError::ZeroSize("image height"));
+    }
+    let geometry = plan_canvas_geometry(width, height, cfg)?;
+    let patch = u64::from(cfg.patch_size);
+    let n_patches_x = u64::from(geometry.canvas_w) / patch;
+    let n_patches_y = u64::from(geometry.canvas_h) / patch;
+    let n_patches = n_patches_x
+        .checked_mul(n_patches_y)
+        .ok_or(Glm5VisionError::GeometryOverflow("patch count"))?;
+    let merge_sq = u64::from(cfg.spatial_merge_size) * u64::from(cfg.spatial_merge_size);
+    if n_patches % merge_sq != 0 || n_patches > u64::from(u32::MAX) {
+        return Err(Glm5VisionError::GeometryOverflow("merge-block count"));
+    }
+    Ok(Glm5CanvasPlan {
+        canvas_width: geometry.canvas_w,
+        canvas_height: geometry.canvas_h,
+        content_width: geometry.content_w,
+        content_height: geometry.content_h,
+        n_patches_x: u32::try_from(n_patches_x)
+            .map_err(|_| Glm5VisionError::GeometryOverflow("patch columns"))?,
+        n_patches_y: u32::try_from(n_patches_y)
+            .map_err(|_| Glm5VisionError::GeometryOverflow("patch rows"))?,
+        n_output_tokens: (n_patches / merge_sq) as u32,
+    })
+}
+
 /// Runs the full `glm5v` image preprocessing: canvas sizing, bicubic resampling, top-left
 /// compositing onto the black canvas, planar normalization, and position ids.
 pub fn preprocess_glm5_image(
     img: &RgbImage,
     cfg: &Glm5VisionConfig,
 ) -> Result<PreprocessedGlm5Image, Glm5VisionError> {
-    let geometry = plan_canvas_geometry(img.width(), img.height(), cfg)?;
+    let plan = plan_glm5_canvas(img.width(), img.height(), cfg)?;
 
-    let content = resize_bicubic(img, geometry.content_w, geometry.content_h)?;
+    let content = resize_bicubic(img, plan.content_width, plan.content_height)?;
 
-    let canvas_w = usize::try_from(geometry.canvas_w)
+    let canvas_w = usize::try_from(plan.canvas_width)
         .ok()
         .ok_or(Glm5VisionError::GeometryOverflow("canvas width"))?;
-    let canvas_h = usize::try_from(geometry.canvas_h)
+    let canvas_h = usize::try_from(plan.canvas_height)
         .ok()
         .ok_or(Glm5VisionError::GeometryOverflow("canvas height"))?;
     let plane_len = canvas_w
@@ -666,8 +753,8 @@ pub fn preprocess_glm5_image(
             .checked_mul(3)
             .ok_or(Glm5VisionError::GeometryOverflow("canvas pixel count"))?
     ];
-    let content_row = geometry.content_w as usize * 3;
-    for y in 0..geometry.content_h {
+    let content_row = plan.content_width as usize * 3;
+    for y in 0..plan.content_height {
         let src = y as usize * content_row;
         let dst = y as usize * canvas_w * 3;
         canvas[dst..dst + content_row].copy_from_slice(&content.rgb[src..src + content_row]);
@@ -682,9 +769,8 @@ pub fn preprocess_glm5_image(
         }
     }
 
-    let patch = u64::from(cfg.patch_size);
-    let n_patches_x = u64::from(geometry.canvas_w) / patch;
-    let n_patches_y = u64::from(geometry.canvas_h) / patch;
+    let n_patches_x = u64::from(plan.n_patches_x);
+    let n_patches_y = u64::from(plan.n_patches_y);
     let n_patches = n_patches_x
         .checked_mul(n_patches_y)
         .ok_or(Glm5VisionError::GeometryOverflow("patch count"))?;
@@ -692,10 +778,10 @@ pub fn preprocess_glm5_image(
         merge_block_positions(n_patches, n_patches_x, n_patches_y, cfg.spatial_merge_size)?;
 
     PreprocessedGlm5Image::new(
-        geometry.canvas_w,
-        geometry.canvas_h,
-        geometry.content_w,
-        geometry.content_h,
+        plan.canvas_width,
+        plan.canvas_height,
+        plan.content_width,
+        plan.content_height,
         cfg.patch_size,
         cfg.spatial_merge_size,
         planar,
@@ -1952,6 +2038,51 @@ mod tests {
         // First merge block of the second block row (block index 4): patches (2,0)..(3,1).
         assert_eq!(&positions[16..20], &[2, 2, 3, 3]);
         assert_eq!(&positions[2 * n + 16..2 * n + 20], &[2, 2, 3, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn plan_glm5_canvas_matches_preprocessing_and_rejects_zero_dims() -> Result<(), Glm5VisionError>
+    {
+        let cfg = Glm5VisionConfig::new(
+            14,
+            2,
+            448,
+            64,
+            128,
+            2,
+            1,
+            256,
+            384,
+            16 * 28 * 28,
+            8000 * 28 * 28,
+            10.0,
+            1e-5,
+            10_000.0,
+            [0.5; 3],
+            [0.5; 3],
+        )?;
+        assert!(matches!(
+            plan_glm5_canvas(0, 28, &cfg),
+            Err(Glm5VisionError::ZeroSize("image width"))
+        ));
+        assert!(matches!(
+            plan_glm5_canvas(28, 0, &cfg),
+            Err(Glm5VisionError::ZeroSize("image height"))
+        ));
+        for (w, h, want_tokens) in [(28, 28, 16), (60, 40, 20), (56, 84, 20)] {
+            let plan = plan_glm5_canvas(w, h, &cfg)?;
+            let img = RgbImage::new(w, h, vec![0; (w * h * 3) as usize])?;
+            let pre = preprocess_glm5_image(&img, &cfg)?;
+            assert_eq!(plan.canvas_width(), pre.canvas_width());
+            assert_eq!(plan.canvas_height(), pre.canvas_height());
+            assert_eq!(plan.content_width(), pre.content_width());
+            assert_eq!(plan.content_height(), pre.content_height());
+            assert_eq!(plan.n_patches_x(), pre.n_patches_x());
+            assert_eq!(plan.n_patches_y(), pre.n_patches_y());
+            assert_eq!(plan.n_output_tokens(), want_tokens);
+            assert_eq!(plan.n_output_tokens(), pre.n_output_tokens());
+        }
         Ok(())
     }
 }

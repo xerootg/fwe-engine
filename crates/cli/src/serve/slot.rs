@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use fwe_core::tensor::{MAX_BATCH_COLUMNS, MAX_DECODE_COLUMNS};
 use fwe_formats::tokenizer::BpeTokenizer;
+use fwe_runtime::glm5_model::ImageEmbeddingCursor;
 use fwe_runtime::grammar::{Grammar, GrammarSampler, GrammarVocab};
 use fwe_runtime::model::argmax_token;
 use fwe_runtime::reasoning_budget::{ReasoningBudgetSampler, ReasoningBudgetState};
@@ -28,6 +29,7 @@ use super::prompt_cache_disk::{
 use super::sched::{ClassPriority, PromptChunk, SlotInfo, SlotRun};
 #[cfg(test)]
 use super::sched::{ClientClasses, PinRefusal, SlotChoice, TaskFit, select_whole_prefix};
+use super::vision::{ImageSpan, PromptKey, prefix_matches_with_spans, spans_before};
 use crate::chat::{StreamContentSplitter, ToolCallOut};
 use crate::engine::{EngineCheckpoint, EngineHandle};
 use crate::flush_utf8_to_string;
@@ -66,6 +68,11 @@ pub(super) struct GenerationOutcome {
 /// What the HTTP layer hands an engine for one completion.
 pub(super) struct GenerationRequest {
     pub(super) prompt_tokens: Vec<u32>,
+    /// Expanded image placeholder spans in `prompt_tokens` (empty for text-only requests).
+    pub(super) image_spans: Vec<ImageSpan>,
+    /// Contiguous projected image rows, hidden width, and `<|image|>` token ID for multimodal
+    /// prefill (`None` for text-only requests).
+    pub(super) image_embeddings: Option<(Arc<[f32]>, usize, u32)>,
     pub(super) max_tokens: usize,
     /// The client's explicit token cap (`None` = the server default filled `max_tokens`);
     /// the elastic floor policy reserves the declared generation up front.
@@ -236,6 +243,7 @@ pub(super) fn admit_with_scheduler<E: SlotEngine + ?Sized>(
             &TaskFit {
                 pin,
                 prompt_tokens: &request.prompt_tokens,
+                prompt_spans: &request.image_spans,
                 n_predict: Some(request.max_tokens),
             },
             DIRECT_ADMIT_HEADROOM,
@@ -448,6 +456,8 @@ struct Conversation {
     /// Exact sequence of tokens resident in this conversation's state
     /// (`len == trunk_position()` while it is valid).
     committed_tokens: Vec<u32>,
+    /// Image spans covered by `committed_tokens` (sorted ascending, non-overlapping).
+    committed_image_spans: Vec<ImageSpan>,
     /// Trunk logits emitted for `committed_tokens.last()` (valid iff non-empty).
     last_logits: Vec<f32>,
     /// Column index and position of `committed_tokens.last()` in the last trunk batch.
@@ -482,6 +492,8 @@ struct Conversation {
 /// One request in flight on a conversation.
 struct Generation {
     prompt_tokens: Vec<u32>,
+    image_spans: Vec<ImageSpan>,
+    image_embeddings: Option<(Arc<[f32]>, usize, u32)>,
     max_tokens: usize,
     requested_max_tokens: Option<usize>,
     sampling: SamplingParams,
@@ -601,6 +613,7 @@ impl ModelSlot {
                 n_ctx: slot_n_ctx,
                 sampler: TokenSampler::new(vocab_size),
                 committed_tokens: Vec::with_capacity(slot_n_ctx.min(4096)),
+                committed_image_spans: Vec::new(),
                 last_logits: vec![0.0_f32; vocab_size],
                 last_h_col: 0,
                 last_h_pos: 0,
@@ -744,6 +757,7 @@ impl ModelSlot {
         }
         let conv = &mut self.conversations[seq];
         conv.committed_tokens.clear();
+        conv.committed_image_spans.clear();
         conv.checkpoints.clear();
         conv.last_h_col = 0;
         conv.last_h_pos = 0;
@@ -844,7 +858,9 @@ impl SlotEngine for ModelSlot {
                     piece_pending: false,
                     t_last_used: conv.last_admitted,
                     prompt_tokens: &conv.committed_tokens,
+                    image_spans: &conv.committed_image_spans,
                     latest_checkpoint_tokens: conv.checkpoints.newest_tokens(),
+                    latest_checkpoint_image_spans: conv.checkpoints.newest_image_spans(),
                     checkpoint_lengths: conv.checkpoints.lengths(),
                     task_tokens,
                     task_priority: if run == SlotRun::Idle {
@@ -954,6 +970,8 @@ impl SlotEngine for ModelSlot {
         conv.generation = Some(Box::new(Generation {
             history: Vec::with_capacity(request.prompt_tokens.len() + request.max_tokens.min(512)),
             prompt_tokens: request.prompt_tokens,
+            image_spans: request.image_spans,
+            image_embeddings: request.image_embeddings,
             max_tokens: request.max_tokens,
             requested_max_tokens: request.requested_max_tokens,
             sampling: request.sampling,
@@ -1047,6 +1065,7 @@ impl SlotEngine for ModelSlot {
         }
         let vacated = &mut self.conversations[src];
         vacated.committed_tokens.clear();
+        vacated.committed_image_spans.clear();
         // The engine state that lived here was reset for a fresh conversation; its
         // checkpoints describe the state that moved to `dst`.
         vacated.checkpoints.clear();
@@ -1228,6 +1247,7 @@ impl SlotEngine for ModelSlot {
         if generation.phase != Phase::Finished {
             if let Some(conv) = self.conversations.get_mut(seq) {
                 conv.committed_tokens.clear();
+                conv.committed_image_spans.clear();
                 conv.checkpoints.clear();
                 conv.last_priority = 0;
             }
@@ -1299,10 +1319,11 @@ impl SlotEngine for ModelSlot {
                             eprintln!("prompt cache disk: sequence space exhausted, entry dropped");
                             break;
                         };
-                        let (tokens, state_bytes, ring) = entry.into_parts();
+                        let (tokens, image_spans, state_bytes, ring) = entry.into_parts();
                         let payload = match serialize_disk_payload(
                             &*self.engine,
                             &tokens,
+                            &image_spans,
                             state_bytes,
                             &ring,
                         ) {
@@ -1333,6 +1354,7 @@ impl SlotEngine for ModelSlot {
 /// the engine position the state restore landed on.
 struct RestoredConversation {
     tokens: Box<[u32]>,
+    image_spans: Box<[ImageSpan]>,
     ring: SeqCheckpointRing<EngineCheckpoint>,
     restored_n: usize,
 }
@@ -1341,11 +1363,11 @@ fn restore_parked_entry(
     engine: &mut dyn EngineHandle,
     conv: &mut Conversation,
     entry: PromptCacheEntry<EngineCheckpoint>,
-    prompt: &[u32],
+    key: PromptKey<'_>,
     checkpoints_enabled: bool,
     ctx: &StepContext<'_>,
 ) -> Result<CacheRestoreOutcome, String> {
-    let (entry_tokens, state_bytes, mut ring) = entry.into_parts();
+    let (entry_tokens, entry_spans, state_bytes, mut ring) = entry.into_parts();
     let restored = (|| -> Result<RestoredConversation, String> {
         let restored_n = engine.read_state(&mut std::io::Cursor::new(&state_bytes))?;
         if restored_n != entry_tokens.len() {
@@ -1357,6 +1379,7 @@ fn restore_parked_entry(
         ring.try_map_payloads(|payload| engine.rebind_checkpoint(payload))?;
         Ok(RestoredConversation {
             tokens: entry_tokens,
+            image_spans: entry_spans,
             ring,
             restored_n,
         })
@@ -1367,12 +1390,21 @@ fn restore_parked_entry(
             eprintln!("parked conversation restore failed, falling back to cold prefill: {err}");
             engine.reset()?;
             conv.committed_tokens.clear();
+            conv.committed_image_spans.clear();
             conv.checkpoints.clear();
             return Ok(CacheRestoreOutcome::BadEntry);
         }
     };
-    apply_restored_conversation(engine, conv, restored, prompt, checkpoints_enabled, ctx)
-        .map(CacheRestoreOutcome::Applied)
+    apply_restored_conversation(
+        engine,
+        conv,
+        restored,
+        key.tokens,
+        key.image_spans,
+        checkpoints_enabled,
+        ctx,
+    )
+    .map(CacheRestoreOutcome::Applied)
 }
 
 /// Result of attempting to restore a cached RAM or disk entry into a slot: either `Applied`
@@ -1391,11 +1423,12 @@ fn restore_claimed_disk_entry(
     engine: &mut dyn EngineHandle,
     conv: &mut Conversation,
     claimed: &mut ClaimedEntry,
-    prompt: &[u32],
+    key: PromptKey<'_>,
     checkpoints_enabled: bool,
     ctx: &StepContext<'_>,
 ) -> Result<CacheRestoreOutcome, String> {
     let entry_tokens: Box<[u32]> = claimed.tokens().to_vec().into_boxed_slice();
+    let entry_spans: Box<[ImageSpan]> = claimed.image_spans().to_vec().into_boxed_slice();
     let ring_cap = if checkpoints_enabled {
         ctx.settings.ctx_checkpoints
     } else {
@@ -1420,11 +1453,12 @@ fn restore_claimed_disk_entry(
             // so `task_id = 0` marks them as prior-turn checkpoints that a subsequent turn's
             // new captures can compact; serialized counts are already strictly ascending under
             // one shared `task_id`, so `min_step = 0` keeps every entry up to `ring_cap`.
-            ring.insert(k, &entry_tokens[..k], 0, 0, payload);
+            ring.insert(k, &entry_tokens[..k], &entry_spans, 0, 0, payload);
         }
         claimed.finish()?;
         Ok(RestoredConversation {
             tokens: entry_tokens,
+            image_spans: entry_spans,
             ring,
             restored_n,
         })
@@ -1435,12 +1469,21 @@ fn restore_claimed_disk_entry(
             eprintln!("parked conversation restore failed, falling back to cold prefill: {err}");
             engine.reset()?;
             conv.committed_tokens.clear();
+            conv.committed_image_spans.clear();
             conv.checkpoints.clear();
             return Ok(CacheRestoreOutcome::BadEntry);
         }
     };
-    apply_restored_conversation(engine, conv, restored, prompt, checkpoints_enabled, ctx)
-        .map(CacheRestoreOutcome::Applied)
+    apply_restored_conversation(
+        engine,
+        conv,
+        restored,
+        key.tokens,
+        key.image_spans,
+        checkpoints_enabled,
+        ctx,
+    )
+    .map(CacheRestoreOutcome::Applied)
 }
 
 /// Restores `first_choice` (from RAM or disk) and, whenever a candidate's bytes fail
@@ -1451,7 +1494,7 @@ fn restore_two_tier_with_fallback(
     engine: &mut dyn EngineHandle,
     conv: &mut Conversation,
     first_choice: TwoTierChoice<EngineCheckpoint>,
-    prompt: &[u32],
+    key: PromptKey<'_>,
     ctx: &StepContext<'_>,
     prompt_cache: &mut PromptCache<EngineCheckpoint>,
     disk: Option<&PromptCacheDisk>,
@@ -1466,13 +1509,13 @@ fn restore_two_tier_with_fallback(
     while let Some(choice) = current.take() {
         let outcome = match choice {
             TwoTierChoice::Ram(entry) => {
-                restore_parked_entry(engine, conv, entry, prompt, checkpoints_enabled, ctx)?
+                restore_parked_entry(engine, conv, entry, key, checkpoints_enabled, ctx)?
             }
             TwoTierChoice::Disk(mut claimed) => restore_claimed_disk_entry(
                 engine,
                 conv,
                 &mut claimed,
-                prompt,
+                key,
                 checkpoints_enabled,
                 ctx,
             )?,
@@ -1483,7 +1526,7 @@ fn restore_two_tier_with_fallback(
                 current = claim_best_two_tier(
                     prompt_cache,
                     disk,
-                    prompt,
+                    key,
                     conv.n_ctx,
                     max_checkpoints,
                     0,
@@ -1495,7 +1538,7 @@ fn restore_two_tier_with_fallback(
     Ok(0)
 }
 
-/// Applies a restored conversation (its committed tokens, its checkpoint ring, and the
+/// Applies a restored conversation (its committed tokens, image spans, checkpoint ring, and the
 /// engine state position the restore landed on) to the slot: reusing the whole entry when
 /// the prompt continues it (and the restored hidden column is present under MTP), the
 /// ring's best matching checkpoint otherwise, and a reset for a cold prefill when neither
@@ -1505,22 +1548,31 @@ fn apply_restored_conversation(
     conv: &mut Conversation,
     restored: RestoredConversation,
     prompt: &[u32],
+    prompt_spans: &[ImageSpan],
     checkpoints_enabled: bool,
     ctx: &StepContext<'_>,
 ) -> Result<usize, String> {
     let RestoredConversation {
         tokens: entry_tokens,
+        image_spans: entry_spans,
         ring,
         restored_n,
     } = restored;
     conv.committed_tokens.clear();
     conv.committed_tokens.extend_from_slice(&entry_tokens);
+    conv.committed_image_spans.clear();
+    conv.committed_image_spans.extend_from_slice(&entry_spans);
     conv.checkpoints = ring;
     conv.last_h_col = 0;
     conv.last_h_pos = u32::try_from(restored_n - 1).map_err(|_| "position overflow".to_owned())?;
     let n = conv.committed_tokens.len();
     if n < prompt.len()
-        && prompt.starts_with(&conv.committed_tokens)
+        && prefix_matches_with_spans(
+            &conv.committed_tokens,
+            &conv.committed_image_spans,
+            prompt,
+            prompt_spans,
+        )
         && (!ctx.settings.use_mtp || engine.has_last_hidden(0))
     {
         if checkpoints_enabled && conv.checkpoints.last_token_count() != Some(n) {
@@ -1528,6 +1580,7 @@ fn apply_restored_conversation(
                 Ok(payload) => conv.checkpoints.insert(
                     n,
                     &conv.committed_tokens,
+                    &conv.committed_image_spans,
                     conv.last_admitted,
                     ctx.settings.checkpoint_min_step,
                     payload,
@@ -1539,13 +1592,16 @@ fn apply_restored_conversation(
         }
         return Ok(n);
     }
-    if let Some(ckpt) = conv.checkpoints.best_for_prompt(prompt) {
+    if let Some(ckpt) = conv.checkpoints.best_for_prompt(prompt, prompt_spans) {
         let cache_n = ckpt.token_count();
         match engine.restore_checkpoint(ckpt.payload()) {
             Ok(()) => {
                 let ckpt_tokens = ckpt.tokens().to_vec();
+                let ckpt_spans = ckpt.image_spans().to_vec();
                 conv.committed_tokens.clear();
                 conv.committed_tokens.extend_from_slice(&ckpt_tokens);
+                conv.committed_image_spans.clear();
+                conv.committed_image_spans.extend_from_slice(&ckpt_spans);
                 conv.last_h_col = 0;
                 conv.last_h_pos =
                     u32::try_from(cache_n - 1).map_err(|_| "position overflow".to_owned())?;
@@ -1558,6 +1614,7 @@ fn apply_restored_conversation(
                 );
                 engine.reset()?;
                 conv.committed_tokens.clear();
+                conv.committed_image_spans.clear();
                 conv.checkpoints.clear();
                 Ok(0)
             }
@@ -1565,6 +1622,7 @@ fn apply_restored_conversation(
     } else {
         engine.reset()?;
         conv.committed_tokens.clear();
+        conv.committed_image_spans.clear();
         conv.checkpoints.clear();
         Ok(0)
     }
@@ -1594,6 +1652,7 @@ fn validated_checkpoint_payloads<'a, T: Clone>(
 fn serialize_disk_payload(
     engine: &dyn EngineHandle,
     tokens: &[u32],
+    image_spans: &[ImageSpan],
     state_bytes: Box<[u8]>,
     ring: &SeqCheckpointRing<EngineCheckpoint>,
 ) -> Result<DiskSpillPayload, String> {
@@ -1609,6 +1668,7 @@ fn serialize_disk_payload(
     }
     Ok(DiskSpillPayload {
         tokens: tokens.to_vec().into_boxed_slice(),
+        image_spans: image_spans.to_vec().into_boxed_slice(),
         state_bytes,
         checkpoints: checkpoints.into_boxed_slice(),
     })
@@ -1620,7 +1680,7 @@ fn serialize_disk_payload(
 /// into the writer queue otherwise.
 fn park_into_caches(
     engine: &mut dyn EngineHandle,
-    tokens: &[u32],
+    key: PromptKey<'_>,
     ring: &SeqCheckpointRing<EngineCheckpoint>,
     state_size: usize,
     last_h_col: usize,
@@ -1629,9 +1689,10 @@ fn park_into_caches(
 ) {
     let entry_bytes = state_size
         .saturating_add(ring.allocated_bytes())
-        .saturating_add(tokens.len().saturating_mul(4));
+        .saturating_add(key.tokens.len().saturating_mul(4))
+        .saturating_add(key.image_spans.len().saturating_mul(size_of::<ImageSpan>()));
     if prompt_cache.is_enabled() && prompt_cache.can_fit(entry_bytes) {
-        if prompt_cache.has_prompt(tokens) {
+        if prompt_cache.has_prompt(key.tokens, key.image_spans) {
             return;
         }
         let mut buf = Vec::with_capacity(state_size);
@@ -1639,28 +1700,35 @@ fn park_into_caches(
             eprintln!("parking conversation state skipped: {err}");
             return;
         }
-        let entry = PromptCacheEntry::new(tokens, buf.into_boxed_slice(), ring.clone());
+        let entry = PromptCacheEntry::new(
+            key.tokens,
+            key.image_spans,
+            buf.into_boxed_slice(),
+            ring.clone(),
+        );
         let saved = prompt_cache.save(entry, &mut |evicted| {
             spill_ram_entry(engine, evicted, disk);
         });
         if saved && let Some(tier) = disk {
-            tier.erase_prefixes(tokens);
+            tier.erase_prefixes(key.tokens, key.image_spans);
         }
     } else if let Some(tier) = disk {
-        if prompt_cache.has_prompt(tokens) || tier.has_prompt(tokens) {
+        if prompt_cache.has_prompt(key.tokens, key.image_spans)
+            || tier.has_prompt(key.tokens, key.image_spans)
+        {
             return;
         }
         let drain_before_alloc = !prompt_cache.is_enabled();
         if park_to_disk(
             engine,
-            tokens,
+            key,
             ring,
             state_size,
             last_h_col,
             tier,
             drain_before_alloc,
         ) {
-            prompt_cache.erase_prefixes(tokens);
+            prompt_cache.erase_prefixes(key.tokens, key.image_spans);
         }
     }
 }
@@ -1675,8 +1743,8 @@ fn spill_ram_entry(
     let Some(tier) = disk else {
         return;
     };
-    let (tokens, state_bytes, ring) = evicted.into_parts();
-    let payload = match serialize_disk_payload(engine, &tokens, state_bytes, &ring) {
+    let (tokens, image_spans, state_bytes, ring) = evicted.into_parts();
+    let payload = match serialize_disk_payload(engine, &tokens, &image_spans, state_bytes, &ring) {
         Ok(payload) => payload,
         Err(err) => {
             eprintln!("parking conversation state skipped: {err}");
@@ -1692,15 +1760,15 @@ fn spill_ram_entry(
 /// at a time). Returns `true` when the entry was published or queued.
 fn park_to_disk(
     engine: &mut dyn EngineHandle,
-    tokens: &[u32],
+    key: PromptKey<'_>,
     ring: &SeqCheckpointRing<EngineCheckpoint>,
     state_size: usize,
     last_h_col: usize,
     tier: &PromptCacheDisk,
     drain_before_alloc: bool,
 ) -> bool {
-    let checkpoints: Vec<(usize, u64)> =
-        match validated_checkpoint_payloads(tokens, ring).and_then(|entries| {
+    let checkpoints: Vec<(usize, u64)> = match validated_checkpoint_payloads(key.tokens, ring)
+        .and_then(|entries| {
             entries
                 .into_iter()
                 .map(|(token_count, payload)| {
@@ -1710,21 +1778,22 @@ fn park_to_disk(
                 })
                 .collect::<Result<Vec<_>, String>>()
         }) {
-            Ok(checkpoints) => checkpoints,
-            Err(err) => {
-                eprintln!("parking conversation state skipped: {err}");
-                return false;
-            }
-        };
+        Ok(checkpoints) => checkpoints,
+        Err(err) => {
+            eprintln!("parking conversation state skipped: {err}");
+            return false;
+        }
+    };
     if state_size as u64 >= tier.stream_min_bytes() {
-        let lease = match tier.begin_stream(tokens, state_size as u64, &checkpoints) {
-            Ok(Some(lease)) => lease,
-            Ok(None) => return false,
-            Err(err) => {
-                eprintln!("parking conversation state skipped: {err}");
-                return false;
-            }
-        };
+        let lease =
+            match tier.begin_stream(key.tokens, key.image_spans, state_size as u64, &checkpoints) {
+                Ok(Some(lease)) => lease,
+                Ok(None) => return false,
+                Err(err) => {
+                    eprintln!("parking conversation state skipped: {err}");
+                    return false;
+                }
+            };
         stream_entry_into_lease(engine, ring, last_h_col, lease)
     } else {
         if drain_before_alloc {
@@ -1735,7 +1804,13 @@ fn park_to_disk(
             eprintln!("parking conversation state skipped: {err}");
             return false;
         }
-        let payload = match serialize_disk_payload(engine, tokens, buf.into_boxed_slice(), ring) {
+        let payload = match serialize_disk_payload(
+            engine,
+            key.tokens,
+            key.image_spans,
+            buf.into_boxed_slice(),
+            ring,
+        ) {
             Ok(payload) => payload,
             Err(err) => {
                 eprintln!("parking conversation state skipped: {err}");
@@ -1824,6 +1899,7 @@ impl ModelSlot {
                     conv.checkpoints.insert(
                         n,
                         &conv.committed_tokens,
+                        &conv.committed_image_spans,
                         conv.last_admitted,
                         self.settings.checkpoint_min_step,
                         payload,
@@ -1843,9 +1919,10 @@ impl ModelSlot {
         };
         let ring = self.conversations[seq].checkpoints.clone();
         let tokens: Vec<u32> = self.conversations[seq].committed_tokens.clone();
+        let image_spans: Vec<ImageSpan> = self.conversations[seq].committed_image_spans.clone();
         park_into_caches(
             &mut *self.engine,
-            &tokens,
+            PromptKey::new(&tokens, &image_spans),
             &ring,
             size,
             last_h_col,
@@ -1860,6 +1937,7 @@ impl ModelSlot {
     fn mark_conversation_failed(&mut self, seq: SeqId) {
         if let Some(conv) = self.conversations.get_mut(seq) {
             conv.committed_tokens.clear();
+            conv.committed_image_spans.clear();
             conv.checkpoints.clear();
             conv.last_priority = 0;
             if let Some(generation) = conv.generation.as_mut() {
@@ -2326,13 +2404,15 @@ impl StepContext<'_> {
         if let Some(generation) = conv.generation.as_mut() {
             generation.t_prefill = Some(Instant::now());
         }
-        let prompt: Vec<u32> = conv
-            .generation
-            .as_ref()
-            .ok_or("no request")?
-            .prompt_tokens
-            .clone();
+        let (prompt, prompt_spans): (Vec<u32>, Vec<ImageSpan>) = {
+            let generation = conv.generation.as_ref().ok_or("no request")?;
+            (
+                generation.prompt_tokens.clone(),
+                generation.image_spans.clone(),
+            )
+        };
         let prompt = &prompt;
+        let prompt_spans = &prompt_spans;
         let checkpoints_enabled =
             self.settings.ctx_checkpoints > 0 && engine.supports_checkpoints();
 
@@ -2342,10 +2422,12 @@ impl StepContext<'_> {
         let (slot_reusable, slot_f_keep) = slot_prefix_score(
             reusable,
             &conv.committed_tokens,
+            &conv.committed_image_spans,
             conv.checkpoints
-                .best_for_prompt(prompt)
+                .best_for_prompt(prompt, prompt_spans)
                 .map(SeqCheckpointEntry::token_count),
             prompt,
+            prompt_spans,
         );
 
         let max_checkpoints = if checkpoints_enabled {
@@ -2353,22 +2435,30 @@ impl StepContext<'_> {
         } else {
             0
         };
+        let prompt_key = PromptKey::new(prompt, prompt_spans);
         let choice = claim_best_two_tier(
             prompt_cache,
             disk,
-            prompt,
+            prompt_key,
             conv.n_ctx,
             max_checkpoints,
             slot_reusable,
             slot_f_keep,
         );
-        let winner_tokens: Option<&[u32]> = choice.as_ref().map(TwoTierChoice::tokens);
+        let winner_matches_resident = choice.as_ref().is_some_and(|c| {
+            prefix_matches_with_spans(
+                &conv.committed_tokens,
+                &conv.committed_image_spans,
+                c.tokens(),
+                c.image_spans(),
+            )
+        });
 
         if (prompt_cache.is_enabled() || disk.is_some())
             && engine.supports_checkpoints()
             && reusable
-            && (slot_f_keep < 0.5 || winner_tokens.is_some())
-            && !winner_tokens.is_some_and(|tokens| tokens.starts_with(&conv.committed_tokens))
+            && (slot_f_keep < 0.5 || choice.is_some())
+            && !winner_matches_resident
         {
             let n = conv.committed_tokens.len();
             if checkpoints_enabled && conv.checkpoints.last_token_count() != Some(n) {
@@ -2376,6 +2466,7 @@ impl StepContext<'_> {
                     Ok(payload) => conv.checkpoints.insert(
                         n,
                         &conv.committed_tokens,
+                        &conv.committed_image_spans,
                         conv.last_admitted,
                         self.settings.checkpoint_min_step,
                         payload,
@@ -2389,9 +2480,10 @@ impl StepContext<'_> {
                 Ok(size) => {
                     let ring = conv.checkpoints.clone();
                     let tokens: Vec<u32> = conv.committed_tokens.clone();
+                    let image_spans: Vec<ImageSpan> = conv.committed_image_spans.clone();
                     park_into_caches(
                         engine,
-                        &tokens,
+                        PromptKey::new(&tokens, &image_spans),
                         &ring,
                         size,
                         conv.last_h_col,
@@ -2406,10 +2498,23 @@ impl StepContext<'_> {
         }
 
         let cache_n = if let Some(choice) = choice {
-            restore_two_tier_with_fallback(engine, conv, choice, prompt, self, prompt_cache, disk)?
+            restore_two_tier_with_fallback(
+                engine,
+                conv,
+                choice,
+                prompt_key,
+                self,
+                prompt_cache,
+                disk,
+            )?
         } else if reusable
             && conv.committed_tokens.len() < prompt.len()
-            && prompt.starts_with(&conv.committed_tokens)
+            && prefix_matches_with_spans(
+                &conv.committed_tokens,
+                &conv.committed_image_spans,
+                prompt,
+                prompt_spans,
+            )
         {
             let n = conv.committed_tokens.len();
             conv.checkpoints.truncate_to(n);
@@ -2420,6 +2525,7 @@ impl StepContext<'_> {
                     Ok(payload) => conv.checkpoints.insert(
                         n,
                         &conv.committed_tokens,
+                        &conv.committed_image_spans,
                         conv.last_admitted,
                         self.settings.checkpoint_min_step,
                         payload,
@@ -2430,13 +2536,17 @@ impl StepContext<'_> {
                 }
             }
             n
-        } else if let Some(entry) = conv.checkpoints.best_for_prompt(prompt) {
+        } else if let Some(entry) = conv.checkpoints.best_for_prompt(prompt, prompt_spans) {
             let n = entry.token_count();
             match engine.restore_checkpoint(entry.payload()) {
                 Ok(()) => {
                     let restored_tokens = entry.tokens().to_vec();
+                    let restored_spans = entry.image_spans().to_vec();
                     conv.committed_tokens.clear();
                     conv.committed_tokens.extend_from_slice(&restored_tokens);
+                    conv.committed_image_spans.clear();
+                    conv.committed_image_spans
+                        .extend_from_slice(&restored_spans);
                     conv.last_h_col = 0;
                     conv.last_h_pos =
                         u32::try_from(n - 1).map_err(|_| "position overflow".to_owned())?;
@@ -2449,6 +2559,7 @@ impl StepContext<'_> {
                     );
                     engine.reset()?;
                     conv.committed_tokens.clear();
+                    conv.committed_image_spans.clear();
                     conv.checkpoints.clear();
                     0
                 }
@@ -2456,10 +2567,18 @@ impl StepContext<'_> {
         } else {
             engine.reset()?;
             conv.committed_tokens.clear();
+            conv.committed_image_spans.clear();
             conv.checkpoints.clear();
             0
         };
         let generation = conv.generation.as_mut().ok_or("no request")?;
+        if let Some((ref embeddings, hidden, image_token_id)) = generation.image_embeddings {
+            let mut cursor = ImageEmbeddingCursor::new(embeddings, hidden, image_token_id)
+                .map_err(|err| err.to_string())?;
+            cursor
+                .skip_cached_tokens(&generation.prompt_tokens[..cache_n])
+                .map_err(|err| err.to_string())?;
+        }
         generation.cache_n = cache_n;
         generation.phase = Phase::Prefill;
         Ok(())
@@ -2504,12 +2623,31 @@ impl StepContext<'_> {
                 engine.sync_mtp_kv(chunk[0], conv.last_h_col, conv.last_h_pos)?;
             }
 
-            if let Some(last_logits) = engine.forward_prefill_chunk(chunk, is_last_chunk)? {
+            let maybe_logits = if let Some((ref embeddings, hidden, image_token_id)) =
+                generation.image_embeddings
+            {
+                let mut cursor = ImageEmbeddingCursor::new(embeddings, hidden, image_token_id)
+                    .map_err(|err| err.to_string())?;
+                cursor
+                    .skip_cached_tokens(&generation.prompt_tokens[..chunk_start_pos])
+                    .map_err(|err| err.to_string())?;
+                let logits =
+                    engine.forward_prefill_chunk_with_images(chunk, &mut cursor, is_last_chunk)?;
+                if is_last_chunk {
+                    cursor.require_exhausted().map_err(|err| err.to_string())?;
+                }
+                logits
+            } else {
+                engine.forward_prefill_chunk(chunk, is_last_chunk)?
+            };
+            if let Some(last_logits) = maybe_logits {
                 conv.last_logits.copy_from_slice(last_logits);
             }
             conv.ubatches += 1;
             let last_col = chunk_len - 1;
             conv.committed_tokens.extend_from_slice(chunk);
+            conv.committed_image_spans =
+                spans_before(&generation.image_spans, conv.committed_tokens.len()).into_vec();
 
             if use_mtp {
                 for j in 0..last_col {
@@ -2540,6 +2678,7 @@ impl StepContext<'_> {
                         Ok(payload) => conv.checkpoints.insert(
                             n,
                             &conv.committed_tokens,
+                            &conv.committed_image_spans,
                             conv.last_admitted,
                             self.settings.checkpoint_min_step,
                             payload,

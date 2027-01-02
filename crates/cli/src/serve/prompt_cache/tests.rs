@@ -6,6 +6,7 @@ use super::*;
 fn entry(tokens: &[u32], state_words: usize) -> PromptCacheEntry<usize> {
     PromptCacheEntry::new(
         tokens,
+        &[],
         vec![0_u8; state_words * 4].into_boxed_slice(),
         SeqCheckpointRing::new(0),
     )
@@ -136,11 +137,11 @@ fn find_better_requires_a_quarter_of_the_entry_kept() {
     // 24-token checkpoint keeps 0.24 -> rejected; the 25-token checkpoint keeps 0.25 -> kept.
     let long: Vec<u32> = (0..100).collect();
     let mut ring = SeqCheckpointRing::new(4);
-    ring.insert(24, &long[..24], 1, 0, 0);
-    ring.insert(25, &long[..25], 1, 0, 0);
+    ring.insert(24, &long[..24], &[], 1, 0, 0);
+    ring.insert(25, &long[..25], &[], 1, 0, 0);
     park(
         &mut c,
-        PromptCacheEntry::new(&long, vec![0; 4].into_boxed_slice(), ring),
+        PromptCacheEntry::new(&long, &[], vec![0; 4].into_boxed_slice(), ring),
     );
     let prompt: Vec<u32> = long[..24]
         .iter()
@@ -148,7 +149,7 @@ fn find_better_requires_a_quarter_of_the_entry_kept() {
         .chain(std::iter::once(999_u32))
         .collect();
     assert_eq!(
-        c.find_better_and_best(&prompt, 4096, 0, -1.0).0,
+        c.find_better_and_best(&prompt, &[], 4096, 0, -1.0).0,
         None,
         "0.24 f_keep is below the guard"
     );
@@ -157,7 +158,10 @@ fn find_better_requires_a_quarter_of_the_entry_kept() {
         .copied()
         .chain(std::iter::once(999_u32))
         .collect();
-    assert_eq!(c.find_better_and_best(&prompt, 4096, 0, -1.0).0, Some(0));
+    assert_eq!(
+        c.find_better_and_best(&prompt, &[], 4096, 0, -1.0).0,
+        Some(0)
+    );
 }
 
 #[test]
@@ -171,7 +175,7 @@ fn find_better_skips_entries_larger_than_the_slot_context() {
         .chain((100..101).collect::<Vec<u32>>())
         .collect();
     assert_eq!(
-        c.find_better_and_best(&prompt, 64, 0, -1.0).0,
+        c.find_better_and_best(&prompt, &[], 64, 0, -1.0).0,
         None,
         "a parked entry the slot could never hold is skipped"
     );
@@ -181,11 +185,17 @@ fn find_better_skips_entries_larger_than_the_slot_context() {
 fn find_better_needs_a_strict_prefix_match() {
     let mut c = cache(PromptCacheLimit::Unlimited);
     assert!(park(&mut c, entry(&[1, 2, 3], 1)));
-    assert_eq!(c.find_better_and_best(&[9, 9, 9, 9], 4096, 0, -1.0).0, None);
-    // A prompt equal to the entry reuses nothing (one token must remain to evaluate).
-    assert_eq!(c.find_better_and_best(&[1, 2, 3], 4096, 0, -1.0).0, None);
     assert_eq!(
-        c.find_better_and_best(&[1, 2, 3, 9], 4096, 0, -1.0).0,
+        c.find_better_and_best(&[9, 9, 9, 9], &[], 4096, 0, -1.0).0,
+        None
+    );
+    // A prompt equal to the entry reuses nothing (one token must remain to evaluate).
+    assert_eq!(
+        c.find_better_and_best(&[1, 2, 3], &[], 4096, 0, -1.0).0,
+        None
+    );
+    assert_eq!(
+        c.find_better_and_best(&[1, 2, 3, 9], &[], 4096, 0, -1.0).0,
         Some(0)
     );
 }
@@ -196,7 +206,8 @@ fn find_better_loses_to_a_stronger_slot_state() {
     assert!(park(&mut c, entry(&[1, 2, 3, 4], 1)));
     // The slot already reuses 4 tokens whole: the parked 4-token entry is no upgrade.
     assert_eq!(
-        c.find_better_and_best(&[1, 2, 3, 4, 9], 4096, 4, 1.0).0,
+        c.find_better_and_best(&[1, 2, 3, 4, 9], &[], 4096, 4, 1.0)
+            .0,
         None
     );
 
@@ -206,14 +217,14 @@ fn find_better_loses_to_a_stronger_slot_state() {
     let mut partial_cache = cache(PromptCacheLimit::Unlimited);
     let ten: [u32; 10] = [1, 2, 3, 4, 5, 6, 90, 91, 92, 93];
     let mut ring = SeqCheckpointRing::new(4);
-    ring.insert(6, &ten[..6], 1, 0, 0);
+    ring.insert(6, &ten[..6], &[], 1, 0, 0);
     assert!(park(
         &mut partial_cache,
-        PromptCacheEntry::new(&ten, vec![0; 4].into_boxed_slice(), ring,)
+        PromptCacheEntry::new(&ten, &[], vec![0; 4].into_boxed_slice(), ring,)
     ));
     assert_eq!(
         partial_cache
-            .find_better_and_best(&[1, 2, 3, 4, 5, 6, 9], 4096, 4, 1.0)
+            .find_better_and_best(&[1, 2, 3, 4, 5, 6, 9], &[], 4096, 4, 1.0)
             .0,
         None,
         "an entry with lower f_keep (0.6 < 1.0) must not beat the slot even with more reusable tokens"
@@ -222,7 +233,7 @@ fn find_better_loses_to_a_stronger_slot_state() {
     // A longer whole-prefix parked entry (`f_keep == 1.0 >= 1.0` and `6 > 4`) does upgrade.
     assert!(park(&mut c, entry(&[1, 2, 3, 4, 5, 6], 1)));
     assert_eq!(
-        c.find_better_and_best(&[1, 2, 3, 4, 5, 6, 9], 4096, 4, 1.0)
+        c.find_better_and_best(&[1, 2, 3, 4, 5, 6, 9], &[], 4096, 4, 1.0)
             .0,
         Some(0)
     );
@@ -235,7 +246,7 @@ fn find_better_scans_oldest_first_and_keeps_older_entry_on_ties() {
     assert!(park(&mut c, entry(&[1, 2, 3], 1)));
     // Non-matching older entry at index 0 is skipped so matching entry at index 1 wins.
     assert_eq!(
-        c.find_better_and_best(&[1, 2, 3, 9], 4096, 0, -1.0).0,
+        c.find_better_and_best(&[1, 2, 3, 9], &[], 4096, 0, -1.0).0,
         Some(1)
     );
 
@@ -244,16 +255,16 @@ fn find_better_scans_oldest_first_and_keeps_older_entry_on_ties() {
     let mut tie_cache = cache(PromptCacheLimit::Unlimited);
     for tail in [70_u32, 80_u32] {
         let mut ring = SeqCheckpointRing::new(4);
-        ring.insert(3, &[1, 2, 3], 1, 0, 0);
+        ring.insert(3, &[1, 2, 3], &[], 1, 0, 0);
         assert!(park(
             &mut tie_cache,
-            PromptCacheEntry::new(&[1, 2, 3, tail], vec![0; 4].into_boxed_slice(), ring,)
+            PromptCacheEntry::new(&[1, 2, 3, tail], &[], vec![0; 4].into_boxed_slice(), ring,)
         ));
     }
     assert_eq!(tie_cache.len(), 2);
     assert_eq!(
         tie_cache
-            .find_better_and_best(&[1, 2, 3, 9], 4096, 0, -1.0)
+            .find_better_and_best(&[1, 2, 3, 9], &[], 4096, 0, -1.0)
             .0,
         Some(0)
     );
@@ -291,16 +302,19 @@ fn a_one_entry_cap_swaps_two_conversations_cleanly() {
 #[test]
 fn checkpoints_ride_along_and_match_partial_prompts() {
     let mut ring = SeqCheckpointRing::new(4);
-    ring.insert(2, &[1, 2], 1, 0, 0);
+    ring.insert(2, &[1, 2], &[], 1, 0, 0);
     let mut c = cache(PromptCacheLimit::Unlimited);
     park(
         &mut c,
-        PromptCacheEntry::new(&[1, 2, 3, 4], vec![0; 8].into_boxed_slice(), ring),
+        PromptCacheEntry::new(&[1, 2, 3, 4], &[], vec![0; 8].into_boxed_slice(), ring),
     );
     // The whole entry matches only up to token 3 (one must remain); the checkpoint at 2
     // matches the diverging prompt instead.
     let prompt = [1_u32, 2, 9];
-    assert_eq!(c.find_better_and_best(&prompt, 4096, 0, -1.0).0, Some(0));
+    assert_eq!(
+        c.find_better_and_best(&prompt, &[], 4096, 0, -1.0).0,
+        Some(0)
+    );
 }
 
 #[test]
@@ -324,21 +338,24 @@ fn can_fit_and_slot_prefix_score_enforce_exact_boundaries() {
     );
 
     assert_eq!(
-        slot_prefix_score(false, &[1, 2, 3], Some(2), &[1, 2, 3, 4]),
+        slot_prefix_score(false, &[1, 2, 3], &[], Some(2), &[1, 2, 3, 4], &[]),
         (0, -1.0)
     );
-    assert_eq!(slot_prefix_score(true, &[], None, &[1, 2]), (0, -1.0));
     assert_eq!(
-        slot_prefix_score(true, &[1, 2, 3], Some(2), &[1, 2, 3, 4]),
+        slot_prefix_score(true, &[], &[], None, &[1, 2], &[]),
+        (0, -1.0)
+    );
+    assert_eq!(
+        slot_prefix_score(true, &[1, 2, 3], &[], Some(2), &[1, 2, 3, 4], &[]),
         (3, 1.0)
     );
     // Equal-length prompt cannot reuse the whole resident state; falls back to checkpoint or 0.
     assert_eq!(
-        slot_prefix_score(true, &[1, 2, 3, 4], Some(2), &[1, 2, 3, 4]),
+        slot_prefix_score(true, &[1, 2, 3, 4], &[], Some(2), &[1, 2, 3, 4], &[]),
         (2, 0.5)
     );
     assert_eq!(
-        slot_prefix_score(true, &[1, 2, 3, 4], None, &[1, 2, 3, 4]),
+        slot_prefix_score(true, &[1, 2, 3, 4], &[], None, &[1, 2, 3, 4], &[]),
         (0, 0.0)
     );
 }
@@ -370,6 +387,7 @@ fn claim_best_two_tier_competes_disk_against_the_ram_winner()
     assert!(park(&mut ram, entry(&[1, 2, 3, 4, 5, 6], 4)));
     disk.spill(DiskSpillPayload {
         tokens: Box::from([1_u32, 2, 3, 4]),
+        image_spans: Box::from([]),
         state_bytes: Box::from([0xAA_u8; 16]),
         checkpoints: Box::from([]),
     });
@@ -378,7 +396,7 @@ fn claim_best_two_tier_competes_disk_against_the_ram_winner()
     let choice = claim_best_two_tier(
         &mut ram,
         Some(&disk),
-        &[1, 2, 3, 4, 5, 6, 7],
+        PromptKey::new(&[1, 2, 3, 4, 5, 6, 7], &[]),
         4096,
         4,
         0,
@@ -402,6 +420,7 @@ fn claim_best_two_tier_competes_disk_against_the_ram_winner()
     assert!(park(&mut ram, entry(&[1, 2, 3, 4, 5], 4)));
     disk.spill(DiskSpillPayload {
         tokens: Box::from([1_u32, 2, 3, 4, 5, 6, 7, 8]),
+        image_spans: Box::from([]),
         state_bytes: Box::from([0xBB_u8; 16]),
         checkpoints: Box::from([]),
     });
@@ -415,7 +434,7 @@ fn claim_best_two_tier_competes_disk_against_the_ram_winner()
     let disk_choice = claim_best_two_tier(
         &mut ram,
         Some(&disk),
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+        PromptKey::new(&[1, 2, 3, 4, 5, 6, 7, 8, 9], &[]),
         4096,
         4,
         0,
@@ -430,4 +449,48 @@ fn claim_best_two_tier_competes_disk_against_the_ram_winner()
     assert_eq!(ram.len(), 1, "RAM runner-up stays cached when disk wins");
     assert_eq!(disk.len(), 0, "winning disk entry claimed");
     Ok(())
+}
+
+#[test]
+fn prompt_cache_isolates_distinct_same_token_image_spans() {
+    let span_a = [ImageSpan {
+        start: 2,
+        len: 4,
+        digest: [0xAA; 32],
+    }];
+    let span_b = [ImageSpan {
+        start: 2,
+        len: 4,
+        digest: [0xBB; 32],
+    }];
+    let tokens = [1_u32, 2, 99, 99, 99, 99, 7, 8];
+    let mut ring_a = SeqCheckpointRing::new(4);
+    ring_a.insert(2, &tokens[..2], &span_a, 1, 0, 0);
+    let mut c = cache(PromptCacheLimit::Unlimited);
+    assert!(park(
+        &mut c,
+        PromptCacheEntry::new(&tokens, &span_a, vec![0; 16].into_boxed_slice(), ring_a)
+    ));
+    // Parking same tokens with Image B must NOT be rejected as already covered, and must NOT
+    // erase Image A!
+    assert!(park(
+        &mut c,
+        PromptCacheEntry::new(
+            &tokens,
+            &span_b,
+            vec![1; 16].into_boxed_slice(),
+            SeqCheckpointRing::new(0),
+        )
+    ));
+    assert_eq!(c.len(), 2);
+    // Prompt continuing Image B picks entry 1 (Image B), NOT entry 0 (Image A).
+    let prompt = [1_u32, 2, 99, 99, 99, 99, 7, 8, 9];
+    assert_eq!(
+        c.find_better_and_best(&prompt, &span_b, 4096, 0, -1.0).0,
+        Some(1)
+    );
+    assert_eq!(
+        c.find_better_and_best(&prompt, &span_a, 4096, 0, -1.0).0,
+        Some(0)
+    );
 }

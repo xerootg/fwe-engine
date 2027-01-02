@@ -119,6 +119,33 @@ pub(crate) fn build_tool_call_grammar(
     .map_err(|err| tool_grammar_error("tool grammar", None, err))
 }
 
+/// Builds the GBNF text for a JSON schema when the chat render already opened a reasoning
+/// block (`started_in_think == true`): the root matches any reasoning text through
+/// `think_close`, optional whitespace, and then the schema body, so a reasoning budget
+/// (including `reasoning_budget_tokens: 0`) that forces `think_close` satisfies the grammar.
+pub(crate) fn build_json_schema_grammar_with_think_close(
+    schema: &OrderedJson,
+    think_close: &str,
+) -> Result<String, String> {
+    build_grammar(
+        |builder| {
+            let mut copy = schema.clone();
+            builder.resolve_refs_scoped(&mut copy, "schema-root")?;
+            let body_rule = builder.add_schema("schema-root", &copy, 0)?;
+            let until = add_until_rule(builder, "until-think-close", think_close)
+                .map_err(|message| JsonSchemaError { message })?;
+            let root = format!(
+                "{until} {think_lit} {body_rule}",
+                think_lit = gbnf_format_literal(think_close),
+            );
+            builder.add_rule("root", &root);
+            Ok(())
+        },
+        GrammarOptions::default(),
+    )
+    .map_err(|err| format!("invalid json_schema: {err}"))
+}
+
 /// Finds the function tool named `name` in `tools` (either the OpenAI wrapper shape
 /// `{"type":"function","function":{..}}` or a bare function object).
 fn function_tool<'a>(tools: &'a [Value], name: &str) -> Option<&'a Value> {
